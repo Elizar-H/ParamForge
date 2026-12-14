@@ -258,6 +258,11 @@ class CoreTests final : public QObject
                 {
                     if (t.surface == "back")
                         continue;
+                    if (t.kind == "drill")
+                    {
+                        QCOMPARE(t.rpm, profile.drilling.rpm);
+                        continue;
+                    }
                     QCOMPARE(t.rpm, 357.);
                     found = true;
                     const auto row = std::ranges::find(cards.rows, t.id, &pf::CardRow::transition);
@@ -275,6 +280,7 @@ class CoreTests final : public QObject
         QVERIFY(std::ranges::any_of(limited.errors, [](const auto& e) { return e.message.contains("357 об/мин"); }));
         for (auto& cut : profile.cuts)
             cut.fixedRpm = 0;
+        profile.drilling.rpm = 300;
         p.set("turning", profile.json());
         const auto automatic = pf::generate(p);
         QVERIFY(automatic.ok());
@@ -294,7 +300,7 @@ class CoreTests final : public QObject
         for (const auto& cut : profile.cuts)
             QCOMPARE(cut.toolFor(true), cut.tool);
 
-        profile.tools.append({"finish", "Чистовой наружный", false, 3, 2, 0, 0, .2});
+        profile.tools.append({"finish", "Чистовой наружный", false, 5, 2, 0, 0, .2});
         profile.tools.append({"bar", "Чистовая оправка", true, 6, 3, 36., 130., .3});
         for (auto& cut : profile.cuts)
             cut.finishTool = profile.tool(cut.tool)->internal ? "bar" : "finish";
@@ -312,19 +318,24 @@ class CoreTests final : public QObject
             const auto& job = *result.project;
             const auto cards = pf::cardDocument(job);
             const auto ok = QString::fromUtf8(wordXml(pf::technologyCard(job)));
-            QVERIFY(ok.contains("T3/D2 Чистовой наружный, R0,2 мм"));
+            QVERIFY(ok.contains("T5/D2 Чистовой наружный, R0,2 мм"));
             QVERIFY(ok.contains("T6/D3 Чистовая оправка, R0,3 мм"));
             QCOMPARE(job.programs.size(), 2);
             for (const auto& program : job.programs)
             {
-                QVERIFY(program.text.contains("T1 D1") && program.text.contains("T3 D2"));
+                QVERIFY(program.text.contains("T1 D1") && program.text.contains("T5 D2"));
                 QVERIFY(program.text.contains("T2 D1") && program.text.contains("T6 D3"));
                 QVERIFY(pf::verify(program.text, job.parameters, program.setup).ok);
                 auto wrong = program.text;
-                wrong.replace("T3 D2", "T1 D1");
+                wrong.replace("T5 D2", "T1 D1");
                 QVERIFY(!pf::verify(wrong, job.parameters, program.setup).ok);
                 for (const auto& t : program.transitions)
                 {
+                    if (t.kind == "drill")
+                    {
+                        QCOMPARE(t.tool, QString("T3"));
+                        continue;
+                    }
                     const bool bore = t.kind == "inner";
                     const auto* tool = profile.tool(t.finishing ? (bore ? "bar" : "finish") : (bore ? "boring" : "outside"));
                     QCOMPARE(t.tool, "T" + QString::number(tool->number));
@@ -365,7 +376,7 @@ class CoreTests final : public QObject
         const auto single = pf::generate(p);
         QVERIFY(single.ok());
         for (const auto& program : single.project->programs)
-            QVERIFY(!program.text.contains("T3 D2") && !program.text.contains("T6 D3"));
+            QVERIFY(!program.text.contains("T5 D2") && !program.text.contains("T6 D3"));
     }
     void drillSolidStock()
     {
@@ -373,12 +384,19 @@ class CoreTests final : public QObject
         QByteArray step;
         auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"), &step);
         auto profile = pf::profileOf(p);
-        p.set("autoStockBore", false);
-        p.set("stockBore", 0.);
+        QVERIFY(!p.b("autoStockBore") && !p.b("simulationBlank"));
+        QCOMPARE(p.n("stockBore"), 0.);
+        QVERIFY(profile.needsDrilling(p));
+        QVERIFY(profile.tools.last().drill);
+        QCOMPARE(profile.tools.last().drill->diameter, 45.);
+        QCOMPARE(profile.tools.last().id, profile.drilling.tool);
+        QVERIFY(pf::generate(p).ok());
         p.set("simulationBlank", true);
+        auto unassigned = profile;
+        unassigned.drilling = {};
+        p.set("turning", unassigned.json());
         QVERIFY(!pf::generate(p).ok());
-        profile.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
-        profile.drilling = {"axial", .12, 340};
+        profile.tools.last().number = 5;
         const auto valid = profile.json();
         p.set("turning", valid);
         QTemporaryDir temp;
@@ -470,6 +488,14 @@ class CoreTests final : public QObject
             QVERIFY(mk.contains("Круглый пруток") && mk.contains("Просверлить") && !mk.contains("Ø124/Ø45"));
             QVERIFY(ok.contains("Сверлить осевое отверстие") && ok.indexOf("Расточить") > ok.indexOf("Сверлить"));
             QVERIFY(ok.contains(pf::localized(-c.drillDepth)) && ok.contains("T5/D1 Сверло") && !ok.contains("Сверло, R"));
+            QVERIFY(ok.contains("T5/D1 Сверло Ø45 мм, угол при вершине 118°"));
+            auto renamed = profile;
+            renamed.tools.last().name = "Сверло по стали";
+            auto custom = p;
+            custom.set("turning", renamed.json());
+            const auto withName = pf::generate(custom);
+            QVERIFY(withName.ok());
+            QVERIFY(wordXml(pf::technologyCard(*withName.project)).contains("T5/D1 Сверло по стали, Ø45 мм"));
         }
         const auto fails = [&](const QString& field)
         {
@@ -606,6 +632,7 @@ class CoreTests final : public QObject
                 QVERIFY(row != cards.rows.cend());
                 QVERIFY2(row->text.contains("Осевой катет " + pf::localized(edge.axial)) &&
                          row->text.contains("радиальный катет " + pf::localized(edge.radial)), qPrintable(row->text));
+                QVERIFY(row->text.contains("База — " + profile.datumCaption(back)));
                 for (const auto* suffix : {"chamferAxial", "chamferRadial"})
                 {
                     const auto binding = std::find_if(cards.bindings.cbegin(), cards.bindings.cend(),
@@ -2341,6 +2368,10 @@ class CoreTests final : public QObject
             auto p = pf::importStep(path);
             QCOMPARE(p.s("controller"), QString("sinumerik840dsl"));
             auto pr = pf::profileOf(p);
+            QCOMPARE(p.n("stockBore"), 0.);
+            QVERIFY(!p.b("simulationBlank"));
+            QCOMPARE(pr.needsDrilling(p), !solid);
+            QCOMPARE(pr.drilling.tool.isEmpty(), solid);
             QCOMPARE(pr.outer.size(), solid ? 3 : 2);
             QCOMPARE(pr.inner.size(), solid ? 0 : 2);
             const auto edges = pf::sectionProjectionEdges(pr);
@@ -2458,7 +2489,12 @@ class CoreTests final : public QObject
                             }
                             if (a.x != b.x || z <= std::min(a.z, b.z) || z >= std::max(a.z, b.z))
                                 continue;
-                            if (tool->internal)
+                            if (tool->drill)
+                            {
+                                QCOMPARE(b.x, 0.);
+                                inside = std::max(inside, tool->drill->diameter);
+                            }
+                            else if (tool->internal)
                                 inside = std::max(inside, b.x);
                             else
                                 outside = std::min(outside, b.x);
@@ -2646,6 +2682,7 @@ class CoreTests final : public QObject
     {
         pf::Parameters p;
         p.set("controller", "sinumerik840dsl");
+        p.set("simulationBlank", true);
         p.set("autoBlankLength", false);
         p.set("blankLength", 180);
         p.set("autoBlankOverhang", false);
@@ -2709,6 +2746,8 @@ class CoreTests final : public QObject
     {
         pf::Parameters p;
         p.set("controller", "sinumerik840dsl");
+        QVERIFY(!p.b("simulationBlank"));
+        p.set("simulationBlank", true);
         const auto enabled = pf::generate(p);
         QVERIFY(enabled.ok());
         QVERIFY(enabled.project->programs[0].text.contains("WORKPIECE"));
@@ -3429,8 +3468,12 @@ class CoreTests final : public QObject
     void cardIncomingStockAndGrooveWalls()
     {
         const auto solid = pf::importStep(QFINDTESTDATA("data/step/grooved-roller.step"));
-        const auto hollow = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
-        for (const auto& p : {solid, hollow, pf::Parameters()})
+        const auto drilled = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto hollow = drilled;
+        hollow.set("autoStockBore", true);
+        hollow = pf::resolveProfile(hollow);
+        QVERIFY(hollow.n("stockBore") > 0);
+        for (const auto& p : {solid, drilled, hollow, pf::Parameters()})
         {
             const auto generated = pf::generate(p);
             QVERIFY(generated.ok());
@@ -3439,7 +3482,7 @@ class CoreTests final : public QObject
             const bool profiled = pf::hasProfile(p);
             const bool bored = !profiled || !pf::profileOf(p).inner.isEmpty();
             QString section = "Ø" + pf::localized(p.n("stockDiameter"));
-            if (bored)
+            if (p.n("stockBore") > 0)
                 section += "/Ø" + pf::localized(p.n("stockBore"));
             const auto raw = section + " × " + pf::localized(c.rawStockLength);
             const auto input010 = section + " × " + pf::localized(profiled ? c.rawStockLength : c.stockLength);

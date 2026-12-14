@@ -164,12 +164,9 @@ class PopupArrow final : public QVariantAnimation
     void paint(QWidget* widget, QPointF center, QColor color) const
     {
         QPainter p(widget);
-        p.setRenderHint(QPainter::Antialiasing);
         const auto fraction = currentValue().toReal();
-        p.setPen(QPen(fraction > 0 ? accentColor() : color, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        p.translate(center);
-        p.rotate(180. * fraction);
-        p.drawPolyline(QPolygonF{{-3.5, -1.75}, {0, 1.75}, {3.5, -1.75}});
+        paintDisclosureArrow(p, center, 180. * fraction, color,
+                             widget->isEnabled() && (widget->underMouse() || fraction > 0));
     }
 
   protected:
@@ -908,27 +905,16 @@ void ChoiceList::hidePopup()
     QComboBox::hidePopup();
     update();
 }
-namespace
-{
-void drawDisclosure(QWidget& widget, QPointF center, bool open)
-{
-    QPainter p(&widget);
-    p.setRenderHint(QPainter::Antialiasing);
-    p.translate(center);
-    if (open)
-        p.scale(1, -1);
-    p.setPen(QPen(widget.palette().color(QPalette::ButtonText), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    p.drawPolyline(QPolygonF{{-4, -2}, {0, 2}, {4, -2}});
-}
-}
 MenuButton::MenuButton(const QString& text, QWidget* parent) : QPushButton(text, parent)
 {
     setProperty("disclosure", true);
+    setMenu(new QMenu(this));
+    indicator = new PopupArrow(this, menu());
 }
 void MenuButton::paintEvent(QPaintEvent* event)
 {
     QPushButton::paintEvent(event);
-    drawDisclosure(*this, {width() - 12., height() / 2.}, menu() && menu()->isVisible());
+    indicator->paint(this, {width() - 12., height() / 2.}, palette().color(QPalette::ButtonText));
 }
 void ChoiceList::paintEvent(QPaintEvent* event)
 {

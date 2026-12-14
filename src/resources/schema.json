@@ -3,7 +3,7 @@
     "cardOverrides": {},
     "cardAdditions": [],
     "surfaceNames": {},
-    "simulationBlank": true,
+    "simulationBlank": false,
     "outerTool": "sclcr",
     "customOuterName": "Свой резец",
     "outerToolNumber": 1,

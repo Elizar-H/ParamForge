@@ -487,9 +487,8 @@ DocumentationView::DocumentationView(QWidget* parent) : QWidget(parent)
     zoomButton->setObjectName("cardZoom");
     zoomButton->setProperty("toolbarAction", true);
     zoomButton->setCursor(Qt::PointingHandCursor);
-    auto* zoomMenu = new QMenu(zoomButton);
+    auto* zoomMenu = zoomButton->menu();
     zoomMenu->setObjectName("cardZoomMenu");
-    zoomButton->setMenu(zoomMenu);
     for (const int percent : {70, 75, 90, 100, 110, 125, 150, 175, 200, 250})
     {
         auto* preset = zoomMenu->addAction(QString::number(percent) + " %");

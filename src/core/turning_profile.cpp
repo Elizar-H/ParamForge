@@ -3,6 +3,7 @@
 #include "tolerances.h"
 #include <QSet>
 #include <algorithm>
+#include <iterator>
 #include <tuple>
 #include <cmath>
 #include <numbers>
@@ -631,6 +632,30 @@ double TurningProfile::smallestBoreTarget() const
 double TurningProfile::suggestedOpening() const
 {
     return std::max(0., std::floor(smallestBoreTarget() - ProfileBoreStockAllowance));
+}
+QString drillName(double diameter)
+{
+    return "Сверло Ø" + localized(diameter);
+}
+void proposeInitialStock(TurningProfile& pr, Parameters& p)
+{
+    // Only on a fresh import. Resolving a saved project must never replace its stock or drill.
+    p.set("autoStockDiameter", true);
+    p.set("autoStockBore", pr.inner.isEmpty());
+    p.set("stockBore", 0.);
+    if (pr.inner.isEmpty())
+        return;
+
+    // Offer a project copy of the largest standard drill leaving the boring allowance.
+    // The usual reach, entry clearance and clamping checks still apply.
+    const auto limit = pr.suggestedOpening();
+    const auto next = std::ranges::upper_bound(StandardDrillDiameters, limit);
+    if (next == std::begin(StandardDrillDiameters))
+        return;
+    const double d = *std::prev(next);
+    pr.tools.append({"axial", drillName(d), false, 3, 1, 0, StandardDrillReach, .4, 0,
+                     ProfileTool::DrillPoint{d, StandardDrillAngle}});
+    pr.drilling = {"axial", .12, 340};
 }
 bool TurningProfile::matchesToolType(const QString& id, const ProfileTool& t) const
 {

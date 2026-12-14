@@ -219,11 +219,6 @@ ToolKind requiredToolKind(const TurningProfile& profile, const QString& surface)
     return bore ? ToolKind::Boring : ToolKind::Outside;
 }
 
-QString drillName(double diameter)
-{
-    return QObject::tr("Сверло Ø%1").arg(localized(diameter));
-}
-
 QString toolKindName(ToolKind kind)
 {
     switch (kind)

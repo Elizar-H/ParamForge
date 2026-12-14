@@ -28,6 +28,7 @@ QColor rapidColor();
 QColor feedColor();
 QColor contourColor();
 QColor accentColor();
+void paintDisclosureArrow(QPainter&, QPointF center, qreal degrees, const QColor& idle, bool active);
 QColor inactiveStripeColor();
 QRect rowIndicatorRect(const QRect& row);
 void paintStateStripe(QPainter&, QRectF, Qt::Edge, const QColor&);

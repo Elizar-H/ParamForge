@@ -132,7 +132,7 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
     auto* width = dimension("catalogWidth", tr("Ширина пластины, мм"), ToolSketch::Width,
                             seed.grooveWidth ? seed.grooveWidth : 3., .01, 100.);
     auto* angle = dimension("catalogAngle", tr("Угол при вершине, °"), ToolSketch::PointAngle,
-                            seed.drill ? seed.drill->angle : 118., .01, 179.99, 2);
+                            seed.drill ? seed.drill->angle : StandardDrillAngle, .01, 179.99, 2);
     auto* depth = dimension("catalogReach", tr("Рабочая длина, мм"), ToolSketch::Reach, seed.reach);
     auto* issue = new QLabel(&editor);
     issue->setObjectName("catalogIssue");
@@ -210,7 +210,7 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
         form->setRowVisible(angle, drill);
         form->setRowVisible(depth, kind != ToolKind::Outside);
         depth->setRange(groove ? .01 : .001, groove ? 1000. : 10000.);
-        depth->setValue(seeded && seed.reach ? seed.reach : drill ? 150. : groove ? 12. : 60.);
+        depth->setValue(seeded && seed.reach ? seed.reach : drill ? StandardDrillReach : groove ? 12. : 60.);
         const auto label = drill ? tr("Рабочая длина, мм") : groove ? tr("Глубина канавки, мм") : tr("Глубина расточки, мм");
         static_cast<QLabel*>(form->labelForField(depth))->setText(label);
         depth->setAccessibleName(label);

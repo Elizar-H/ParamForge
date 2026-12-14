@@ -292,7 +292,7 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
             const auto axial = length("chamferAxial", "Осевой катет фаски", chamfer.axial, sizeId);
             const auto radial = length("chamferRadial", "Радиальный катет фаски", chamfer.radial, sizeId);
             source = "Снять" + phase + (t.kind == "inner" ? " входную фаску" : " наружную фаску") +
-                     " на поверхности «" + name + "» со стороны базы " + token("setup." + setup + ".datum") +
+                     " на поверхности «" + name + "». База — " + token("setup." + setup + ".datum") +
                      ". Осевой катет " + axial + " мм, радиальный катет " + radial + " мм.";
         }
         else if (t.kind == "face")

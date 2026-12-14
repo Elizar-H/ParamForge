@@ -95,8 +95,9 @@ QList<ProfileTool> exampleTools()
         examples.append({bar.id, bar.name, true, 0, 1, bar.minBore, bar.maxOverhang, .4});
     for (double b : {2., 3., 4.})
         examples.append({{}, toolKindName(ToolKind::Grooving), false, 0, 1, 0, 12, .2, b});
-    for (double d : {6., 8., 10., 12., 16., 20., 25., 32., 40., 45.})
-        examples.append({{}, drillName(d), false, 0, 1, 0, 150, .4, 0, ProfileTool::DrillPoint{d, 118.}});
+    for (double d : StandardDrillDiameters)
+        examples.append({{}, drillName(d), false, 0, 1, 0, StandardDrillReach, .4, 0,
+                         ProfileTool::DrillPoint{d, StandardDrillAngle}});
     QSettings settings;
     settings.beginGroup(OverridesGroup);
     for (auto& sample : examples)

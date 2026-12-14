@@ -661,10 +661,17 @@ QByteArray technologyCard(const Project& project)
                                   : t.kind == "inner" ? boringTool(p).name
                                   : t.kind == "body"  ? bodyToolName(p)
                                                       : turningToolName(p);
-                const auto edge = tool && tool->drill
-                    ? QString(", Ø%1 мм, угол при вершине %2°, рабочая длина %3 мм. Привязка Z по вершине")
-                          .arg(localized(tool->drill->diameter), localized(tool->drill->angle), localized(tool->reach))
-                    : ", R" + localized(tool ? tool->noseRadius : .4) + " мм";
+                QString edge;
+                if (tool && tool->drill)
+                {
+                    const auto diameter = tool->drill->diameter;
+                    if (name != drillName(diameter))
+                        edge += ", Ø" + localized(diameter);
+                    edge += QString(" мм, угол при вершине %1°, рабочая длина %2 мм. Привязка Z по вершине")
+                                .arg(localized(tool->drill->angle), localized(tool->reach));
+                }
+                else
+                    edge = ", R" + localized(tool ? tool->noseRadius : .4) + " мм";
                 textRow(card, n, "Т",
                         t.tool + "/D" + QString::number(corrector) + " " + name + edge +
                             (tool && tool->grooveWidth > 0 ? ", ширина " + localized(tool->grooveWidth) +

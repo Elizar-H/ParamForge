@@ -136,15 +136,17 @@ class ResizeGrip final : public QSizeGrip
     bool event(QEvent*) override;
 };
 
+class PopupArrow;
 class MenuButton final : public QPushButton
 {
   public:
     MenuButton(const QString& text, QWidget* parent);
   protected:
     void paintEvent(QPaintEvent*) override;
+  private:
+    PopupArrow* indicator;
 };
 
-class PopupArrow;
 QToolButton* disclosureButton(QWidget* parent, QWidget* popup);
 
 class ChoiceList : public QComboBox

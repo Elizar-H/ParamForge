@@ -9,7 +9,6 @@ ToolKind toolKind(const ProfileTool&);
 ToolKind requiredToolKind(const TurningProfile&, const QString& surface);
 QString toolKindName(ToolKind);
 QString toolSize(const ProfileTool&);
-QString drillName(double diameter);
 QIcon toolIcon(ToolKind, Qt::Orientation orientation = Qt::Horizontal);
 std::optional<ProfileTool> copyForProject(const TurningProfile&, ProfileTool);
 

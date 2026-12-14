@@ -131,6 +131,15 @@ class UiTests final : public QObject
         return std::abs(difference) > 20 && (difference > 0) == (accent.red() > accent.blue()) &&
                color.green() >= std::min(color.red(), color.blue()) && color.green() <= std::max(color.red(), color.blue());
     }
+    static bool hasAccent(const QImage& image)
+    {
+        const auto accent = pf::ui::accentColor();
+        for (int y = 0; y < image.height(); ++y)
+            for (int x = 0; x < image.width(); ++x)
+                if (hasAccentTint(image.pixelColor(x, y), accent))
+                    return true;
+        return false;
+    }
     static int highlightedSurfacePixels(pf::ui::Part3D* model)
     {
         const auto image = model->grabFramebuffer();
@@ -266,6 +275,18 @@ class UiTests final : public QObject
         }
         QVERIFY(apply->isEnabled());
         QTest::mouseClick(apply, Qt::LeftButton);
+    }
+
+    static void useHollowStockWithoutDrill(pf::ui::Window& w)
+    {
+        auto p = w.parameters();
+        auto profile = pf::profileOf(p);
+        profile.tools.removeIf([](const auto& t) { return t.drill.has_value(); });
+        profile.drilling = {};
+        p.set("turning", profile.json());
+        p.set("autoStockBore", true);
+        w.setParameters(p);
+        QVERIFY(w.parameters().n("stockBore") > 0);
     }
 
     static void withSpareTool(pf::ui::Window& w)
@@ -1734,6 +1755,7 @@ class UiTests final : public QObject
         QVERIFY(showActive(w, false));
         const QDir root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        useHollowStockWithoutDrill(w);
         w.resize(1290, 900);
         w.selectMachiningSection(3);
         auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
@@ -1924,11 +1946,7 @@ class UiTests final : public QObject
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
         auto source = pf::profileOf(p);
-        p.set("autoStockBore", false);
-        p.set("stockBore", 0.);
-        source.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
-        source.tools.append({"spare", "Наружный резец", false, 3, 1, 0, 0, .4});
-        source.drilling = {"axial", .12, 340};
+        source.tools.append({"spare", "Наружный резец", false, 5, 1, 0, 0, .4});
         source.cuts[1].tool = "spare";
         source.cuts[1].finishPass = false;
         source.cuts[1].speed = 95;
@@ -2128,12 +2146,6 @@ class UiTests final : public QObject
     {
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
-        auto profile = pf::profileOf(p);
-        p.set("autoStockBore", false);
-        p.set("stockBore", 0.);
-        profile.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
-        profile.drilling = {"axial", .12, 340};
-        p.set("turning", profile.json());
         pf::ui::Window w;
         w.resize(960, 480);
         QVERIFY(showActive(w));
@@ -2855,6 +2867,10 @@ class UiTests final : public QObject
         QVERIFY(showActive(w));
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         QVERIFY(w.openProject(root.filePath("Модели/Шкив 90 с двумя канавками.step")));
+        w.selectMachiningSection(1);
+        auto* stock = w.findChild<QComboBox*>("profileStockType");
+        QVERIFY(stock && stock->currentIndex() == 1);
+        stock->setCurrentIndex(0);
         // The user enlarged the smaller finished bore from the sample's Ø30 to Ø32.
         auto edited = w.parameters();
         QCOMPARE(edited.n("stockBore"), 28.);
@@ -3219,6 +3235,7 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w, false));
         QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        useHollowStockWithoutDrill(w);
         withSpareTool(w);
         w.selectMachiningSection(3);
         auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
@@ -4774,7 +4791,7 @@ class UiTests final : public QObject
             QStringList names;
             for (auto* row : w.findChildren<QToolButton*>())
                 if (row->isVisible() && row->property("navigationItem").toBool() &&
-                    row->grab().toImage().pixelColor(qRound((row->width() / 2.) * row->devicePixelRatioF()), 1)
+                    row->grab().toImage().pixelColor(qRound(9 * row->devicePixelRatioF()), 1)
                         == pf::ui::selection())
                     names.append(row->objectName());
             return names;
@@ -4897,15 +4914,31 @@ class UiTests final : public QObject
             QSignalSpy techToggles(techHeading, &QToolButton::toggled);
             QSignalSpy docsToggles(docsHeading, &QToolButton::toggled);
             QVERIFY(techHeading->isChecked() && docsHeading->isChecked() && !code->isCheckable());
+            moveTo(route);
             const auto expandedIndicator = indicator(techHeading);
-            click(techHeading, techHeading->rect().center());
+            QTRY_VERIFY(hasAccent(collapse->grab().toImage()));
+            for (auto* heading : {partHeading, techHeading, docsHeading})
+            {
+                click(heading, heading->rect().center());
+                click(heading, QPoint(heading->width() - 3, heading->height() / 2));
+                QVERIFY(heading->isChecked());
+            }
+            QCOMPARE(techToggles.count(), 0);
+            QCOMPARE(docsToggles.count(), 0);
+            label(techHeading);
             QCOMPARE(techToggles.count(), 1);
             QCOMPARE(techHeading->arrowType(), Qt::RightArrow);
             QVERIFY(!stock->isVisible() && !code->isVisible());
             QVERIFY(indicator(techHeading) != expandedIndicator);
+            click(techHeading, techHeading->rect().center());
+            QVERIFY(!stock->isVisible() && !code->isVisible());
             label(techHeading);
             QCOMPARE(techToggles.count(), 2);
             QVERIFY(stock->isVisible() && sizes->isVisible());
+            QTest::keyClick(techHeading, Qt::Key_Space);
+            QVERIFY(!stock->isVisible() && !techHeading->isChecked());
+            QTest::keyClick(techHeading, Qt::Key_Space);
+            QVERIFY(stock->isVisible() && techHeading->isChecked());
             label(docsHeading);
             QCOMPARE(docsToggles.count(), 1);
             QVERIFY(!docsHeading->isChecked() && !card->isVisible() && code->isVisible() && sizes->isVisible());
@@ -5052,11 +5085,18 @@ class UiTests final : public QObject
                 QTRY_VERIFY(item->underMouse());
                 const auto image = item->grab().toImage();
                 const auto inside = image.rect().adjusted(1, 1, -1, -1);
+                const bool heading = item->property("navHeading").toBool();
                 for (const auto corner : {inside.topLeft(), inside.topRight(), inside.bottomLeft(), inside.bottomRight()})
-                    QCOMPARE(image.pixelColor(corner), corner.x() == inside.left() && item->property("disclosureHover").toBool()
-                                                           ? pf::ui::border() : pf::ui::selection());
+                    QCOMPARE(image.pixelColor(corner), heading && corner.x() == inside.right() ? idle : pf::ui::selection());
                 QCOMPARE(image.pixelColor(qRound(4 * image.devicePixelRatio()), image.height() / 2),
-                         item->property("disclosureHover").toBool() ? pf::ui::border() : pf::ui::selection());
+                         pf::ui::selection());
+                if (heading)
+                {
+                    QVERIFY(hasAccent(item->grab(QRect(8, item->height() / 2 - 6, 12, 12)).toImage()));
+                    QTest::mouseMove(w.windowHandle(), item->mapTo(&w, item->rect().center()));
+                    QTRY_COMPARE(background(item), idle);
+                    QVERIFY(!hasAccent(item->grab(QRect(8, item->height() / 2 - 6, 12, 12)).toImage()));
+                }
                 QVERIFY(atNavigationSection(w, 1, 2));
                 checkStripe(route);
             };
@@ -5069,7 +5109,7 @@ class UiTests final : public QObject
                 return img.pixelColor(qRound(pf::ui::StateStripeGap * img.devicePixelRatio()) + 1, img.height() / 2);
             };
             QCOMPARE(markerColor(route), pf::ui::accentColor());
-            QCOMPARE(markerColor(code), code->property("disclosureHover").toBool() ? pf::ui::border() : pf::ui::selection());
+            QCOMPARE(markerColor(code), pf::ui::selection());
             QVERIFY(techHeading->font().weight() > route->font().weight());
             QVERIFY(code->width() >= 32 + code->fontMetrics().horizontalAdvance(code->text()));
             QCOMPARE(route->width(), sidebar->width() - 1);
@@ -6375,6 +6415,61 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().json(), before);
     }
 
+    void importedStockDefaultsAndSavedChoices()
+    {
+        QTemporaryDir tmp;
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto file = tmp.filePath("prepared.pfpart");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        w.selectMachiningSection(1);
+        auto* stock = w.findChild<QComboBox*>("profileStockType");
+        auto* blank = w.findChild<QCheckBox*>("profile_simulationBlank");
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.parameters().s("controller"), QString("sinumerik840dsl"));
+        QVERIFY(stock && stock->isVisible() && stock->currentIndex() == 1);
+        QVERIFY(blank && blank->isVisible() && !blank->isChecked());
+        QCOMPARE(w.parameters().n("stockBore"), 0.);
+        const auto hasDrill = [&] {
+            const auto& steps = w.currentProject()->programs.first().transitions;
+            return std::ranges::count(steps, QString("drill"), &pf::Transition::kind);
+        };
+        QCOMPARE(hasDrill(), 1);
+        QVERIFY(!w.currentProject()->programs.first().text.contains("WORKPIECE"));
+        screenshot(w, "default-solid-stock");
+        auto* group = w.findChild<QToolButton*>("allowanceGroup");
+        QVERIFY(group && group->isVisible());
+        QTest::mouseMove(w.windowHandle(), w.rect().center());
+        QTest::mouseMove(w.windowHandle(), group->mapTo(&w, group->rect().center()));
+        QTRY_VERIFY(hasAccent(group->grab(QRect(0, 0, 16, group->height())).toImage()));
+        QTest::mouseMove(w.windowHandle(), stock->mapTo(&w, stock->rect().center()));
+        QTRY_VERIFY(hasAccent(stock->grab(QRect(stock->width() - 20, 0, 19, stock->height())).toImage()));
+        QTRY_VERIFY(!hasAccent(group->grab(QRect(0, 0, 16, group->height())).toImage()));
+        QTest::mouseClick(blank, Qt::LeftButton);
+        QTRY_VERIFY(w.isReady() && w.currentProject()->programs.first().text.contains("\"CYLINDER\""));
+        stock->setCurrentIndex(0);
+        QTRY_VERIFY(w.isReady() && w.currentProject()->programs.first().text.contains("\"PIPE\""));
+        QCOMPARE(w.parameters().n("stockBore"), 45.);
+        QCOMPARE(hasDrill(), 0);
+        QVERIFY(w.saveProject(file));
+
+        QVERIFY(w.openProject(root.filePath("Модели/Приводной вал 148 с четырьмя шейками.step")));
+        w.selectMachiningSection(1);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.parameters().n("stockBore"), 0.);
+        QVERIFY(!stock->isVisible() && !blank->isChecked());
+        QCOMPARE(hasDrill(), 0);
+        QVERIFY(!w.currentProject()->programs.first().text.contains("WORKPIECE"));
+        QVERIFY(w.openProject(file));
+        w.selectMachiningSection(1);
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(stock->isVisible() && stock->currentIndex() == 0 && blank->isChecked());
+        QCOMPARE(w.parameters().n("stockBore"), 45.);
+        QCOMPARE(hasDrill(), 0);
+        QVERIFY(w.currentProject()->programs.first().text.contains("\"PIPE\""));
+    }
+
     void drillAndToolTable()
     {
         QTemporaryDir tmp;
@@ -6383,6 +6478,7 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        useHollowStockWithoutDrill(w);
         prepareImported(w, path);
         w.selectMachiningSection(1);
         auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
@@ -10702,6 +10798,7 @@ class UiTests final : public QObject
                     const auto previous = scale->text();
                     QTest::mouseClick(scale, Qt::LeftButton);
                     QTRY_VERIFY(menu->isVisible());
+                    QTRY_VERIFY(hasAccent(scale->grab(QRect(scale->width() - 21, scale->height() / 2 - 6, 18, 12)).toImage()));
                     QCOMPARE(scale->text(), previous);
                 };
                 const auto pick = [&](int percent) {
@@ -12580,12 +12677,6 @@ class UiTests final : public QObject
     {
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
-        auto profile = pf::profileOf(p);
-        p.set("autoStockBore", false);
-        p.set("stockBore", 0.);
-        profile.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
-        profile.drilling = {"axial", .12, 340};
-        p.set("turning", profile.json());
         const auto result = pf::generate(p);
         QVERIFY(result.ok());
         pf::ui::InspectionView view;
@@ -14269,10 +14360,7 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         w.selectMachiningSection(1);
         auto blank = w.findChild<QCheckBox*>("simulationBlank");
-        QVERIFY(blank && blank->isVisible() && blank->isChecked());
-        QVERIFY(w.currentProject()->programs[0].text.contains("WORKPIECE"));
-        QTest::mouseClick(blank, Qt::LeftButton);
-        QTRY_VERIFY(w.isReady());
+        QVERIFY(blank && blank->isVisible() && !blank->isChecked());
         QVERIFY(!w.parameters().b("simulationBlank"));
         QVERIFY(!w.currentProject()->programs[0].text.contains("WORKPIECE"));
         QTemporaryDir kit;
@@ -14486,7 +14574,15 @@ class UiTests final : public QObject
         spinOption.frame = spin.hasFrame();
         spinOption.buttonSymbols = spin.buttonSymbols();
         const auto up = spin.style()->subControlRect(QStyle::CC_SpinBox, &spinOption, QStyle::SC_SpinBoxUp, &spin);
+        const auto down = spin.style()->subControlRect(QStyle::CC_SpinBox, &spinOption, QStyle::SC_SpinBoxDown, &spin);
         QVERIFY(!up.isEmpty());
+        QVERIFY(!down.isEmpty());
+        QTest::mouseMove(panel.windowHandle(), spin.mapTo(&panel, up.center()));
+        QTRY_VERIFY(hasAccent(spin.grab(up).toImage()));
+        QVERIFY(!hasAccent(spin.grab(down).toImage()));
+        QTest::mouseMove(panel.windowHandle(), spin.mapTo(&panel, down.center()));
+        QTRY_VERIFY(hasAccent(spin.grab(down).toImage()));
+        QVERIFY(!hasAccent(spin.grab(up).toImage()));
         QTest::mouseClick(&spin, Qt::LeftButton, Qt::NoModifier, up.center());
         QCOMPARE(spin.value(), 13.5);
         QCOMPARE(panel.childAt(command.geometry().center()), &command);

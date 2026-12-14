@@ -130,6 +130,9 @@ Parameters decodeParameters(const QByteArray& bytes)
                                    ? QJsonValue::Bool : defaults.json()[it.key()].type()))
                 fail("Неверный тип параметра: " + it.key());
         Parameters p(values);
+        // Projects written before this option existed always included WORKPIECE.
+        if (!values.contains("simulationBlank"))
+            p.set("simulationBlank", true);
         auto pr = TurningProfile::fromJson(root["profile"].toObject());
         if (pr.outer.isEmpty())
             fail("В проекте нет наружных поверхностей.");
@@ -172,6 +175,8 @@ Parameters decodeParameters(const QByteArray& bytes)
             fail("Неверный тип параметра: " + i.key());
     }
     Parameters p(root);
+    if (!root.contains("simulationBlank"))
+        p.set("simulationBlank", true);
     const auto errors = validate(p);
     if (!errors.isEmpty())
         fail(errors.first().message);

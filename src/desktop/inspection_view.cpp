@@ -164,7 +164,8 @@ class TreeToggle final : public QToolButton
             p.fillRect(rect(), selection());
         p.setRenderHint(QPainter::Antialiasing);
         p.translate(QRectF(rect()).center());
-        p.setPen(QPen(isEnabled() ? ink() : muted(), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        const bool hot = isEnabled() && (underMouse() || isDown());
+        p.setPen(QPen(hot ? accentColor() : isEnabled() ? ink() : muted(), 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         if (fold)
             p.scale(1., -1.);
         for (int y : {-5, 1})

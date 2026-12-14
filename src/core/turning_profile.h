@@ -134,6 +134,10 @@ ToolDemand toolDemand(const TurningProfile&, const SurfaceCut&, const ProfileToo
 Parameters resolveProfile(Parameters);
 inline constexpr double ProfileGripLength = 25;
 inline constexpr double ProfileOuterStockAllowance = 4, ProfileBoreStockAllowance = 2;
+inline constexpr double StandardDrillDiameters[] = {6., 8., 10., 12., 16., 20., 25., 28., 32., 40., 44., 45.};
+inline constexpr double StandardDrillAngle = 118., StandardDrillReach = 150.;
+QString drillName(double diameter);
+void proposeInitialStock(TurningProfile&, Parameters&);
 std::optional<Calculations> oppositeGrip(const TurningProfile&, const Parameters&);
 QString profileGripProblem(const TurningProfile&, const Calculations&, const std::optional<Calculations>& opposite,
                            const QString& second);

@@ -16,6 +16,17 @@
 
 namespace pf::ui
 {
+void paintDisclosureArrow(QPainter& painter, QPointF center, qreal degrees, const QColor& idle, bool active)
+{
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setPen(QPen(active ? accentColor() : idle, 1.5, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.translate(center);
+    painter.rotate(degrees);
+    painter.drawPolyline(QPolygonF{{-3.5, -1.75}, {0, 1.75}, {3.5, -1.75}});
+    painter.restore();
+}
+
 namespace
 {
 constexpr int SmallText = 9;
@@ -111,6 +122,16 @@ class WidgetStyle final : public QProxyStyle
     {
         if (element == PE_FrameFocusRect && !option->state.testFlag(State_KeyboardFocusChange))
             return;
+        const bool branch = element == PE_IndicatorBranch && option->state.testFlag(State_Children);
+        const bool group = (element == PE_IndicatorArrowDown || element == PE_IndicatorArrowRight) &&
+                           widget && widget->property("stockGroup").toBool();
+        if (branch || group)
+        {
+            const bool expanded = branch ? option->state.testFlag(State_Open) : element == PE_IndicatorArrowDown;
+            const bool hot = option->state.testFlag(State_Enabled) && option->state.testFlag(State_MouseOver);
+            paintDisclosureArrow(*painter, QRectF(option->rect).center(), expanded ? 0 : -90, muted(), hot);
+            return;
+        }
         if (element == PE_IndicatorMenuCheckMark)
         {
             painter->save();

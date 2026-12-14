@@ -102,7 +102,6 @@ Parameters importStep(const QString& path, QByteArray* source, std::stop_token s
     Parameters p;
     p.set("partName", info.completeBaseName().left(45));
     p.set("drawingNumber", "");
-    p.set("autoStock", true);
     proposeRoute(pr, p);
     if (profileCalculations(p, pr).secondClampEnd == 0)
     {
@@ -124,6 +123,7 @@ Parameters importStep(const QString& path, QByteArray* source, std::stop_token s
         });
         pr.derivedBoreId = bore->id;
     }
+    proposeInitialStock(pr, p);
     p.set("turning", pr.json());
     auto result = resolveProfile(p);
     if (source)

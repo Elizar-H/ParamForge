@@ -55,9 +55,8 @@ class CollapseButton final : public QToolButton
         QStylePainter painter(this);
         painter.setRenderHint(QPainter::Antialiasing);
         painter.drawComplexControl(QStyle::CC_ToolButton, option);
-        painter.translate(QRectF(rect()).center());
-        painter.setPen(QPen(palette().color(QPalette::ButtonText), 1.5, Qt::SolidLine, Qt::RoundCap));
-        painter.drawPolyline(QPolygonF{QPointF(2.5, -4.5), QPointF(-2, 0), QPointF(2.5, 4.5)});
+        paintDisclosureArrow(painter, QRectF(rect()).center(), 90, palette().color(QPalette::ButtonText),
+                             isEnabled() && (underMouse() || isDown()));
     }
 };
 }

@@ -26,10 +26,15 @@ constexpr int FileTextInset = 5;
 constexpr int HeadingInset = 28;
 constexpr int ChildInset = 40;
 
+QRect disclosureRect(const QWidget* row)
+{
+    return {0, 0, HeadingInset, row->height()};
+}
+
 // The same silhouettes identify sections with or without captions.
 enum class SectionIcon { None, Sizes, Chamfer, Stock, Tools, Machining, Code, Route, Operation, Details, Expand, Collapse };
 
-void drawSectionIcon(QPainter& p, QPointF center, SectionIcon icon)
+void drawSectionIcon(QPainter& p, QPointF center, SectionIcon icon, bool highlightArrow = false)
 {
     p.save();
     const auto ink = p.pen().color();
@@ -109,6 +114,12 @@ void drawSectionIcon(QPainter& p, QPointF center, SectionIcon icon)
     case SectionIcon::Collapse:
         p.drawRect(QRectF(2, 2, 16, 16));
         line(7, 2, 7, 18);
+        if (highlightArrow)
+        {
+            auto pen = p.pen();
+            pen.setColor(accentColor());
+            p.setPen(pen);
+        }
         if (icon == SectionIcon::Expand)
             path({{11, 7}, {14, 10}, {11, 13}});
         else
@@ -182,27 +193,24 @@ class NavigationEdge final : public QWidget
         auto* row = qobject_cast<QToolButton*>(viewport->childAt(pointer));
         if (row && !row->property("navigationItem").toBool())
             row = nullptr;
+        if (row && row->property("navHeading").toBool() &&
+            !disclosureRect(row).contains(row->mapFrom(viewport, pointer)))
+            row = nullptr;
         if (hovered != row)
         {
             if (hovered)
             {
                 hovered->setProperty("navigationHover", false);
-                hovered->setProperty("disclosureHover", false);
+                if (hovered->property("navHeading").toBool())
+                    hovered->unsetCursor();
                 hovered->update();
             }
             hovered = row;
             if (row)
             {
                 row->setProperty("navigationHover", true);
-                row->update();
-            }
-        }
-        if (row && row->property("navHeading").toBool() && row->arrowType() != Qt::NoArrow)
-        {
-            const bool overArrow = row->mapFrom(viewport, pointer).x() < HeadingInset;
-            if (row->property("disclosureHover").toBool() != overArrow)
-            {
-                row->setProperty("disclosureHover", overArrow);
+                if (row->isEnabled() && row->property("navHeading").toBool())
+                    row->setCursor(Qt::PointingHandCursor);
                 row->update();
             }
         }
@@ -222,7 +230,8 @@ class SidebarToggle final : public QToolButton
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(palette().color(QPalette::ButtonText));
-        drawSectionIcon(p, {width() / 2., height() / 2.}, isChecked() ? SectionIcon::Expand : SectionIcon::Collapse);
+        drawSectionIcon(p, {width() / 2., height() / 2.}, isChecked() ? SectionIcon::Expand : SectionIcon::Collapse,
+                        isEnabled() && (underMouse() || isDown()));
     }
 };
 
@@ -285,6 +294,11 @@ class NavButton final : public QToolButton
     }
 
   protected:
+    bool hitButton(const QPoint& pos) const override
+    {
+        // Keep Tab/Space activation, but only the chevron can fold a group with the mouse.
+        return heading && isCheckable() ? disclosureRect(this).contains(pos) : QToolButton::hitButton(pos);
+    }
     void nextCheckState() override
     {
         if (heading)
@@ -295,8 +309,9 @@ class NavButton final : public QToolButton
         QPainter p(this);
         const auto background = parentWidget()->palette().color(QPalette::Window);
         p.fillRect(rect(), background);
-        if (isEnabled() && property("navigationHover").toBool())
-            p.fillRect(rect(), selection());
+        const bool hot = isEnabled() && property("navigationHover").toBool();
+        if (hot)
+            p.fillRect(heading && isCheckable() ? disclosureRect(this) : rect(), selection());
         p.setRenderHint(QPainter::Antialiasing);
         const auto color = palette().color(isEnabled() ? QPalette::Active : QPalette::Disabled, QPalette::ButtonText);
         p.setPen(color);
@@ -309,19 +324,8 @@ class NavButton final : public QToolButton
         const int inset = heading && isCheckable() ? HeadingInset : ChildInset;
         if (arrow != Qt::NoArrow)
         {
-            p.save();
-            const bool overArrow = property("disclosureHover").toBool();
-            if (overArrow)
-                p.fillRect(QRect(0, 0, HeadingInset, height()), border());
-            p.translate(heading ? HeadingInset / 2. : width() - 12., height() / 2.);
-            if (arrow == Qt::RightArrow)
-                p.rotate(-90);
-            else if (arrow == Qt::LeftArrow)
-                p.rotate(90);
-            p.setPen(QPen(isEnabled() && !overArrow ? muted() : color, 1, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
-            const QPointF points[] = {{-3, -1.5}, {0, 1.5}, {3, -1.5}};
-            p.drawPolyline(points, 3);
-            p.restore();
+            paintDisclosureArrow(p, QRectF(disclosureRect(this)).center(), arrow == Qt::RightArrow ? -90 : 0,
+                                 isEnabled() ? muted() : color, hot);
         }
         if (icon != SectionIcon::None)
         {

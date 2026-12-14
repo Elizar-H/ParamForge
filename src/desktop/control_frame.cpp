@@ -5,6 +5,7 @@
 #include <QComboBox>
 #include <QEvent>
 #include <QFrame>
+#include <QHoverEvent>
 #include <QKeyEvent>
 #include <QLineEdit>
 #include <QPainter>
@@ -28,6 +29,8 @@ class ControlFrame final : public QWidget
         setAttribute(Qt::WA_TransparentForMouseEvents);
         setAttribute(Qt::WA_NoSystemBackground);
         setFocusPolicy(Qt::NoFocus);
+        if (qobject_cast<QAbstractSpinBox*>(control))
+            control->setAttribute(Qt::WA_Hover);
         control->installEventFilter(this);
         setGeometry(control->rect());
         show();
@@ -36,8 +39,20 @@ class ControlFrame final : public QWidget
   protected:
     bool eventFilter(QObject* object, QEvent* event) override
     {
-        if (object == parentWidget() && event->type() == QEvent::Resize)
+        if (object != parentWidget())
+            return false;
+        if (event->type() == QEvent::Resize)
             setGeometry(parentWidget()->rect());
+        else if (qobject_cast<QAbstractSpinBox*>(object))
+        {
+            if (event->type() == QEvent::HoverEnter || event->type() == QEvent::HoverMove)
+                pointer = static_cast<QHoverEvent*>(event)->position().toPoint();
+            else if (event->type() == QEvent::HoverLeave || event->type() == QEvent::Hide)
+                pointer = {-1, -1};
+            else
+                return false;
+            update();
+        }
         return false;
     }
 
@@ -94,21 +109,15 @@ class ControlFrame final : public QWidget
                 option.initFrom(spin);
                 option.buttonSymbols = spin->buttonSymbols();
                 option.frame = spin->hasFrame();
-                painter.save();
-                painter.setRenderHint(QPainter::Antialiasing);
-                painter.setPen(QPen(control->palette().color(QPalette::ButtonText), 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
                 for (const auto part : {QStyle::SC_SpinBoxUp, QStyle::SC_SpinBoxDown})
                 {
                     const auto area = spin->style()->subControlRect(QStyle::CC_SpinBox, &option, part, spin);
                     if (area.isEmpty())
                         continue;
-                    const auto center = QRectF(area).center();
-                    const qreal direction = part == QStyle::SC_SpinBoxUp ? -1 : 1;
-                    painter.drawPolyline(QPolygonF{center + QPointF(-3, -1.5 * direction),
-                                                   center + QPointF(0, 1.5 * direction),
-                                                   center + QPointF(3, -1.5 * direction)});
+                    const bool hot = spin->isEnabled() && !spin->isReadOnly() && area.contains(pointer);
+                    paintDisclosureArrow(painter, QRectF(area).center(), part == QStyle::SC_SpinBoxUp ? 180 : 0,
+                                         spin->palette().color(QPalette::ButtonText), hot);
                 }
-                painter.restore();
             }
             if (focused || control->property("invalidFrame").toBool())
             {
@@ -134,6 +143,9 @@ class ControlFrame final : public QWidget
         painter.setRenderHint(QPainter::Antialiasing);
         painter.fillPath(transform.inverted().map(ring), color);
     }
+
+  private:
+    QPoint pointer{-1, -1};
 };
 
 class ControlFrameInstaller final : public QObject
