@@ -47,6 +47,7 @@ class PartCanvas final : public QWidget
     void dragStarted();
     void nominalDragged(const QString&, double);
     void editRequested(const QString&);
+    void backgroundClicked();
     void dragFinished();
     void dragCancelled(const pf::Parameters&);
 

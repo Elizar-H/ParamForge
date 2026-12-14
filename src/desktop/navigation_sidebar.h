@@ -18,7 +18,7 @@ class NavigationSidebar final : public QWidget
   public:
     enum Group { Part, Technology, Programs, Documents };
     explicit NavigationSidebar(QWidget* parent);
-    QToolButton *fileButton, *backButton;
+    QToolButton *fileButton, *backButton, *expandDimensions;
     QString returnTitle;
     void setReturnSection(int section);
     QVector<QToolButton*> pageButtons;
@@ -31,10 +31,8 @@ class NavigationSidebar final : public QWidget
     {
         return dimensions;
     }
-    void closeSizes()
-    {
-        showDimensions(false);
-    }
+    void showDimensions(bool);
+    void fitDimensions();
     bool isCompact() const
     {
         return compact;
@@ -52,7 +50,6 @@ class NavigationSidebar final : public QWidget
   private:
     void arrange();
     void addSection(Group, const QString& text);
-    void showDimensions(bool);
     QGridLayout* grid;
     QVector<QWidget*> groupLines;
     QBoxLayout* top;

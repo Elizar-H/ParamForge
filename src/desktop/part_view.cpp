@@ -443,7 +443,12 @@ void PartCanvas::mouseReleaseEvent(QMouseEvent* e)
         return;
     }
     if (!dragging)
+    {
+        if ((e->position() - down).manhattanLength() < QApplication::startDragDistance() &&
+            dimensionAt(e->position()).isEmpty())
+            Q_EMIT backgroundClicked();
         return;
+    }
     const bool changed = moved;
     dragging = false;
     releaseMouse();
@@ -543,6 +548,8 @@ PartView::PartView(QWidget* parent) : QWidget(parent)
     canvas = new PartCanvas(views);
     layout->insertWidget(0, sizePanel);
     model = new Part3D(views);
+    connect(canvas, &PartCanvas::backgroundClicked, sizePanel, &DimensionPanel::dismissEditor);
+    connect(model, &Part3D::backgroundClicked, sizePanel, &DimensionPanel::dismissEditor);
     connect(sizePanel, &DimensionPanel::activeDimensionChanged, this, [this](const QString& key)
     {
         const auto surfaces = surfacesForSize(key);

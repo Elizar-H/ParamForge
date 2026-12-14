@@ -26,17 +26,18 @@ namespace
 enum SurfaceColumn { SetupColumn, SurfaceName, Diameter, Length, Actions, ColumnCount };
 
 // Align each number with its own group of links for a through bore.
-class SetupDelegate final : public QStyledItemDelegate
+class SetupDelegate final : public ItemDelegate
 {
   public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    using ItemDelegate::ItemDelegate;
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
         const auto text = index.data().toString();
-        if (!text.contains('\n'))
-            return QStyledItemDelegate::paint(painter, option, index);
+        if ((index.column() != SetupColumn && index.column() != Actions) || !text.contains('\n'))
+            return ItemDelegate::paint(painter, option, index);
         QStyleOptionViewItem line(option);
         initStyleOption(&line, index);
+        line.state &= ~QStyle::State_HasFocus;
         const auto parts = text.split('\n');
         for (int i = 0; i < parts.size(); ++i)
         {
@@ -45,35 +46,25 @@ class SetupDelegate final : public QStyledItemDelegate
             line.text = parts.at(i);
             option.widget->style()->drawControl(QStyle::CE_ItemViewItem, &line, painter, option.widget);
         }
+        paintKeyboardFocus(painter, option, option.rect);
     }
 };
-
-QString stageLabel(PathStage stage)
-{
-    switch (stage)
-    {
-    case PathStage::Rough: return QObject::tr("Черновая");
-    case PathStage::Finish: return QObject::tr("Чистовая");
-    case PathStage::Turning: return QObject::tr("Без чистового");
-    case PathStage::Drill: return QObject::tr("Сверление");
-    }
-    return {};
-}
 } // namespace
 
 ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
 {
     setObjectName("toolAssignments");
-    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+    setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
     addPanelDivider(this, Qt::TopEdge);
     auto* layout = new QVBoxLayout(this);
+    layout->setVerticalSizeConstraint(QLayout::SetMinAndMaxSize);
     layout->setContentsMargins(0, 3, 0, 0);
     layout->setSpacing(2);
     auto* header = new QHBoxLayout;
     header->setSpacing(4);
     title = new QLabel(this);
     title->setObjectName("toolAssignmentsTitle");
-    title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Preferred);
+    title->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
     title->setMinimumWidth(1);
     title->setTextFormat(Qt::PlainText);
     auto heading = title->font();
@@ -89,19 +80,26 @@ ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
         header->addWidget(b);
         return b;
     };
-    all = button("showAssignedSurfaces");
     change = button("assignTool");
     apply = button("applyToolAssignment");
     header->addStretch();
+    all = button("showAssignedSurfaces");
+    all->setProperty("toolAction", true);
+    all->setProperty("flatSelection", true);
+    all->setIcon(allItemsIcon());
+    all->setIconSize({16, 16});
+    all->setCursor(Qt::PointingHandCursor);
+    all->setToolTip(tr("Показать все поверхности инструмента"));
+    all->setAccessibleName(all->toolTip());
     layout->addLayout(header);
     table = new QTableWidget(0, ColumnCount, this);
     table->setObjectName("toolSurfaces");
-    table->setItemDelegateForColumn(SetupColumn, new SetupDelegate(table));
-    table->setItemDelegateForColumn(Actions, new SetupDelegate(table));
+    table->setItemDelegate(new SetupDelegate(table));
     table->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
     table->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     table->setSelectionBehavior(QAbstractItemView::SelectRows);
-    table->setSelectionMode(QAbstractItemView::SingleSelection);
+    table->setSelectionMode(QAbstractItemView::ExtendedSelection);
+    table->setWhatsThis(tr("Ctrl — добавить или убрать поверхность, Shift — выбрать диапазон, Ctrl+A — выбрать все."));
     table->setEditTriggers(QAbstractItemView::NoEditTriggers);
     table->setShowGrid(false);
     table->setWordWrap(true);
@@ -116,7 +114,6 @@ ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
     table->horizontalHeader()->setSectionResizeMode(QHeaderView::Fixed);
     table->verticalHeader()->setDefaultSectionSize(std::max(24, fontMetrics().height() + 6));
     layout->addWidget(table, 1);
-    header->setAlignment(Qt::AlignTop);
     table->installEventFilter(this);
     table->viewport()->installEventFilter(this);
     connect(table->verticalScrollBar(), &QScrollBar::valueChanged, this, &ToolAssignments::positionEditor);
@@ -128,7 +125,7 @@ ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
         const auto row = table->rowAt(at.y());
         if (assigning || row < 0 || row >= assigned.size())
             return;
-        table->setCurrentCell(row, SurfaceName);
+        table->setCurrentCell(row, SurfaceName, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
         auto* menu = new QMenu(table);
         menu->setAttribute(Qt::WA_DeleteOnClose);
         const auto action = [this, menu, row, id = selected](int column, const QString& label)
@@ -156,13 +153,7 @@ ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
     connect(all, &QPushButton::clicked, this, [this]
     {
         cancelEditor();
-        selected.clear();
-        table->setCurrentCell(-1, -1);
-        updateActions();
-        if (assigning)
-            Q_EMIT previewChanged();
-        else
-            Q_EMIT surfaceSelected({});
+        table->selectionModel()->clear();
     });
     connect(change, &QPushButton::clicked, this, [this]
     {
@@ -171,10 +162,8 @@ ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
         populate();
         Q_EMIT previewChanged();
     });
-    connect(table, &QTableWidget::currentCellChanged, this, [this](int row)
+    connect(table, &QTableWidget::itemSelectionChanged, this, [this]
     {
-        if (row < 0)
-            return;
         if (assigning)
         {
             updateActions();
@@ -182,26 +171,25 @@ ToolAssignments::ToolAssignments(QWidget* parent) : QWidget(parent)
         }
         else
         {
-            if (editing != assigned.at(row).id)
+            selected = selectedIds();
+            if (selected.size() != 1 || editing != selected.first())
                 cancelEditor();
-            selected = assigned.at(row).id;
             updateActions();
-            Q_EMIT surfaceSelected(selected);
+            Q_EMIT surfacesSelected(selected);
         }
     });
     connect(apply, &QPushButton::clicked, this, [this]
     {
-        const auto id = preview();
-        if (id.isEmpty() || !comparison.isEmpty())
-            return;
-        assigning = false;
-        Q_EMIT assignmentRequested(id);
+        const auto ids = preview();
+        if (!ids.isEmpty() && comparison.isEmpty())
+            Q_EMIT assignmentRequested(ids);
     });
 }
 
 void ToolAssignments::addDrillingControls(QPushButton* assign, QPushButton* settings)
 {
     drillingControls = new QWidget(this);
+    drillingControls->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
     auto* column = new QVBoxLayout(drillingControls);
     column->setContentsMargins(0, 0, 0, 0);
     column->addWidget(assign);
@@ -223,7 +211,7 @@ void ToolAssignments::startEdit(int row, int column)
     if (use.length.isEmpty() || column < SurfaceName || column > Length)
         return;
     cancelEditor();
-    table->setCurrentCell(row, column);
+    table->setCurrentCell(row, column, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
     auto* item = table->item(row, column);
     table->scrollToItem(item);
     editing = use.id;
@@ -353,9 +341,9 @@ bool ToolAssignments::eventFilter(QObject* object, QEvent* e)
     }
     if (object == table)
     {
-        if (key == Qt::Key_Escape && all->isVisible())
+        if (key == Qt::Key_Escape && table->selectionModel()->hasSelection())
         {
-            all->click();
+            table->selectionModel()->clear();
             return true;
         }
         if (!assigning && (key == Qt::Key_F2 || key == Qt::Key_Return || key == Qt::Key_Enter))
@@ -414,15 +402,14 @@ void ToolAssignments::setProject(const Project* project)
         {
             if (!program.verification.ok)
                 continue;
-            const auto stages = pathStages(project->parameters, program.transitions);
-            for (qsizetype i = 0; i < program.transitions.size(); ++i)
+            for (const auto& step : program.transitions)
             {
-                const auto& step = program.transitions[i];
                 const auto tool = tools.constFind(step.tool);
                 if (tool == tools.cend() || tool->corrector != step.corrector || step.blocks.isEmpty())
                     continue;
                 next[tool->id][step.surface].append({program.setupId, step.id, step.title, step.blocks.first(),
-                                                     stages[i], step.finishesShoulder});
+                                                     pathStage(step), step.finishesShoulder, step.endChamfer,
+                                                     program.setup.flipped});
             }
         }
     }
@@ -433,10 +420,28 @@ void ToolAssignments::setProject(const Project* project)
         populate();
 }
 
-bool ToolAssignments::finishesShoulder(const QString& tool, const QString& surface) const
+QStringList ToolAssignments::additionalEdges(const QStringList& tools, const QStringList& surfaces) const
 {
-    const auto frames = references.value(tool).value(surface);
-    return std::any_of(frames.cbegin(), frames.cend(), [](const Frame& frame) { return frame.finishesShoulder; });
+    // One cylinder can have a chamfer at each end. Use the actual setup and
+    // cutter from each transition, even after the operations are renumbered.
+    QStringList edges;
+    for (const auto& tool : tools)
+    {
+        const auto assignedFrames = references.value(tool);
+        for (const auto& id : surfaces)
+        {
+            const auto frames = assignedFrames.value(id);
+            for (const auto& frame : frames)
+            {
+                if (frame.finishesShoulder)
+                    edges << id + "/shoulder";
+                if (frame.chamfer)
+                    edges << id + (frame.flipped ? "/backChamfer" : "/frontChamfer");
+            }
+        }
+    }
+    edges.removeDuplicates();
+    return edges;
 }
 
 QStringList ToolAssignments::programsFor(const QString& tool) const
@@ -455,6 +460,7 @@ void ToolAssignments::changeEvent(QEvent* event)
     QWidget::changeEvent(event);
     if (event->type() == QEvent::FontChange || event->type() == QEvent::PaletteChange)
     {
+        all->setIcon(allItemsIcon());
         table->verticalHeader()->setDefaultSectionSize(std::max(24, fontMetrics().height() + 6));
         populate(preview());
     }
@@ -464,16 +470,25 @@ QWidget* ToolAssignments::frameLinks(int row, const QString& surface, const QLis
 {
     auto* cell = new QWidget(table);
     auto* grid = new QGridLayout(cell);
-    grid->setContentsMargins(2, 0, 2, 0);
-    grid->setHorizontalSpacing(8);
+    grid->setContentsMargins(0, 0, 0, 0);
+    grid->setHorizontalSpacing(4);
     grid->setVerticalSpacing(0);
-    QString setup;
-    int group = -1, column = 0;
-    for (const auto& frame : frames)
+    // Keep a land's two stages together even when its finishing chamfer
+    // precedes the longitudinal pass in the NC program.
+    auto links = frames;
+    std::stable_sort(links.begin(), links.end(), [](const Frame& a, const Frame& b)
     {
-        if (setup != frame.setup || column == (stacked ? 1 : 2))
+        return a.setup == b.setup ? a.chamfer < b.chamfer : a.setup < b.setup;
+    });
+    QString setup;
+    bool chamfer = false;
+    int group = -1, column = 0;
+    for (const auto& frame : links)
+    {
+        if (setup != frame.setup || chamfer != frame.chamfer || column == (stacked ? 1 : 2))
         {
             setup = frame.setup;
+            chamfer = frame.chamfer;
             ++group;
             column = 0;
         }
@@ -482,10 +497,12 @@ QWidget* ToolAssignments::frameLinks(int row, const QString& surface, const QLis
         link->setProperty("flatSelection", true);
         link->setCursor(Qt::PointingHandCursor);
         link->setFocusPolicy(Qt::StrongFocus);
-        link->setText(stageLabel(frame.stage));
+        link->setText(stageLabel(frame.stage, frame.chamfer));
         link->setIcon(strokeIcon(stageColor(frame.stage)));
         link->setIconSize({10, 12});
         link->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+        link->ensurePolished();
+        link->setMinimumWidth(link->sizeHint().width());
         const auto hint = tr("%1   %2   N%3").arg(frame.step, frame.title).arg(frame.line);
         link->setToolTip(hint.toHtmlEscaped());
         link->setAccessibleName(hint);
@@ -503,7 +520,7 @@ QWidget* ToolAssignments::frameLinks(int row, const QString& surface, const QLis
 }
 
 void ToolAssignments::setRows(const QString& tool, int number, const QList<Row>& uses, const QList<Row>& targets,
-                              const QString& current)
+                              const QStringList& current)
 {
     const auto t = "T" + QString::number(number);
     if (comparison.isEmpty() && toolId == tool && toolNumber == t && assigned == uses &&
@@ -525,7 +542,7 @@ void ToolAssignments::setRows(const QString& tool, int number, const QList<Row>&
 void ToolAssignments::compare(const QString& caption, const QList<Row>& targets, const QString& valueHeader, bool showIssue)
 {
     cancelEditor();
-    const auto target = comparison.isEmpty() ? QString{} : preview();
+    const auto target = comparison.isEmpty() ? QStringList{} : preview();
     comparison = caption;
     comparisonColumn = valueHeader;
     showIssueInTitle = showIssue;
@@ -538,29 +555,52 @@ void ToolAssignments::compare(const QString& caption, const QList<Row>& targets,
     populate(target);
 }
 
-QString ToolAssignments::preview() const
+QStringList ToolAssignments::selectedIds() const
 {
-    return assigning ? available.value(table->currentRow()).id : QString{};
+    // Current and selected rows differ after Ctrl-click or keyboard navigation.
+    QStringList ids;
+    const auto& rows = assigning ? available : assigned;
+    for (int i = 0; i < rows.size(); ++i)
+        if (table->selectionModel()->isRowSelected(i, {}))
+            ids.append(rows.at(i).id);
+    return ids;
 }
 
-bool ToolAssignments::previewSurface(const QString& id)
+QStringList ToolAssignments::preview() const
 {
-    if (!assigning)
-        return false;
-    for (int i = 0; i < available.size(); ++i)
-        if (available.at(i).id == id)
+    return assigning ? selectedIds() : QStringList{};
+}
+
+bool ToolAssignments::pickSurface(const QString& id, Qt::KeyboardModifiers modifiers)
+{
+    const auto& rows = assigning ? available : assigned;
+    const bool multiple = comparison.isEmpty();
+    const bool add = multiple && modifiers.testFlag(Qt::ControlModifier);
+    const bool range = multiple && modifiers.testFlag(Qt::ShiftModifier);
+    for (int i = 0; i < rows.size(); ++i)
+        if (rows.at(i).id == id)
         {
-            table->setCurrentCell(i, SurfaceName);
-            table->scrollToItem(table->currentItem());
+            if (range && table->currentRow() >= 0)
+            {
+                const int start = std::min(i, table->currentRow()), end = std::max(i, table->currentRow());
+                const QItemSelection selection(table->model()->index(start, 0), table->model()->index(end, Actions));
+                table->selectionModel()->select(selection, add ? QItemSelectionModel::Select :
+                                                                QItemSelectionModel::ClearAndSelect);
+            }
+            else
+                table->setCurrentCell(i, SurfaceName, QItemSelectionModel::Rows |
+                    (add ? QItemSelectionModel::Toggle : QItemSelectionModel::ClearAndSelect));
+            table->scrollToItem(table->item(i, SurfaceName));
             return true;
         }
-    return false;
+    return add || range;
 }
 
-void ToolAssignments::populate(const QString& target)
+void ToolAssignments::populate(const QStringList& targets)
 {
     const QSignalBlocker sync(table);
     const auto& rows = assigning ? available : assigned;
+    table->setSelectionMode(comparison.isEmpty() ? QAbstractItemView::ExtendedSelection : QAbstractItemView::SingleSelection);
     table->clearContents();
     table->setRowCount(int(rows.size()));
     const auto links = references.value(toolId);
@@ -570,17 +610,16 @@ void ToolAssignments::populate(const QString& target)
     table->horizontalHeaderItem(Diameter)->setToolTip(drill ? tr("Диаметр отверстия после сверления")
                                                           : tr("Диаметр поверхности готовой детали"));
     table->horizontalHeaderItem(Length)->setToolTip(tr("Длина участка вдоль оси детали"));
+    table->horizontalHeaderItem(SurfaceName)->setToolTip(comparison.isEmpty() ? table->whatsThis() : QString{});
     table->setColumnHidden(Actions, !showLinks && !assigning);
     table->horizontalHeaderItem(Actions)->setText(!comparisonColumn.isEmpty() ? comparisonColumn
                                                    : assigning ? tr("Сейчас") : tr("Переходы"));
     table->horizontalHeaderItem(Actions)->setToolTip(comparisonColumn.isEmpty() ? QString{} :
         drill ? tr("Глубина сверления до вершины сверла") : tr("Требуемая глубина обработки для выбранного инструмента"));
-    int current = -1;
+    const auto& selection = assigning ? targets : selected;
     for (int i = 0; i < rows.size(); ++i)
     {
         const auto& row = rows.at(i);
-        if (row.id == (assigning ? target : selected))
-            current = i;
         table->setItem(i, SetupColumn, new QTableWidgetItem(row.setup));
         table->item(i, SetupColumn)->setData(Qt::UserRole, row.id);
         table->setItem(i, SurfaceName, new QTableWidgetItem(row.surface));
@@ -609,8 +648,11 @@ void ToolAssignments::populate(const QString& target)
             table->setCellWidget(i, Actions, frameLinks(i, row.id, links.value(row.id)));
     }
     table->setVisible(!rows.isEmpty());
-    table->setCurrentCell(current, current < 0 ? -1 : std::max(0, editColumn));
-    if (current < 0)
+    table->selectionModel()->clear();
+    for (int i = 0; i < rows.size(); ++i)
+        if (selection.contains(rows.at(i).id))
+            table->setCurrentCell(i, std::max(0, editColumn), QItemSelectionModel::Select | QItemSelectionModel::Rows);
+    if (table->currentRow() < 0)
         table->scrollToTop();
     fitHeights();
 }
@@ -619,7 +661,10 @@ void ToolAssignments::fitHeights()
 {
     updateActions();
     const auto fm = table->fontMetrics();
-    const int space = table->viewport()->width();
+    // A visible scrollbar may itself cause wrapping. Measure the unscrolled
+    // table first, independently of the direction the window was resized.
+    const auto full = table->maximumViewportSize();
+    const int space = full.width();
     const bool detailed = space >= 33 * fm.height();
     const bool drill = table->isColumnHidden(Length);
     const auto diameterCaption = drill ? tr("Ø отверстия, мм") : detailed ? tr("Ø детали, мм") : tr("Ø, мм");
@@ -654,7 +699,12 @@ void ToolAssignments::fitHeights()
         // Reserve a readable surface name before placing the two phase links
         // side by side. Use the same threshold when growing and shrinking.
         const int room = space - setup - diameter - length;
-        const int pair = fm.horizontalAdvance(tr("Черновая")) + fm.horizontalAdvance(tr("Чистовая")) + 60;
+        int linkWidth = 0;
+        for (int i = 0; i < table->rowCount(); ++i)
+            if (const auto* cell = table->cellWidget(i, Actions))
+                for (auto* link : cell->findChildren<QToolButton*>())
+                    linkWidth = std::max(linkWidth, link->sizeHint().width());
+        const int pair = 2 * linkWidth + 8;
         const bool stack = room < pair + fm.horizontalAdvance(tr("Отверстие")) + 14;
         if (stack != stacked)
         {
@@ -670,64 +720,90 @@ void ToolAssignments::fitHeights()
     }
     const int actions = fit(Actions, assigning ? space / 6 : stacked || drill ? space / 4 : space / 3);
     // Keep an identifiable surface even if the remaining columns must scroll.
-    const int availableWidth = space - setup - diameter - length - actions;
-    table->setColumnWidth(SurfaceName, std::max(availableWidth, fm.horizontalAdvance(tr("Отверстие")) + 14));
-    const int width = table->columnWidth(SurfaceName) - 14;
+    const int fixed = setup + diameter + length + actions;
+    const auto nameWidth = [&](int available) { return std::max(available - fixed - 14, fm.horizontalAdvance(tr("Участок"))); };
+    const auto rowHeight = [&](int row, int width)
+    {
+        int height = table->verticalHeader()->defaultSectionSize();
+        if (const auto* surface = table->item(row, SurfaceName); surface &&
+            (fm.horizontalAdvance(surface->text()) > width || table->item(row, SetupColumn)->text().contains('\n')))
+            height += fm.lineSpacing();
+        if (auto* cell = table->cellWidget(row, Actions))
+            height = std::max(height, cell->sizeHint().height() + 2);
+        return height;
+    };
+    int width = nameWidth(space);
+    int needed = 0;
+    for (int i = 0; i < table->rowCount(); ++i)
+        needed += rowHeight(i, width);
+    if (needed > full.height())
+        width = nameWidth(space - table->verticalScrollBar()->sizeHint().width());
+    table->setColumnWidth(SurfaceName, width + 14);
     const auto heading = fm.horizontalAdvance(tr("Поверхность детали")) <= width ? tr("Поверхность детали")
                          : fm.horizontalAdvance(tr("Поверхность")) <= width ? tr("Поверхность") : tr("Участок");
     if (table->horizontalHeaderItem(SurfaceName)->text() != heading)
         table->horizontalHeaderItem(SurfaceName)->setText(heading);
     for (int i = 0; i < table->rowCount(); ++i)
-    {
-        int height = table->verticalHeader()->defaultSectionSize();
-        if (const auto* surface = table->item(i, SurfaceName); surface &&
-            (fm.horizontalAdvance(surface->text()) > width || table->item(i, SetupColumn)->text().contains('\n')))
-            height += fm.lineSpacing();
-        if (auto* cell = table->cellWidget(i, Actions))
-            height = std::max(height, cell->sizeHint().height() + 2);
-        table->setRowHeight(i, height);
-    }
-    // Reserve room only for actual surfaces. Drill controls share the
-    // left form and have their own height instead of covering the drawing.
-    const int row = table->verticalHeader()->defaultSectionSize();
-    const int rows = std::min(table->verticalHeader()->length(), 6 * row);
+        table->setRowHeight(i, rowHeight(i, width));
+    // Share the available height with the tool list, up to the actual last row.
+    const int rows = table->verticalHeader()->length();
     const int bar = space < table->horizontalHeader()->length() ? table->horizontalScrollBar()->sizeHint().height() : 0;
-    table->setFixedHeight(table->horizontalHeader()->sizeHint().height() + rows + 2 * table->frameWidth() + bar);
+    const int chrome = table->horizontalHeader()->sizeHint().height() + 2 * table->frameWidth() + bar;
+    table->setMinimumHeight(chrome + std::min(rows, 2 * table->verticalHeader()->defaultSectionSize()));
+    table->setMaximumHeight(chrome + rows);
     positionEditor();
 }
 
 void ToolAssignments::updateActions()
 {
     const bool free = assigned.isEmpty();
-    const auto candidate = available.value(table->currentRow());
+    const auto ids = preview();
+    Row candidate;
+    bool mixedScope = false;
+    for (const auto& row : available)
+        if (ids.contains(row.id))
+        {
+            if (candidate.id.isEmpty())
+                candidate = row;
+            else
+            {
+                mixedScope |= candidate.scope != row.scope;
+                if (candidate.previous != row.previous)
+                    candidate.previous.clear();
+            }
+        }
     if (!comparison.isEmpty())
         title->setText(showIssueInTitle && !candidate.issue.isEmpty() ? candidate.issue : comparison);
+    else if (mixedScope)
+        title->setText(tr("Разные проходы"));
     else if (assigning && !candidate.id.isEmpty())
-        title->setText(candidate.scope == Row::Scope::RoughOnly ? tr("Только черновая") :
-                       candidate.scope == Row::Scope::Both ? tr("Черновая и чистовая") : tr("Без чистового"));
+        title->setText(candidate.scope == Row::Scope::RoughOnly ? tr("Только черновой") :
+                       candidate.scope == Row::Scope::Both ? tr("Черновой и чистовой") : stageLabel(PathStage::Rough));
     else
         title->setText(free ? tr("%1 · Не назначен").arg(toolNumber)
                             : assigning ? tr("Назначить %1").arg(toolNumber) : tr("Поверхности %1").arg(toolNumber));
     table->setAccessibleName(title->text());
     title->setToolTip(title->fontMetrics().horizontalAdvance(title->text()) > title->width() ? title->text() : QString{});
-    all->setText(tr("Все"));
-    all->setToolTip(tr("Показать все поверхности инструмента"));
-    title->setMinimumHeight(all->sizeHint().height());
+    const int side = std::max(26, fontMetrics().height() + 10);
+    all->setFixedSize(side, side);
+    title->setMinimumHeight(side);
     all->setVisible((!assigning && assigned.size() > 1 && !selected.isEmpty()) ||
                     (!comparison.isEmpty() && available.size() > 1 && !candidate.id.isEmpty()));
     change->setVisible(!free && !available.isEmpty());
     change->setText(assigning ? tr("Отмена") : tr("Назначить…"));
     apply->setVisible(assigning && comparison.isEmpty() && (free || !candidate.id.isEmpty()));
-    apply->setEnabled(comparison.isEmpty() && !preview().isEmpty());
-    const auto action = candidate.previous.isEmpty() ? tr("Назначить %1").arg(toolNumber)
-                                                     : tr("Заменить %1 на %2").arg(candidate.previous, toolNumber);
+    apply->setEnabled(comparison.isEmpty() && !ids.isEmpty());
+    const auto count = ids.size() > 1 ? tr(" (%1)").arg(ids.size()) : QString{};
+    const auto action = (candidate.previous.isEmpty() ? tr("Назначить %1").arg(toolNumber)
+                                                      : tr("Заменить %1 на %2").arg(candidate.previous, toolNumber)) + count;
+    apply->setToolTip(mixedScope ? tr("Отдельно назначенные чистовые инструменты сохранятся.") : action);
     apply->setAccessibleName(action);
     const int room = width() - layout()->contentsMargins().left() - layout()->contentsMargins().right() -
                      (change->isHidden() ? 0 : change->sizeHint().width() + 4);
     const bool crowded = title->sizeHint().width() + apply->fontMetrics().horizontalAdvance(action) + 32 > room;
     if (crowded && !candidate.previous.isEmpty())
     {
-        auto label = tr("%1 → %2").arg(candidate.previous, toolNumber);
+        auto label = tr("%1 → %2").arg(candidate.previous, toolNumber) + count;
         if (apply->fontMetrics().horizontalAdvance(label) + 22 > room)
             label.remove(' ');
         apply->setText(label);

@@ -84,8 +84,11 @@ static QVector<ProfileTask> setupTasks(const TurningProfile& pr, const QString& 
         tasks.append({ProfileTask::Chamfer, 0, false, inside});
         tasks += grooveRough;
         tasks += grooveFinish;
-        tasks += finish;
+        // The chamfer starts the longitudinal finish contour at the faced end.
+        if (!finish.isEmpty() && !pr.land(pr.cuts[finish.first().cutIndex].surface))
+            tasks.append(finish.takeFirst());
         tasks.append({ProfileTask::Chamfer, 0, true, inside});
+        tasks += finish;
     }
     return tasks;
 }
@@ -109,6 +112,7 @@ static QVector<ProfilePassStage> profilePassStages(const Parameters& p, const Su
 struct ProfileStroke
 {
     double coordinate, first, last;
+    double plungeStock = 0;
 };
 
 // A pass across another land can remove its entire finishing allowance before its assigned tool arrives.
@@ -169,12 +173,27 @@ static void grooveStrokes(AxialStock& stock, const ProfileTool& tool, double beg
                 continue;
             if (++totalPasses > 400)
                 throw std::length_error("Для выбранной глубины потребуется более 400 проходов.");
-            strokes.append({coordinate, front, rear});
-            const double flatBegin = roundTo(front + tool.noseRadius), flatEnd = roundTo(rear - tool.noseRadius);
+            // Strokes are planned before any motions are emitted. Keep the
+            // envelope seen by this insert BEFORE removing its own material.
+            const double incoming = stock.startingDiameter(front, rear, coordinate, AxialStock::Bounds::IncludeWalls);
+            strokes.append({coordinate, front, rear, incoming});
+            // The flat reaches the bottom. The two rounded corners leave at
+            // most one nose radius above it. Round the bound outwards.
+            const double r = std::ceil(tool.noseRadius * 1000 - 1.e-8) / 1000;
+            stock.remove(front, rear, roundTo(coordinate + 2 * r));
+            const double flatBegin = roundTo(front + r), flatEnd = roundTo(rear - r);
             if (flatBegin < flatEnd)
                 stock.remove(flatBegin, flatEnd, coordinate);
         }
     }
+}
+
+static void parkOutside(PlanBuilder& b, double safeZ, double clearOut)
+{
+    // A roughing stroke may have returned to the front at its local diameter.
+    // Restore the full parking radius there, before a tool change or program end.
+    if (b.position && b.position->second == safeZ && b.position->first != clearOut)
+        b.move("G0", clearOut, safeZ, &b.plan.transitions.last());
 }
 
 static void selectProfileTool(PlanBuilder& b, QString& active, const ProfileTool& tool, double safeZ, double clearOut)
@@ -183,6 +202,7 @@ static void selectProfileTool(PlanBuilder& b, QString& active, const ProfileTool
         return;
     if (!active.isEmpty())
     {
+        parkOutside(b, safeZ, clearOut);
         b.emit(InstructionKind::FeedPerMinute);
         b.emit(InstructionKind::CoolantOff);
         b.emit(InstructionKind::Stop);
@@ -199,7 +219,7 @@ static void selectProfileTool(PlanBuilder& b, QString& active, const ProfileTool
 }
 
 static void drillFromFront(PlanBuilder& b, QString& active, const TurningProfile& pr,
-                           const Calculations& c, double safeZ)
+                           const Calculations& c, double safeZ, double rpmMax)
 {
     const auto& tool = *pr.tool(pr.drilling.tool);
     Transition t;
@@ -212,7 +232,7 @@ static void drillFromFront(PlanBuilder& b, QString& active, const TurningProfile
     t.diameter = t.referenceDiameter = c.boreEntryDiameter;
     t.depth = t.diameter / 2;
     t.feed = pr.drilling.feed;
-    t.rpm = pr.drilling.rpm;
+    t.rpm = pr.drilling.asCut().spindleRpm(t.referenceDiameter, rpmMax);
     t.zEnd = -c.drillDepth;
     t.passes.append(t.diameter);
     t.strokes.append({t.zEnd});
@@ -227,24 +247,31 @@ static void drillFromFront(PlanBuilder& b, QString& active, const TurningProfile
     b.plan.transitions.append(t);
 }
 
+static void retractFromChamfer(PlanBuilder& b, Transition& t, double diameter, double safeZ)
+{
+    // Toward the faced end the OD gets smaller and the bore opens up.
+    b.move("G1", diameter, 0., &t);
+    b.move("G0", diameter, safeZ, &t);
+}
+
 // Work in outward radius q: on an OD q = X/2, in a bore q = -X/2.
 // A virtual sharp tip is offset from the nose centre by (-R, -R) in (q, Z).
 // Intersect its compensated cone with the faced plane and the cut cylinder.
-static void cutEndChamfer(PlanBuilder& b, QString& active, int& totalPasses, const TurningProfile& pr,
+static bool cutEndChamfer(PlanBuilder& b, QString& active, int& totalPasses, const TurningProfile& pr,
                              const Land& land, const AxialStock& stock, const Parameters& p, const Calculations& c,
                              bool finishing)
 {
     const bool flipped = b.plan.setup.flipped;
     const auto& chamfer = flipped ? land.backChamfer : land.frontChamfer;
     if (!chamfer.present())
-        return;
+        return false;
     const auto cut = std::find_if(pr.cuts.cbegin(), pr.cuts.cend(), [&](const auto& item) { return item.surface == land.id; });
     if (cut == pr.cuts.cend() || !pr.tool(cut->toolFor(finishing)))
         throw std::domain_error((pr.label(land.id) + ": для обработки фаски нужен назначенный инструмент.").toStdString());
     const auto& tool = *pr.tool(cut->toolFor(finishing));
     const auto side = (flipped != pr.firstEndLeft) ? QString("левый торец") : QString("правый торец");
-    const auto title = (tool.internal ? QString("Фаска отверстия") : QString("Наружная фаска")) + " — " + side;
-    const auto fail = [&](const QString& text) { throw std::domain_error((title + ". " + text).toStdString()); };
+    const auto title = tool.internal ? QString("Фаска отверстия") : QString("Наружная фаска");
+    const auto fail = [&](const QString& text) { throw std::domain_error((title + " — " + side + ". " + text).toStdString()); };
     const double axial = chamfer.axial, radial = chamfer.radial;
     const double divisor = axial + radial + std::hypot(axial, radial);
     const double depth = axial + 2. * tool.noseRadius * axial / divisor;
@@ -281,7 +308,7 @@ static void cutEndChamfer(PlanBuilder& b, QString& active, int& totalPasses, con
         t.finishing = stage.finishing;
         t.kind = tool.internal ? "inner" : "outer";
         t.id = b.nextId();
-        t.title = title + (stage.finishing ? ", чистовая" : cut->finishPass ? ", черновая" : "");
+        t.title = title + " — " + (stage.finishing ? "чистовая" : "черновая") + ", " + side;
         t.tool = "T" + QString::number(tool.number);
         t.corrector = tool.corrector;
         t.toolName = tool.name;
@@ -309,14 +336,18 @@ static void cutEndChamfer(PlanBuilder& b, QString& active, int& totalPasses, con
             b.move("G0", x, safeZ, &t);
             b.move("G1", x, 0., &t);
             b.move("G1", endX, t.zEnd, &t);
-            // Toward the faced end the OD gets smaller and the bore opens up.
-            // Leaving axially at the end diameter clears either bevel.
-            b.move("G1", endX, 0., &t);
-            b.move("G0", endX, safeZ, &t);
+            if (finishing && finalContour)
+            {
+                // Decide whether to retract only when the next real stroke is known.
+                b.plan.transitions.append(t);
+                return true;
+            }
+            retractFromChamfer(b, t, endX, safeZ);
         }
         b.move("G0", c.clearOut, safeZ, &t);
         b.plan.transitions.append(t);
     }
+    return false;
 }
 
 QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
@@ -363,33 +394,52 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
             b.plan.blank = Plan::Blank{allowance, -c.stockLength, c.jawsFrontZ, p.n("stockDiameter"), p.n("stockBore")};
         b.prepare();
         QString active;
-        const auto liftFromShoulder = [&](Transition& t, double diameter, bool betweenPasses = false)
+        double frontStock = allowance;
+        const auto liftOutside = [&](Transition& t, double diameter, double stop, bool cutFromFront)
         {
-            // Break contact with both surfaces on feed. This short diagonal is
-            // independent of the radial clearance for the longitudinal rapid.
-            const double lift = std::min({pr.tool(active)->noseRadius, p.n("clearanceX"), p.n("clearanceZ")});
+            // Separate from the cut on feed, including at the parting plane.
+            const double radius = pr.tool(active)->noseRadius;
+            const double lift = std::min({radius, p.n("clearanceX"), p.n("clearanceZ")});
             const double releaseX = roundTo(diameter + 2 * lift);
-            const double releaseZ = roundTo(t.zEnd + lift);
+            double releaseZ = roundTo(stop + lift);
             b.move("G1", releaseX, releaseZ, &t);
-            // X is programmed in diameters. Finish the radial move at fixed Z
-            // before starting back along the cylinder just cut from the front.
-            const double returnX = betweenPasses ? roundTo(diameter + 2 * p.n("clearanceX")) : c.clearOut;
+            // The nose leaves a rounded corner. Do not start a local rapid until
+            // the entire return lies over the cylinder actually swept on this stroke.
+            const double tangentZ = std::min(frontStock, roundTo(stop + std::ceil(radius * 1000 - 1.e-8) / 1000));
+            if (cutFromFront && releaseZ < tangentZ)
+            {
+                releaseZ = tangentZ;
+                b.move("G1", releaseX, releaseZ, &t);
+            }
+            const double returnX = cutFromFront ? roundTo(diameter + 2 * p.n("clearanceX")) : c.clearOut;
             if (returnX != releaseX)
                 b.move("G0", returnX, releaseZ, &t);
             return returnX;
         };
         // Wait for the next actual stroke. A nominal neighbour may be empty, assigned
         // to the other setup, or require another tool. Never link across such a gap.
-        bool atShoulder = false;
-        const auto leaveShoulder = [&](Transition* next = nullptr, double start = 0.)
+        bool onContour = false;
+        const auto leaveContour = [&](Transition* next = nullptr, double start = 0., ProfileStroke stroke = {})
         {
-            if (!atShoulder)
+            if (!onContour)
                 return false;
-            atShoulder = false;
+            onContour = false;
             auto& prev = b.plan.transitions.last();
+            const bool continues = next && prev.finishing && next->finishing && prev.kind == next->kind &&
+                                   -stroke.last < prev.zEnd;
+            if (prev.endChamfer)
+            {
+                if (continues && next->surface == prev.surface && stroke.first == 0. && stroke.coordinate == prev.diameter)
+                {
+                    next->zStart = prev.zEnd;
+                    return true;
+                }
+                retractFromChamfer(b, prev, prev.diameter, safeZ);
+                b.move("G0", c.clearOut, safeZ, &prev);
+                return false;
+            }
             const bool inside = prev.kind == "inner";
-            if (next && prev.finishing && next->finishing && prev.kind == next->kind &&
-                prev.zEnd == -start && next->zEnd < prev.zEnd &&
+            if (continues && !next->splitBore && prev.zEnd == -start &&
                 std::abs(next->zStart - prev.zEnd) <= pr.tool(active)->noseRadius + .0005 &&
                 (inside ? prev.diameter > next->diameter : prev.diameter < next->diameter))
             {
@@ -404,7 +454,7 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
             }
             else
             {
-                liftFromShoulder(prev, prev.diameter);
+                liftOutside(prev, prev.diameter, prev.zEnd, false);
                 // Approach the separate facing stroke from outside the remaining stock.
                 const double outer = outsideStock.startingDiameter(0., -prev.zEnd, prev.diameter);
                 const double approach = roundTo(outer + 2 * p.n("clearanceX"));
@@ -413,28 +463,28 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                     b.move("G0", approach, safeZ, &prev);
                 b.move("G0", approach, prev.zEnd, &prev);
                 b.move("G1", prev.diameter, prev.zEnd, &prev);
-                liftFromShoulder(prev, prev.diameter);
+                liftOutside(prev, prev.diameter, prev.zEnd, false);
             }
             b.move("G0", c.clearOut, safeZ, &prev);
             return false;
         };
-        double frontStock = allowance;
         for (const auto& task : setupTasks(pr, setup, !flipped && c.drillDepth > 0))
         {
             if (task.action == ProfileTask::Drill)
             {
-                drillFromFront(b, active, pr, c, safeZ);
+                leaveContour();
+                drillFromFront(b, active, pr, c, safeZ, p.n("rpmMax"));
                 boreStock.remove(0., c.cutLength, c.boreEntryDiameter);
                 ++totalPasses;
                 continue;
             }
             if (task.action == ProfileTask::Chamfer)
             {
-                leaveShoulder();
+                leaveContour();
                 const auto& chain = task.inside ? pr.inner : pr.outer;
                 if (!chain.isEmpty())
-                    cutEndChamfer(b, active, totalPasses, pr, flipped ? chain.last() : chain.first(),
-                                  task.inside ? boreStock : outsideStock, p, c, task.finishing);
+                    onContour = cutEndChamfer(b, active, totalPasses, pr, flipped ? chain.last() : chain.first(),
+                                              task.inside ? boreStock : outsideStock, p, c, task.finishing);
                 continue;
             }
             const auto cutIndex = task.cutIndex;
@@ -534,6 +584,10 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                 if (levels.isEmpty() && finishShoulder)
                     levels.append(to);
                 QVector<ProfileStroke> strokes;
+                const double grooveTransferX = groove
+                    ? roundTo(stock.startingDiameter(begin, end, to, AxialStock::Bounds::IncludeWalls) +
+                              2 * p.n("clearanceX"))
+                    : 0.;
                 const auto addStroke = [&](double coordinate, double first, double last)
                 {
                     if (++totalPasses > 400)
@@ -583,8 +637,8 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                                                          { return a.first < b.first; });
                     t.zStart = -nearest->first;
                 }
-                const bool adjacent = !face && !groove && !partial && active == tool.id && strokes.size() == 1;
-                const bool linked = leaveShoulder(adjacent ? &t : nullptr, nearEdge);
+                const bool adjacent = !face && !groove && active == tool.id && strokes.size() == 1;
+                const bool linked = leaveContour(adjacent ? &t : nullptr, nearEdge, strokes.first());
                 selectProfileTool(b, active, tool, safeZ, c.clearOut);
                 b.emit(InstructionKind::Comment, 0, 0,
                        "TR " + t.id + " " +
@@ -603,19 +657,24 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                     {
                         const auto insideX = !flipped && c.drillDepth > 0 ? 0. : std::max(0., c.clearIn);
                         const double approach = roundTo(t.startDiameter + 2 * p.n("clearanceX"));
-                        if (approach < c.clearOut)
+                        if (b.position->first != approach)
                             b.move("G0", approach, safeZ, &t);
                         b.move("G0", approach, coordinate, &t);
                         b.move("G1", insideX, coordinate, &t);
                         frontStock = coordinate;
                         b.move("G0", insideX, safeZ, &t);
                     }
-                    else if (tool.grooveWidth > 0)
+                    else if (groove)
                     {
-                        // The tool's Z reference is its front cutting edge. Its rear edge stays inside the groove.
-                        b.move("G0", c.clearOut, -stroke.first, &t);
+                        // Travel along Z above both lips. Only approach a lower
+                        // local layer radially, with the entire insert in place.
+                        if (b.position->second != -stroke.first)
+                            b.move("G0", b.position->first, -stroke.first, &t);
+                        const double approach = roundTo(stroke.plungeStock + 2 * p.n("clearanceX"));
+                        if (b.position->first != approach)
+                            b.move("G0", approach, -stroke.first, &t);
                         b.move("G1", coordinate, -stroke.first, &t);
-                        b.move("G0", c.clearOut, -stroke.first, &t);
+                        b.move("G0", i + 1 == strokes.size() ? c.clearOut : grooveTransferX, -stroke.first, &t);
                     }
                     else
                     {
@@ -625,36 +684,40 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                         {
                             const double entry = stroke.first == 0 ? roundTo(frontStock + p.n("clearanceZ")) :
                                 roundTo(-stroke.first + std::max(tool.noseRadius, p.n("clearanceZ")));
-                            const double gap = roundTo(coordinate + (inside ? 2 : -2) * p.n("clearanceX"));
-                            const bool open = entry > 0 || (t.finishing && stock.startingDiameter(0., -entry, gap) == gap);
-                            if (open)
+                            double approach = entry > 0 ? coordinate : clearX;
+                            if (entry <= 0 && t.finishing)
                             {
-                                b.move("G0", coordinate, safeZ, &t);
-                                // Approach the remaining face allowance or a verified clear prefix.
-                                if (entry < safeZ)
-                                    b.move("G0", coordinate, entry, &t);
+                                // Approach a separate land over the entire remaining prefix.
+                                // Equal ODs across a groove still require radial clearance.
+                                const double margin = 2 * p.n("clearanceX");
+                                if (!inside)
+                                    approach = std::max(coordinate, roundTo(stock.startingDiameter(
+                                        0., -entry, 0., AxialStock::Bounds::IncludeWalls) + margin));
+                                else
+                                {
+                                    const double gap = roundTo(coordinate + margin);
+                                    if (stock.startingDiameter(0., -entry, gap) == gap)
+                                        approach = coordinate;
+                                }
                             }
-                            else
-                            {
-                                if (inside)
-                                    b.move("G0", clearX, safeZ, &t);
-                                b.move("G0", clearX, entry, &t);
+                            if (b.position->first != approach)
+                                b.move("G0", approach, safeZ, &t);
+                            if (entry < safeZ)
+                                b.move("G0", approach, entry, &t);
+                            if (approach != coordinate)
                                 b.move("G1", coordinate, entry, &t);
-                            }
                         }
                         b.move("G1", coordinate, stop, &t);
                         if (finishShoulder && stop == t.zEnd && i + 1 == strokes.size())
                         {
-                            atShoulder = true;
+                            onContour = true;
                             continue;
                         }
-                        if (shoulder && !inside && stop == t.zEnd)
-                        {
-                            const bool betweenPasses = !finishShoulder && stroke.first == 0 &&
-                                i + 1 < strokes.size() && strokes[i + 1].first == 0 &&
-                                strokes[i + 1].last == stroke.last && strokes[i + 1].coordinate < coordinate;
-                            clearX = liftFromShoulder(t, coordinate, betweenPasses);
-                        }
+                        // A continuous OD cut from the faced end clears its own return
+                        // corridor, regardless of pass number or the next land's length.
+                        const bool cutFromFront = !inside && !t.finishing && !linked && stroke.first == 0;
+                        if (cutFromFront || (shoulder && !inside && stop == t.zEnd))
+                            clearX = liftOutside(t, coordinate, stop, cutFromFront);
                         else
                         {
                             // Back away along the cut before retracting radially beside a shoulder.
@@ -667,8 +730,8 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                             b.move("G0", c.clearOut, safeZ, &t);
                         continue;
                     }
-                    // Between plunges at one depth the insert is already outside the stock.
-                    if (!groove || i + 1 == strokes.size() || strokes[i + 1].coordinate != coordinate)
+                    // Return to the front only when the entire groove stage is done.
+                    if (!groove || i + 1 == strokes.size())
                         b.move("G0", c.clearOut, safeZ, &t);
                 }
                 if (!face && !groove)
@@ -676,7 +739,14 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                     // Across setups only the cylindrical portion swept by the rounded cutting edge
                     // is known to be clear. Leave the corner at the far end for a later approach.
                     const double clearedTo = roundTo(-t.zEnd - tool.noseRadius);
-                    const double clearedFrom = finishLand ? nearEdge : 0.;
+                    double clearedFrom = finishLand ? nearEdge : 0.;
+                    if (finishLand && linked && !inside && nearEdge > 0)
+                    {
+                        // After facing the preceding shoulder the same nose starts
+                        // its cylindrical sweep one radius before the tip on Z.
+                        const double overlap = std::floor(tool.noseRadius * 1000 + 1.e-8) / 1000;
+                        clearedFrom = std::max(0., roundTo(nearEdge - overlap));
+                    }
                     if (clearedTo > clearedFrom)
                         stock.remove(clearedFrom, clearedTo, to);
                     const auto deepest = std::max_element(strokes.cbegin(), strokes.cend(), [](const auto& a, const auto& b)
@@ -688,6 +758,8 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                 b.plan.transitions.append(t);
             }
         }
+        leaveContour();
+        parkOutside(b, safeZ, c.clearOut);
         b.end();
         plans.append(b.plan);
     }

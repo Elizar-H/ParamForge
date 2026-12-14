@@ -45,6 +45,9 @@
 #include <QVBoxLayout>
 #include <QWindow>
 #include <QtConcurrent>
+#ifdef Q_OS_WIN
+#include <qt_windows.h>
+#endif
 #include <algorithm>
 #include <cmath>
 
@@ -461,6 +464,9 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
     });
     createStartPage(create, open);
     layout->addWidget(pages, 0, 2);
+    // Overlay the return arrow on the drawing so a closed list takes no space.
+    layout->addWidget(sidebar->expandDimensions, 0, 2, Qt::AlignLeft | Qt::AlignTop);
+    sidebar->expandDimensions->raise();
     layout->addWidget(stepDropArea, 0, 2);
     auto messageBar = new QWidget(this);
     messageBar->setObjectName("statusRow");
@@ -505,6 +511,7 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
     detailsLayout->addWidget(statusDetailsTitle);
     statusDetailsTable = new QTableWidget(0, 3, statusDetails);
     statusDetailsTable->setObjectName("statusDetailsTable");
+    statusDetailsTable->setItemDelegate(new ItemDelegate(statusDetailsTable));
     statusDetailsTable->setAccessibleName("Сообщения");
     statusDetailsTable->setFrameShape(QFrame::NoFrame);
     statusDetailsTable->setEditTriggers(QAbstractItemView::NoEditTriggers);
@@ -642,14 +649,19 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
     resize(std::min(1280, available.width() - 40), std::min(820, available.height() - 60));
     showStartPage();
 }
-void Window::updateMinimumSize(QScreen* display)
+void Window::updateMinimumSize()
 {
-    if (display)
+    if (auto* display = screen())
     {
         const auto available = display->availableGeometry().size();
-        const auto desktopInsets = display->geometry().size() - available;
-        const auto referenceDesktop = QSize(1920, 1080) - desktopInsets;
-        const QSize outer(referenceDesktop.width() / 2, referenceDesktop.height() / 2);
+        // Windows counts invisible resize borders as well as the frame Qt
+        // reports. Leave room for them on either half of the work area.
+        constexpr int borderAllowance = 24;
+        const int half = available.width() / 2 - borderAllowance;
+        const int unit = std::clamp(half / 16, 608 / 16, 1280 / 16);
+        // On scaled displays a half-width window is tall and narrow. Keep
+        // enough height for the pass list and the editors below the toolbar.
+        const QSize outer(16 * unit, std::max(522, 9 * unit));
         const auto frame = windowHandle() ? windowHandle()->frameMargins() : QMargins{};
         const QSize chrome(frame.left() + frame.right(), frame.top() + frame.bottom());
         setMinimumSize(outer.boundedTo(available) - chrome);
@@ -658,23 +670,31 @@ void Window::updateMinimumSize(QScreen* display)
 void Window::showEvent(QShowEvent* event)
 {
     QMainWindow::showEvent(event);
-    // Apply the minimum once the native frame is known. At high DPI the
-    // minimum may use the whole work area, including the title bar.
-    updateMinimumSize(screen());
-    if (!initialPositionSet && !isMaximized() && !isFullScreen())
+    updateMinimumSize();
+    if (!initialPositionSet)
     {
-        const auto room = screen()->availableGeometry();
-        const auto frame = frameGeometry();
-        const auto origin = frame.topLeft();
-        const QPoint fitted(std::clamp(origin.x(), room.left(), room.left() + std::max(0, room.width() - frame.width())),
-                            std::clamp(origin.y(), room.top(), room.top() + std::max(0, room.height() - frame.height())));
-        if (origin != fitted)
-            move(fitted);
+        initialPositionSet = true;
+        // A window opened on the other monitor can still have the primary
+        // screen's title bar metrics until Windows finishes showing it.
+        QTimer::singleShot(0, this, [this]
+        {
+            updateMinimumSize();
+            if (isMaximized() || isFullScreen() || isMinimized())
+                return;
+            const auto room = screen()->availableGeometry();
+            const auto frame = frameGeometry();
+            const auto origin = frame.topLeft();
+            const QPoint fitted(std::clamp(origin.x(), room.left(), room.left() + std::max(0, room.width() - frame.width())),
+                                std::clamp(origin.y(), room.top(), room.top() + std::max(0, room.height() - frame.height())));
+            if (origin != fitted)
+                move(fitted);
+        });
     }
-    initialPositionSet = true;
     // Handle Explorer drops before a text editor or list under the pointer can consume the URL.
     windowHandle()->installEventFilter(this);
-    connect(windowHandle(), &QWindow::screenChanged, this, &Window::updateMinimumSize, Qt::UniqueConnection);
+    // The new monitor's caption height is available after the DPI change.
+    connect(windowHandle(), &QWindow::screenChanged, this, &Window::updateMinimumSize,
+            Qt::ConnectionType(Qt::QueuedConnection | Qt::UniqueConnection));
 }
 Window::~Window()
 {
@@ -1078,7 +1098,6 @@ void Window::setParameters(const Parameters& p, bool value)
     auto next = resolveStock(p);
     rejectedStep.clear();
     documentOpen = true;
-    sidebar->closeSizes();
     updateDocumentActions();
     part->closeDimension(false);
     if (auto focused = QApplication::focusWidget(); focused && isAncestorOf(focused))
@@ -1101,6 +1120,7 @@ void Window::setParameters(const Parameters& p, bool value)
     modified = value;
     refresh();
     selectPage(currentPage);
+    sidebar->showDimensions(true);
     part->canvas->resetView();
     schedule();
 }
@@ -1444,7 +1464,7 @@ void Window::focusErrorField(const Error& error)
         if (key == "tools")
             selectMachiningSection(2);
         else if (key == "route" || key == "front" || key == "back" || key == "drill" ||
-                 key == "drillFeed" || key == "drillRpm" || shape.land(key))
+                 key == "drillFeed" || key == "drillRpm" || key == "drillSpeed" || shape.land(key))
         {
             selectMachiningSection(3);
             profileProcess->selectCut(key);
@@ -1651,9 +1671,46 @@ bool Window::confirmSave()
     }
     return dialog.clickedButton() == discard;
 }
+#ifdef Q_OS_WIN
+bool Window::nativeEvent(const QByteArray& type, void* message, qintptr* result)
+{
+    // Limit flattening only while dragging a horizontal edge. Windows Snap
+    // can still place the window on either side of the screen.
+    auto* msg = static_cast<MSG*>(message);
+    if (msg->message == WM_SIZING && msg->wParam != WMSZ_LEFT && msg->wParam != WMSZ_RIGHT)
+    {
+        auto& rect = *reinterpret_cast<RECT*>(msg->lParam);
+        const int height = qRound(std::min((rect.right - rect.left) * 9. / 16,
+                                           std::min(720, screen()->availableGeometry().height()) * devicePixelRatioF()));
+        if (rect.bottom - rect.top < height)
+        {
+            if (msg->wParam == WMSZ_TOP || msg->wParam == WMSZ_TOPLEFT || msg->wParam == WMSZ_TOPRIGHT)
+                rect.top = rect.bottom - height;
+            else
+                rect.bottom = rect.top + height;
+            *result = TRUE;
+            return true;
+        }
+    }
+    return QMainWindow::nativeEvent(type, message, result);
+}
+#endif
 void Window::resizeEvent(QResizeEvent* e)
 {
     QMainWindow::resizeEvent(e);
+    constexpr int narrow = 800;
+    if (e->size().width() < narrow && (e->oldSize().width() >= narrow || !e->oldSize().isValid()))
+    {
+        restoreSidebar = !sidebar->isCompact();
+        sidebar->setCompact(true);
+    }
+    else if (e->size().width() >= narrow && restoreSidebar)
+    {
+        restoreSidebar = false;
+        sidebar->setCompact(false);
+    }
+    sidebar->fitDimensions();
+    centralWidget()->layout()->activate();
     updateStatusDetails();
 }
 void Window::closeEvent(QCloseEvent* e)

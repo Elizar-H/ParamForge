@@ -71,12 +71,15 @@ struct TurningProfile
     {
         QString tool;
         double feed = 0;
-        int rpm = 0;
+        int rpm = 0; // Zero uses the cutting speed and the selected drill diameter.
+        double speed = 0;
+        SurfaceCut asCut() const;
     };
     QVector<Land> outer, inner; // From the front datum toward the chuck.
     QVector<ProfileTool> tools;
     QVector<SurfaceCut> cuts;
     AxialDrilling drilling;
+    void setDrillRpm(int rpm);
     bool needsDrilling(const Parameters& p) const { return !inner.isEmpty() && p.n("stockBore") == 0; }
     void orderCuts();
     bool firstEndLeft = false; // Relative to the part drawing. Chains start at the working datum.

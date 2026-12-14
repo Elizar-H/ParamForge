@@ -31,24 +31,22 @@
 
 namespace pf::ui
 {
-QVector<PathStage> pathStages(const Parameters& parameters, const QVector<Transition>& transitions)
+PathStage pathStage(const Transition& step)
 {
-    // A cut with no separate finish is plain turning. Its feed and its editable
-    // title do not identify the machining stage.
-    QSet<QString> plain;
-    if (hasProfile(parameters))
+    if (step.kind == "drill")
+        return PathStage::Drill;
+    return step.finishing ? PathStage::Finish : PathStage::Rough;
+}
+
+QString stageLabel(PathStage stage, bool chamfer)
+{
+    switch (stage)
     {
-        const auto profile = profileOf(parameters);
-        for (const auto& cut : profile.cuts)
-            if (!cut.finishPass)
-                plain.insert(cut.surface);
+    case PathStage::Rough: return chamfer ? QObject::tr("Черн. фаска") : QObject::tr("Черновой");
+    case PathStage::Finish: return chamfer ? QObject::tr("Чист. фаска") : QObject::tr("Чистовой");
+    case PathStage::Drill: return QObject::tr("Сверление");
     }
-    QVector<PathStage> result;
-    result.reserve(transitions.size());
-    for (const auto& t : transitions)
-        result.append(t.kind == "drill" ? PathStage::Drill : t.finishing ? PathStage::Finish :
-                      plain.contains(t.surface) ? PathStage::Turning : PathStage::Rough);
-    return result;
+    return {};
 }
 
 QColor stageColor(PathStage stage)
@@ -58,9 +56,21 @@ QColor stageColor(PathStage stage)
     case PathStage::Rough: return dark() ? QColor("#eeb65d") : QColor("#b48900");
     case PathStage::Finish: return feedColor();
     case PathStage::Drill: return dark() ? QColor("#c2a0ff") : QColor("#7945b3");
-    case PathStage::Turning: return dark() ? QColor("#5dcad9") : QColor("#007386");
     }
     return ink();
+}
+
+QIcon allItemsIcon()
+{
+    QPixmap lines(32, 32);
+    lines.setDevicePixelRatio(2.);
+    lines.fill(Qt::transparent);
+    QPainter painter(&lines);
+    painter.setPen(QPen(ink(), 1.5, Qt::SolidLine, Qt::FlatCap));
+    for (int y : {4, 8, 12})
+        painter.drawLine(0, y, 16, y);
+    painter.end();
+    return QIcon(lines);
 }
 
 QIcon strokeIcon(QColor color, bool dashed)
@@ -89,6 +99,27 @@ QIcon strokeIcon(QColor color, bool dashed)
     return result;
 }
 
+QString groovePassHint(const Program& program, const Transition& step, int firstLine, int lastLine, double clearanceX)
+{
+    const auto& moves = program.verification.moves;
+    const auto cut = std::find_if(moves.cbegin(), moves.cend(), [&](const auto& m)
+                                  { return m.line >= firstLine && m.line <= lastLine && m.mode == "G1"; });
+    if (cut == moves.cend() || cut == moves.cbegin())
+        return {};
+    const auto layer = step.passes.indexOf(cut->x);
+    if (layer < 0)
+        return {};
+    const double from = (cut - 1)->x;
+    const double previous = layer ? step.passes[layer - 1] : step.startDiameter;
+    const double lead = (from - previous) / 2.;
+    const auto note = lead > clearanceX + .0005
+        ? QObject::tr("Подача от X%1 с учётом высоты стенки у края пластины.").arg(localized(from))
+        : QObject::tr("Подвод на G1 от X%1 до X%2 (%3 мм по радиусу).")
+              .arg(localized(from), localized(previous), localized(lead, 4));
+    return note + QObject::tr("\nСлой по дну %1 мм на сторону (Ø%2 → Ø%3).")
+                      .arg(localized((previous - cut->x) / 2., 4), localized(previous), localized(cut->x));
+}
+
 namespace
 {
 QString frameMeasure(const Program& program, int line)
@@ -107,6 +138,11 @@ QString frameMeasure(const Program& program, int line)
     const auto& from = *(at - 1);
     const double length = std::hypot((at->x - from.x) / 2., at->z - from.z);
     QString result = at->mode + "   Ход " + localized(length, 3) + " мм";
+    if (at->mode == "G1" && at->x == from.x && at->z < from.z && from.z <= 0)
+        for (const auto& t : program.transitions)
+            if (t.kind == "outer" && t.finishing && !t.endChamfer && t.blocks.contains(line) &&
+                from.z > t.zStart && at->z < t.zStart)
+                return result + "   До начала шейки по Z " + localized(from.z - t.zStart) + " мм";
     if (at->mode != "G0" || at->x != from.x || at->z <= from.z)
         return result;
 
@@ -114,17 +150,23 @@ QString frameMeasure(const Program& program, int line)
     // label the travel above a blank, a tool change or a bore as a clearance.
     for (const auto& t : program.transitions)
     {
-        if (t.kind != "outer" || t.finishing || t.endChamfer || !t.blocks.contains(line))
+        if (t.kind != "outer" || t.finishing || t.endChamfer)
             continue;
-        int end = 0;
+        auto offset = t.blocks.indexOf(line);
+        if (offset < 0)
+            continue;
         for (const auto& stroke : t.strokes)
         {
-            end += stroke.moveCount;
-            if (end >= t.blocks.size() || t.blocks.value(end - 1) != line)
+            if (offset >= stroke.moveCount)
+            {
+                offset -= stroke.moveCount;
                 continue;
-            for (auto m = at - 1; m > moves.cbegin() && at - m < stroke.moveCount; --m)
+            }
+            for (auto m = at - 1; m > moves.cbegin() && at - m <= offset; --m)
                 if (m->mode == "G1" && m->x == (m - 1)->x && m->z < (m - 1)->z && at->x > m->x)
-                    return result + "   Отвод " + localized((at->x - m->x) / 2.) + " мм на сторону";
+                    return result + "   Возврат после Ø" + localized(m->x, 3) + " на X" + localized(at->x, 3) +
+                           "   Отвод " + localized((at->x - m->x) / 2.) + " мм на сторону";
+            break;
         }
     }
     return result;
@@ -151,7 +193,7 @@ class TreeToggle final : public QToolButton
         if (open == fold && !toolTip().isEmpty())
             return;
         fold = open;
-        setToolTip(fold ? tr("Свернуть все") : tr("Развернуть все"));
+        setToolTip(fold ? tr("Свернуть до списка переходов") : tr("Развернуть все переходы и проходы"));
         setAccessibleName(toolTip());
         update();
     }
@@ -175,8 +217,182 @@ class TreeToggle final : public QToolButton
     bool fold = false;
 };
 
+TrajectoryFilters::TrajectoryFilters(Scope mode, QWidget* parent) : QWidget(parent)
+{
+    setSizePolicy(QSizePolicy::Maximum, QSizePolicy::Fixed);
+    const bool nc = mode == AllTransitions;
+    const QString prefix = nc ? "show" : "cutPreview";
+    stages->setObjectName(nc ? "trajectoryStages" : "cutPreviewStages");
+    dropdown->setObjectName(nc ? "trajectoryFilters" : "cutPreviewFilters");
+    dropdown->setProperty("toolbarAction", true);
+    dropdown->setCursor(Qt::PointingHandCursor);
+    dropdown->setToolTip(tr("Фильтры траектории"));
+    dropdown->setAccessibleName(dropdown->toolTip());
+    auto* menu = dropdown->menu();
+    menu->setObjectName("trajectoryFilterMenu");
+    const auto add = [&](QWidget* group, const QString& name, const QString& text)
+    {
+        auto* button = new SelectionButton(group);
+        button->setObjectName(prefix + name);
+        button->setAccessibleName(text);
+        button->setToolTip(text);
+        button->setFocusPolicy(Qt::StrongFocus);
+        button->setCursor(Qt::PointingHandCursor);
+        button->setChecked(true);
+
+        auto* action = menu->addAction(text);
+        action->setObjectName(button->objectName() + "Action");
+        action->setCheckable(true);
+        action->setChecked(button->isChecked());
+        connect(action, &QAction::triggered, button, &QToolButton::setChecked);
+        connect(button, &QToolButton::toggled, action, &QAction::setChecked);
+        connect(menu, &QMenu::aboutToShow, action, [button, action]
+        {
+            // The whole group can be hidden when only the menu fits.
+            action->setVisible(!button->isHidden());
+            action->setEnabled(button->isEnabled());
+            action->setProperty("trailingIcon", button->icon());
+        });
+        return button;
+    };
+    if (nc)
+    {
+        scope = new QWidget(this);
+        scope->setObjectName("trajectoryScope");
+        all = add(scope, "AllTransitions", tr("Все переходы"));
+        menu->addSeparator();
+    }
+    const auto addStage = [&](PathStage stage, const QString& name)
+    {
+        stageButtons.insert(stage, add(stages, name, stageLabel(stage)));
+    };
+    addStage(PathStage::Rough, "Roughing");
+    addStage(PathStage::Finish, "Finishing");
+    addStage(PathStage::Drill, "Drilling");
+    rapids = add(stages, "Rapids", tr("Холостой"));
+    for (auto* button : stageButtons)
+        button->hide();
+    updateSymbols();
+}
+
+void TrajectoryFilters::bindCanvas(TrajectoryCanvas* path)
+{
+    connect(rapids, &QToolButton::toggled, path, &TrajectoryCanvas::showRapids);
+    auto* menu = dropdown->menu();
+    auto* divider = menu->addSeparator();
+    tip = menu->addAction(tr("Фаски по координатам УП"));
+    tip->setObjectName(all ? "showProgrammedTip" : "cutPreviewProgrammedTip");
+    tip->setCheckable(true);
+    tip->setToolTip(tr("Показать путь условной вершины вместо контура по режущей кромке."));
+    connect(menu, &QMenu::aboutToShow, path, [path, divider, tip = tip]
+    {
+        const bool available = path->hasChamferPath();
+        divider->setVisible(available);
+        tip->setVisible(available);
+    });
+    connect(tip, &QAction::toggled, path, &TrajectoryCanvas::showProgrammedTip);
+}
+
+void TrajectoryFilters::setStages(const QSet<PathStage>& available)
+{
+    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
+        it.value()->setVisible(available.contains(it.key()));
+    updateGeometry();
+    arrange();
+}
+
+int TrajectoryFilters::sampleCount() const
+{
+    const int visible = int(std::count_if(stageButtons.cbegin(), stageButtons.cend(),
+                                         [](auto* button) { return !button->isHidden(); }));
+    return visible + 1 + int(all != nullptr); // Rapid moves and optional scope.
+}
+
+int TrajectoryFilters::inlineWidth(bool minimum) const
+{
+    return (all ? ToolbarGroupGap : 0) + sampleCount() * (minimum ? minimumSample : sampleWidth) + arrowWidth;
+}
+
+QSize TrajectoryFilters::sizeHint() const
+{
+    return {inlineWidth(false), std::max(SidebarControlSize, fontMetrics().height() + 10)};
+}
+
+QSize TrajectoryFilters::minimumSizeHint() const
+{
+    return {stackedWidth, sizeHint().height()};
+}
+
+void TrajectoryFilters::resizeEvent(QResizeEvent* event)
+{
+    QWidget::resizeEvent(event);
+    arrange();
+}
+
+void TrajectoryFilters::arrange()
+{
+    const bool samples = width() >= inlineWidth(true);
+    int x = 0;
+    if (scope)
+        scope->setVisible(samples);
+    stages->setVisible(samples);
+    if (samples)
+    {
+        const int gap = all ? ToolbarGroupGap : 0;
+        const int sample = std::min(sampleWidth, (width() - arrowWidth - gap) / sampleCount());
+        if (scope)
+        {
+            scope->setGeometry(0, 0, sample, height());
+            all->setGeometry(scope->rect());
+            x = sample + gap;
+        }
+        // Only the coloured stage samples share a continuous active stripe.
+        const int start = x;
+        for (auto* button : stageButtons)
+            if (!button->isHidden())
+            {
+                button->setGeometry(x - start, 0, sample, height());
+                x += sample;
+            }
+        rapids->setGeometry(x - start, 0, sample, height());
+        x += sample;
+        stages->setGeometry(start, 0, x - start, height());
+    }
+    if (dropdown->icon().isNull() != samples)
+        dropdown->setIcon(samples ? QIcon{} : filterStack);
+    dropdown->setGeometry(x, 0, samples ? arrowWidth : stackedWidth, height());
+}
+
+void TrajectoryFilters::changeEvent(QEvent* event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::PaletteChange)
+        updateSymbols();
+}
+
+void TrajectoryFilters::updateSymbols()
+{
+    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
+        it.value()->setIcon(strokeIcon(stageColor(it.key())));
+    rapids->setIcon(strokeIcon(rapidColor(), true));
+
+    QPixmap stack(32, 32);
+    stack.setDevicePixelRatio(2.);
+    stack.fill(Qt::transparent);
+    if (all)
+        all->setIcon(allItemsIcon());
+    QPainter painter(&stack);
+    strokeIcon(stageColor(PathStage::Rough)).paint(&painter, 0, -5, 16, 16);
+    strokeIcon(stageColor(PathStage::Finish)).paint(&painter, 0, 0, 16, 16);
+    strokeIcon(rapidColor(), true).paint(&painter, 0, 5, 16, 16);
+    painter.end();
+    filterStack = QIcon(stack);
+    if (!dropdown->icon().isNull())
+        dropdown->setIcon(filterStack);
+}
+
 // Each group stays above its own pane, including after a splitter drag.
-// Only the filters wrap. The transport never changes position on a tick.
+// Changing the legend must never move the tree, drawing or code vertically.
 class InspectionBar final : public QWidget
 {
   public:
@@ -184,7 +400,7 @@ class InspectionBar final : public QWidget
     {
         setObjectName("inspectionModes");
         setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
-        for (auto* box : {transport, scope, views})
+        for (auto* box : {transport, views})
         {
             box->setContentsMargins(0, 0, 0, 0);
             box->setSpacing(0);
@@ -192,15 +408,11 @@ class InspectionBar final : public QWidget
         programTitle->setObjectName("ncProgramTitle");
         programTitle->setTextFormat(Qt::PlainText);
         views->parentWidget()->setObjectName("trajectoryToolbar");
-        stages->setObjectName("trajectoryStages");
-        scope->parentWidget()->setObjectName("trajectoryScope");
     }
 
     QHBoxLayout* transport = new QHBoxLayout(new QWidget(this));
-    QHBoxLayout* scope = new QHBoxLayout(new QWidget(this));
     QHBoxLayout* views = new QHBoxLayout(new QWidget(this));
-    QWidget* stages = new QWidget(this);
-    QList<QToolButton*> filters;
+    TrajectoryFilters* filters = new TrajectoryFilters(TrajectoryFilters::AllTransitions, this);
 
     void alignPanes(qreal left, qreal right)
     {
@@ -212,6 +424,12 @@ class InspectionBar final : public QWidget
     QLabel* programTitle = new QLabel(this);
     TreeToggle* branches = new TreeToggle(this);
 
+    int toolbarWidth(bool minimum) const
+    {
+        const int tools = minimum ? views->minimumSize().width() : views->sizeHint().width();
+        return tools + ToolbarGroupGap + filters->inlineWidth(minimum) + 2 * SidebarControlInset;
+    }
+
     void arrange()
     {
         if (codeEdge <= treeEdge)
@@ -221,49 +439,24 @@ class InspectionBar final : public QWidget
         const int row = std::max(SidebarControlSize, fontMetrics().height() + 10);
         const int band = std::max(row, SidebarBandHeight) + 1;
         const int y = (band - 1 - row) / 2;
-        const int player = transport->sizeHint().width();
-        const int options = scope->sizeHint().width();
-        const int tools = views->sizeHint().width();
-        const int start = std::max(player + 2 * inset, qCeil(treeEdge)) + inset;
-        const int end = qFloor(codeEdge) - inset;
-        QList<QToolButton*> shown;
-        int legend = 0;
-        for (auto* button : filters)
-            if (!button->isHidden())
-            {
-                legend += button->sizeHint().width();
-                shown.append(button);
-            }
-
-        // Keep playback and camera controls adjacent to their respective panes.
-        // On a narrow window move the filters together, independently of selection.
-        const bool inlineFilters = start + tools + gap + options + gap + legend <= end;
-        const int filtersY = inlineFilters ? y : band + y;
-        const int optionsX = inlineFilters ? start + tools + gap :
-                             start + options + gap + legend <= end ? start : inset;
-        const int legendX = optionsX + options + gap;
-        transport->parentWidget()->setGeometry(inset, y, player, row);
+        const int edge = std::max(transport->sizeHint().width() + 2 * inset, qCeil(treeEdge));
+        const int start = edge + inset;
+        const int space = qFloor(codeEdge) - start - inset;
+        const int natural = views->sizeHint().width();
+        const int minimum = views->minimumSize().width();
+        const bool samples = minimum + gap + filters->inlineWidth(true) <= space;
+        const int offset = samples ? gap : inset;
+        const int legendWidth = samples ? std::min(space - minimum - offset, filters->inlineWidth(false))
+                                        : filters->minimumSizeHint().width();
+        const int tools = std::clamp(space - offset - legendWidth, minimum, natural);
+        transport->parentWidget()->setGeometry(inset, y, edge - 2 * inset, row);
         views->parentWidget()->setGeometry(start, y, tools, row);
-        scope->parentWidget()->setGeometry(optionsX, filtersY, options, row);
-        const int titleX = std::max(qCeil(codeEdge) + PanelInset, start + tools + gap);
+        filters->setGeometry(start + tools + offset, y, legendWidth, row);
+        const int x = filters->geometry().right() + 1;
+        const int titleX = std::max(qCeil(codeEdge) + PanelInset, x + inset);
         programTitle->setGeometry(titleX, y, std::max(0, width() - titleX - inset), row);
-        int x = 0, top = 0, span = 0;
-        for (auto* button : shown)
-        {
-            const int size = button->sizeHint().width();
-            if (x && legendX + x + size > width() - inset)
-            {
-                x = 0;
-                top += band;
-            }
-            button->setGeometry(x, top, size, row);
-            x += size;
-            span = std::max(span, x);
-        }
-        stages->setGeometry(legendX, filtersY, span, top + row);
-        const int height = (inlineFilters ? band : 2 * band) + top;
-        if (minimumHeight() != height)
-            setFixedHeight(height);
+        if (minimumHeight() != band)
+            setFixedHeight(band);
         update();
     }
 
@@ -358,8 +551,7 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
         const auto* step = selectedStep();
         if (pending || !step || step->surface.isEmpty() || step->blocks.isEmpty())
             return;
-        const QString field = manager->speedSelected() ? (step->kind == "drill" ? "drillRpm" : "speed")
-                                                      : (step->finishing ? "finishFeed" : "feed");
+        const QString field = manager->speedSelected() ? "speed" : (step->finishing ? "finishFeed" : "feed");
         const int line = step->blocks.contains(activeFrame) ? activeFrame : step->blocks.first();
         resetPlayback();
         Q_EMIT cutRequested(programIds.at(loadedSetup), step->surface, line, field);
@@ -373,7 +565,8 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
     rightPane->setChildrenCollapsible(false);
     workspace->setCanvasSide(Qt::RightEdge);
     rightPane->setCanvasSide(Qt::LeftEdge);
-    navigation->transport->addSpacing(SidebarControlInset);
+    navigation->transport->addSpacing(ToolbarGroupGap);
+    navigation->transport->addStretch();
     navigation->transport->addWidget(navigation->branches);
     const auto refreshBranches = [this] { navigation->branches->sync(manager); };
     connect(manager, &QTreeWidget::itemExpanded, this, refreshBranches);
@@ -397,50 +590,18 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
     trajectoryLayout->setSpacing(0);
     auto* drawingActions = navigation->views;
     auto* drawingToolbar = drawingActions->parentWidget();
-    const auto addStroke = [&](const QString& name, const QString& text)
+    filters = navigation->filters;
+    auto* all = filters->all;
+    auto* rapids = filters->rapids;
+    for (auto it = filters->stageButtons.cbegin(); it != filters->stageButtons.cend(); ++it)
     {
-        auto* button = new SelectionButton(navigation->stages);
-        button->setText(text);
-        button->setFocusPolicy(Qt::StrongFocus);
-        button->setCursor(Qt::PointingHandCursor);
-        button->setObjectName(name);
-        button->setChecked(true);
-        navigation->filters.append(button);
-        return button;
-    };
-    const auto addStage = [&](PathStage stage, const QString& name, const QString& text)
-    {
-        auto* button = addStroke(name, text);
-        button->hide();
-        stageButtons.insert(stage, button);
-        connect(button, &QToolButton::toggled, this, [this, stage](bool visible)
+        const auto stage = it.key();
+        connect(it.value(), &QToolButton::toggled, this, [this, stage](bool visible)
         {
             resetPlayback();
             trajectory->showStage(stage, visible);
-            if (visible || !project || selected.isEmpty())
-                return;
-            auto remaining = selected;
-            const auto& steps = project->programs[loadedSetup].transitions;
-            for (int i = 0; i < steps.size(); ++i)
-                if (stages[i] == stage)
-                    remaining.remove(steps[i].id);
-            if (remaining != selected)
-                selectTransitions(remaining);
         });
-    };
-    addStage(PathStage::Rough, "showRoughing", tr("Черновые"));
-    addStage(PathStage::Finish, "showFinishing", tr("Чистовые"));
-    addStage(PathStage::Turning, "showTurning", tr("Без чистового"));
-    addStage(PathStage::Drill, "showDrilling", tr("Сверление"));
-    rapids = addStroke("showRapids", tr("Холостые"));
-    updatePathIcons();
-    auto* all = new SelectionButton(navigation);
-    all->setText(tr("Все переходы"));
-    all->setFocusPolicy(Qt::StrongFocus);
-    all->setCursor(Qt::PointingHandCursor);
-    all->setObjectName("showAllTransitions");
-    all->setChecked(true);
-    navigation->scope->addWidget(all);
+    }
     trajectory = new TrajectoryCanvas(trajectoryPanel);
     trajectory->setMinimumWidth(trajectoryPanel->minimumWidth());
     trajectoryLayout->addWidget(trajectory, 1);
@@ -456,7 +617,8 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
         auto* button = viewModeButton(drawingToolbar, i ? options : nullptr);
         button->setObjectName(i ? "trajectoryView3D" : "trajectoryView2D");
         button->setText(i ? "3D" : "2D");
-        button->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+        button->setMinimumWidth(i ? 46 : 30);
+        button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
         button->setFocusPolicy(Qt::StrongFocus);
         viewModes->addButton(button, i);
         drawingActions->addWidget(button);
@@ -480,8 +642,9 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
     code->setMinimumHeight(220);
     code->setReadOnly(true);
     code->setLineWrapMode(QPlainTextEdit::NoWrap);
-    code->setStyleSheet("QPlainTextEdit { font-family: 'Cascadia Mono', 'Consolas'; }");
-    code->setMinimumWidth(194);
+    // The splitter uses this hard minimum immediately during a resize,
+    // before arrangePanels can restore the preferred width.
+    code->setMinimumWidth(80);
     rightPane->addWidget(trajectoryPanel);
     rightPane->addWidget(code);
     rightPane->setStretchFactor(0, 1);
@@ -503,9 +666,13 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
         arrangePanels();
     });
     workspace->installEventFilter(this);
-    connect(rapids, &QToolButton::toggled, trajectory, &TrajectoryCanvas::showRapids);
+    filters->bindCanvas(trajectory);
     connect(rapids, &QToolButton::toggled, this, &InspectionView::resetPlayback);
-    connect(all, &QToolButton::toggled, trajectory, &TrajectoryCanvas::showAll);
+    connect(all, &QToolButton::toggled, this, [this](bool on)
+    {
+        pathScope() = on;
+        trajectory->showAll(on);
+    });
     connect(code, &QPlainTextEdit::cursorPositionChanged, this, &InspectionView::selectCodeFrame);
     connect(trajectory, &TrajectoryCanvas::blockClicked, this, [this](int line, Qt::KeyboardModifiers modifiers)
             { selectFrame(line, modifiers.testFlag(Qt::ControlModifier)); });
@@ -515,7 +682,7 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
                           static_cast<QWidget*>(rapids), static_cast<QWidget*>(all), static_cast<QWidget*>(model),
                           static_cast<QWidget*>(manager), manager->viewport()})
         surface->installEventFilter(this);
-    for (auto* button : stageButtons)
+    for (auto* button : filters->stageButtons)
         button->installEventFilter(this);
     setFocusProxy(manager);
 }
@@ -528,6 +695,7 @@ void InspectionView::chooseBranch(int setup, int row, const QSet<int>& blocks, c
     {
         // Choosing the setup itself always means all of its transitions.
         clearSelection();
+        filters->all->setChecked(true);
         return;
     }
     const auto& steps = project->programs[setup].transitions;
@@ -572,12 +740,6 @@ void InspectionView::syncManager()
             navigation->branches->sync(manager);
     }
 }
-void InspectionView::updatePathIcons()
-{
-    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
-        it.value()->setIcon(strokeIcon(stageColor(it.key())));
-    rapids->setIcon(strokeIcon(rapidColor(), true));
-}
 bool InspectionView::eventFilter(QObject* object, QEvent* event)
 {
     if (event->type() == QEvent::Resize && (object == manager->viewport() || object == code->viewport()))
@@ -614,7 +776,6 @@ bool InspectionView::eventFilter(QObject* object, QEvent* event)
         selectCodeFrame(); // Clicking the same character after Escape doesn't move the text cursor.
     if (object == code && event->type() == QEvent::PaletteChange && !updating)
     {
-        updatePathIcons();
         if (loadedSetup >= 0)
             highlightSelection();
     }
@@ -630,6 +791,12 @@ bool InspectionView::eventFilter(QObject* object, QEvent* event)
     if (event->type() == QEvent::ContextMenu)
         return true;
     return QWidget::eventFilter(object, event);
+}
+bool& InspectionView::pathScope()
+{
+    // Following the cursor during whole-program playback is not a manual selection.
+    const bool overview = selected.isEmpty() || (!playbackRows.isEmpty() && !playSelection);
+    return overview ? showSetupPaths : showOtherPaths;
 }
 void InspectionView::clearSelection()
 {
@@ -647,6 +814,7 @@ void InspectionView::clearSelection()
     }
     code->setExtraSelections({});
     codeScroll->setMarkedLines({}, 0);
+    filters->all->setChecked(pathScope());
     trajectory->selectBlocks({}, 0);
     if (loadedSetup >= 0)
     {
@@ -674,8 +842,11 @@ void InspectionView::arrangePanels()
 
     // Leave room for complete working blocks and a readable transition, not whole NC comments.
     const int room = workspace->width() - workspace->handleWidth() - rightPane->handleWidth();
-    const int treeFloor = std::max(manager->minimumWidth(), navigation->transport->sizeHint().width() + 2 * SidebarControlInset);
-    const int codeFloor = code->minimumWidth();
+    const int fullTree = std::max(manager->minimumWidth(), navigation->transport->sizeHint().width() + 2 * SidebarControlInset);
+    // Let long lines scroll horizontally before the code pane can overlap the drawing.
+    const int sides = room - trajectory->minimumWidth();
+    const int treeFloor = std::clamp(sides - 120, manager->minimumWidth(), fullTree);
+    const int codeFloor = std::clamp(sides - treeFloor, code->minimumWidth(), 145);
     const auto alignHeader = [this]
     {
         navigation->alignPanes(manager->width() + workspace->handleWidth() / 2,
@@ -683,17 +854,22 @@ void InspectionView::arrangePanels()
         if (workspace->y() != navigation->geometry().bottom() + 1)
             layout()->activate();
     };
-    const int canvasFloor = std::clamp(room - treeFloor - codeFloor, trajectory->minimumWidth(), 280);
+    // Reserve room for the separate icons even with both splitters moved.
+    // The header extends to the centre of each handle, the drawing does not.
+    const int margins = (workspace->handleWidth() + 1) / 2 + rightPane->handleWidth() / 2;
+    const int canvasFloor = std::clamp(room - treeFloor - codeFloor, trajectory->minimumWidth(),
+                                       std::max(280, navigation->toolbarWidth(true) - margins));
     if (room < treeFloor + codeFloor + canvasFloor)
     {
         alignHeader();
         return;
     }
-    const int budget = std::max(treeFloor + codeFloor, room - std::max(255, room * 42 / 100));
-    const int treeTarget = manager->fontMetrics().horizontalAdvance(tr("010.03   Передний торец — черновая")) + 74;
+    const int treeTarget = manager->overviewWidth();
     const int codeTarget = code->fontMetrics().horizontalAdvance("N12345 G1 X123.456 Z-123.456 F0.1234") + 32;
-    const int leftAuto = std::clamp(budget * 47 / 100, treeFloor, std::min(budget - codeFloor, treeTarget));
-    const int rightAuto = std::clamp(budget - leftAuto, codeFloor, codeTarget);
+    const int drawing = std::max(canvasFloor, qCeil(workspace->width() * .38));
+    const int leftAuto = std::max(treeFloor, std::min(treeTarget, room - codeFloor - drawing));
+    const int toolbar = navigation->toolbarWidth(false) - margins;
+    const int rightAuto = std::clamp(room - leftAuto - std::max(toolbar, room * 42 / 100), codeFloor, codeTarget);
     const int left = std::clamp(treeWidth.value_or(leftAuto), treeFloor, room - codeFloor - canvasFloor);
     const int right = std::clamp(codeWidth.value_or(rightAuto), codeFloor, room - left - canvasFloor);
     workspace->setSnapPosition(leftAuto);
@@ -770,10 +946,9 @@ void InspectionView::setProject(const Project& value)
     navigation->branches->sync(manager);
     QSet<PathStage> available;
     for (const auto& program : value.programs)
-        for (auto stage : pathStages(value.parameters, program.transitions))
-            available.insert(stage);
-    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
-        it.value()->setVisible(available.contains(it.key()));
+        for (const auto& step : program.transitions)
+            available.insert(pathStage(step));
+    filters->setStages(available);
     loadSetup();
     Q_EMIT programsChanged(programIds, loadedSetup);
 }
@@ -820,8 +995,9 @@ void InspectionView::resetDocument()
     activeFrame = 0;
     loadedSetup = -1;
     trajectory->resetDocument();
-    stages.clear();
-    for (auto* button : stageButtons)
+    filters->tip->setChecked(false);
+    filters->all->setChecked(pathScope());
+    for (auto* button : filters->stageButtons)
     {
         button->setChecked(true);
         button->hide();
@@ -863,8 +1039,10 @@ void InspectionView::loadSetup()
     activeFrame = 0;
     const auto& p = project->programs[loadedSetup];
     playback->setEnabled(!pending && !p.verification.moves.isEmpty());
-    stages = pathStages(project->parameters, p.transitions);
-    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
+    QSet<PathStage> stages;
+    for (const auto& step : p.transitions)
+        stages.insert(pathStage(step));
+    for (auto it = filters->stageButtons.cbegin(); it != filters->stageButtons.cend(); ++it)
         it.value()->setEnabled(stages.contains(it.key()));
     navigation->programTitle->setText(tr("УП %1").arg(id));
     navigation->programTitle->setToolTip(p.fileName);
@@ -872,10 +1050,10 @@ void InspectionView::loadSetup()
     code->setPlainText(p.text);
     trajectory->setProgram(project->parameters, p);
     updating = false;
-    selectTransitions(state.selected);
+    selectTransitions(state.selected, false);
     passBlocks = state.pass;
     if (state.frame)
-        selectFrame(state.frame, true);
+        selectFrame(state.frame, true, FrameSource::Restore);
     else if (state.command)
     {
         moveCodeCursor(state.command);
@@ -899,7 +1077,7 @@ const Transition* InspectionView::selectedStep() const
     return nullptr;
 }
 
-void InspectionView::selectTransitions(const QSet<QString>& ids)
+void InspectionView::selectTransitions(const QSet<QString>& ids, bool reveal)
 {
     if (!project || loadedSetup < 0)
         return;
@@ -912,7 +1090,8 @@ void InspectionView::selectTransitions(const QSet<QString>& ids)
     for (int i = 0; i < steps.size(); ++i)
         if (ids.contains(steps[i].id))
         {
-            stageButtons.value(stages[i])->setChecked(true);
+            if (reveal)
+                filters->stageButtons.value(pathStage(steps[i]))->setChecked(true);
             selected.insert(steps[i].id);
         }
     highlightSelection();
@@ -967,6 +1146,7 @@ void InspectionView::highlightSelection()
         }
     code->setExtraSelections(selections);
     codeScroll->setMarkedLines(selections, code->blockCount());
+    filters->all->setChecked(pathScope());
     trajectory->selectBlocks(blocks, activeFrame, passCount == 1);
     const auto* step = selectedStep();
     editCut->setEnabled(!pending && step && !step->surface.isEmpty() && !step->blocks.isEmpty() &&
@@ -1023,6 +1203,13 @@ void InspectionView::updateSummary()
             text = id + "  " + t.title + "\n" + tool + "\n" +
                    "f " + localized(t.feed) + " мм/об   n " + localized(t.rpm) +
                    " об/мин   G1 " + localized(t.cutMinutes, 3) + " мин";
+            if (activeFrame && t.kind == "groove")
+            {
+                const auto hint = groovePassHint(project->programs[loadedSetup], t, activeFrame, activeFrame,
+                                                 project->parameters.n("clearanceX"));
+                if (!hint.isEmpty())
+                    text += "\n" + hint;
+            }
         }
     }
     else if (!selected.isEmpty())
@@ -1037,6 +1224,12 @@ void InspectionView::updateSummary()
             }
         text = frame + "Переходов: " + QString::number(selected.size()) + "   Проходов: " +
                QString::number(passes) + "   G1 " + localized(minutes, 3) + " мин";
+    }
+    if (!pending && activeFrame)
+    {
+        const auto marker = trajectory->toolMarkerHint(activeFrame);
+        if (!marker.isEmpty())
+            text += "\n" + marker;
     }
     programNotice->setVisible(pending);
     if (pending)
@@ -1065,7 +1258,7 @@ void InspectionView::selectCodeFrame()
         if (m.physicalLine == physical)
         {
             if (m.line != activeFrame)
-                selectFrame(m.line, false, true);
+                selectFrame(m.line, false, FrameSource::Code);
             return;
         }
     if (code->textCursor().block().text().startsWith('N'))
@@ -1085,7 +1278,7 @@ void InspectionView::selectCodeFrame()
         highlightSelection();
     }
 }
-void InspectionView::selectFrame(int line, bool keepSelection, bool fromCode)
+void InspectionView::selectFrame(int line, bool keepSelection, FrameSource source)
 {
     if (!project)
         return;
@@ -1103,22 +1296,24 @@ void InspectionView::selectFrame(int line, bool keepSelection, bool fromCode)
     const auto move = std::find_if(moves.cbegin(), moves.cend(), [line](const auto& m) { return m.line == line; });
     if (move == moves.cend())
         return;
-    if (move->mode == "G0")
-        rapids->setChecked(true);
+    if (source != FrameSource::Restore)
+    {
+        if (move->mode == "G0")
+            filters->rapids->setChecked(true);
+        else if (row >= 0)
+            filters->stageButtons.value(pathStage(p.transitions[row]))->setChecked(true);
+    }
     if (!passBlocks.contains(line) || (keepSelection && row >= 0 && !selected.contains(p.transitions[row].id)))
         passBlocks.clear();
     updating = true;
     // Keep an explicit group while reading its frames. Moving through the program must not grow it.
-    const bool inGroup = fromCode && row >= 0 && selected.contains(p.transitions.at(row).id);
+    const bool inGroup = source == FrameSource::Code && row >= 0 && selected.contains(p.transitions.at(row).id);
     if (!keepSelection && !inGroup)
         selected.clear();
     if (row >= 0)
-    {
-        stageButtons.value(stages[row])->setChecked(true);
         selected.insert(p.transitions[row].id);
-    }
     activeFrame = line;
-    if (!fromCode)
+    if (source != FrameSource::Code)
         moveCodeCursor(move->physicalLine);
     updating = false;
     highlightSelection();

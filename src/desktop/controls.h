@@ -140,7 +140,8 @@ class PopupArrow;
 class MenuButton final : public QPushButton
 {
   public:
-    MenuButton(const QString& text, QWidget* parent);
+    enum Mode { CloseOnChoice, KeepOpen };
+    MenuButton(const QString& text, QWidget* parent, Mode mode = CloseOnChoice);
   protected:
     void paintEvent(QPaintEvent*) override;
   private:

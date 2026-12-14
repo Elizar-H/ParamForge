@@ -429,13 +429,12 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
     }
     else if (!setup.flipped)
         expectedTools.append({int(p.n("bodyToolNumber")), int(p.n("outerToolNumber")), int(p.n("boringToolNumber"))});
-    if (validatedPlan && std::any_of(validatedPlan->transitions.cbegin(), validatedPlan->transitions.cend(),
-                                     [](const auto& t) { return t.endChamfer || t.kind == "drill"; }))
+    if (validatedPlan && profile)
     {
-        QMap<QString, int> checkedTools;
+        QMap<QString, const Transition*> checkedSteps;
         for (const auto& t : validatedPlan->transitions)
-            if (t.endChamfer || t.kind == "drill")
-                checkedTools.insert(t.id, t.tool.mid(1).toInt());
+            if (t.endChamfer || t.kind == "drill" || t.kind == "outer" || t.kind == "groove")
+                checkedSteps.insert(t.id, &t);
         qsizetype i = 0;
         bool mismatch = false;
         for (const auto& instruction : validatedPlan->instructions)
@@ -443,17 +442,19 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
             if (instruction.kind != InstructionKind::Motion)
                 continue;
             const auto& expected = instruction.motion;
-            const auto expectedTool = checkedTools.constFind(expected.transition);
-            if (expectedTool != checkedTools.cend() && i < result.moves.size())
+            const auto* step = checkedSteps.value(expected.transition);
+            if (step && i < result.moves.size())
             {
                 const auto& actual = result.moves.at(i);
-                if (actual.tool != *expectedTool || actual.mode != expected.mode ||
+                if (actual.tool != step->tool.mid(1).toInt() || actual.mode != expected.mode ||
                     std::abs(actual.x - expected.x) > .000501 || std::abs(actual.z - expected.z) > .000501 ||
                     (expected.feed && (actual.feed != expected.feed || actual.rpm != expected.rpm)))
                 {
+                    const auto action = step->endChamfer ? "снятия фаски" :
+                                        step->kind == "drill" ? "сверления" :
+                                        step->kind == "groove" ? "точения канавки" : "наружного точения";
                     fail(QString("Строка %1. Движение или режим %2 в переходе %3 отличается от расчёта.")
-                             .arg(actual.physicalLine).arg(drill && *expectedTool == drill->number ? "сверления" : "снятия фаски",
-                                                            expected.transition));
+                             .arg(actual.physicalLine).arg(action, expected.transition));
                     mismatch = true;
                     break;
                 }

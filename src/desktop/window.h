@@ -1,4 +1,5 @@
 #pragma once
+#include "files/part_file.h"
 #include "inspection_view.h"
 #include "part_view.h"
 #include "process_view.h"
@@ -19,6 +20,22 @@ namespace pf::ui
 class ProfileView;
 class DocumentationView;
 class NavigationSidebar;
+struct StepRead
+{
+    std::optional<PartFile> part;
+    QString error;
+    QJsonArray preview;
+};
+
+// STEP parsing can run while the widgets are being constructed.
+struct InitialPart
+{
+    explicit InitialPart(const QString& file = {});
+    QString path;
+    std::stop_source stop;
+    QFuture<StepRead> step;
+};
+
 class Window final : public QMainWindow
 {
     Q_OBJECT
@@ -44,7 +61,8 @@ class Window final : public QMainWindow
     void setController(const QString&);
     bool saveProject(const QString&);
     bool openProject(const QString&);
-    bool openInitialPart(const QString& file = {});
+    bool openInitialPart(const InitialPart& part);
+    bool openInitialPart(const QString& file = {}) { return openInitialPart(InitialPart(file)); }
     void selectMachiningSection(int);
     void selectDocumentationSection(int);
     bool exportTo(const QString&);
@@ -61,11 +79,15 @@ class Window final : public QMainWindow
     void closeEvent(QCloseEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
     void resizeEvent(QResizeEvent*) override;
+#ifdef Q_OS_WIN
+    bool nativeEvent(const QByteArray&, void*, qintptr*) override;
+#endif
     bool eventFilter(QObject*, QEvent*) override;
 
   private:
-    void updateMinimumSize(QScreen*);
+    void updateMinimumSize();
     bool initialPositionSet = false;
+    bool restoreSidebar = false;
     Parameters working;
     QList<Parameters> undoHistory, redoHistory;
     Parameters dragStart;
@@ -87,7 +109,8 @@ class Window final : public QMainWindow
     QLabel* stepDropFile = nullptr;
     bool handleFileDrop(QEvent*);
     bool openChosenFile(const QString& path, const QString& replacedRecent = {});
-    void startStepImport(const QString& path, const QString& replacedRecent = {});
+    void startStepImport(const InitialPart& input, const QString& replacedRecent = {});
+    void finishStepImport(const QString& path, StepRead result, const QString& replacedRecent);
     void cancelStepImport();
     void acceptStep(const QString& path, const Parameters& parameters, QByteArray source);
     QProgressDialog* stepProgress = nullptr;

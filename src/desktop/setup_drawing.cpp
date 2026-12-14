@@ -66,7 +66,7 @@ SetupMapping fitSetup(const QRectF& bounds, const Parameters& parameters, const 
 }
 SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& parameters, const Setup& setup,
                        const QString& highlight, SetupView mode, std::optional<SetupMapping> viewport,
-                       const QStringList& surfaces, const Calculations* result)
+                       const Calculations* result)
 {
     const auto c = result ? *result : calculate(parameters);
     const auto radius =
@@ -245,8 +245,7 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
             const auto surface = outline.selectableSurface(i);
             if (mode == SetupView::FullPath && !surface.isEmpty())
                 m.selectableEdges.append({surface, QLineF(wall[i], wall[next])});
-            const bool marked = drilling ? !drilled.surfaces[i].isEmpty()
-                                         : !surfaces.isEmpty() && surfaces.contains(outline.surfaces[i]);
+            const bool marked = drilling && !drilled.surfaces[i].isEmpty();
             auto& path = marked ? holeEdges : visibleEdges;
             path.moveTo(wall[i]);
             path.lineTo(wall[next]);
@@ -254,7 +253,7 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
     }
     p.fillPath(material, paper());
     drawHatching(p, material, map(setup.flipped ? -c.targetLength : 0, 0), pitch);
-    p.setPen(QPen(mode != SetupView::Fixture && holeEdges.isEmpty() ? contourColor() : ink(), 1.5));
+    p.setPen(QPen(ink(), 1.5));
     p.drawPath(visibleEdges);
     if (!holeEdges.isEmpty())
     {

@@ -259,14 +259,14 @@ void ProfileView::clearToolFilter()
     toolFilter->setCurrentIndex(0);
 }
 
-void ProfileView::selectSurface(const QString& feature)
+void ProfileView::selectSurface(const QString& feature, Qt::KeyboardModifiers modifiers)
 {
     if (!technology || panels->currentIndex() == 0 || !selectionTarget.isEmpty())
         return;
     if (panels->currentIndex() == 2)
         return selectCut(feature);
     const auto surface = feature.section('/', 0, 0);
-    if ((!toolUses->isHidden() && toolUses->previewSurface(surface)) || toolPages->browsing())
+    if ((!toolUses->isHidden() && toolUses->pickSurface(surface, modifiers)) || toolPages->browsing())
         return;
     for (const auto& step : std::as_const(profile.cuts))
         if (step.surface == surface && profile.tool(step.tool))
@@ -279,7 +279,7 @@ void ProfileView::selectSurface(const QString& feature)
             if (library->selectionModel()->selectedRows().size() > 1)
                 library->clearSelection();
             selectedTool = id;
-            selectedUse = surface;
+            selectedUses = {surface};
             groupCuts.clear();
             selectedCut = surface;
             refresh();
@@ -332,7 +332,7 @@ void ProfileView::updateToolSelection(const ProfileTool& tool, const QHash<QStri
         if (used || profile.matchesToolType(step.surface, tool))
             (used ? assigned : available).append(surfaceRow(params, profile, step, split.contains(step.surface)));
     }
-    toolUses->setRows(tool.id, tool.number, assigned, available, selectedUse);
+    toolUses->setRows(tool.id, tool.number, assigned, available, selectedUses);
 }
 
 void ProfileView::previewDrill(const ProfileTool& tool)
@@ -551,7 +551,7 @@ void ProfileView::refreshToolTable()
     if (tools.isEmpty())
     {
         selectedTool.clear();
-        selectedUse.clear();
+        selectedUses.clear();
         return;
     }
     int current = 0;
@@ -580,7 +580,7 @@ void ProfileView::refreshToolTable()
     showToolPrograms();
     const auto* t = tools[current];
     if (selectedTool != t->id)
-        selectedUse.clear();
+        selectedUses.clear();
     selectedTool = t->id;
     if (library->currentRow() != current || !library->currentItem() || library->selectionModel()->selectedRows().isEmpty())
         library->setCurrentCell(current, 0, QItemSelectionModel::ClearAndSelect | QItemSelectionModel::Rows);
@@ -800,11 +800,12 @@ void ProfileView::refreshTools(const Calculations& calc, const QHash<QString, Sp
     pickHolder->setVisible(fit.offersReplacement);
     // Compare the pending target as well, without changing how many
     // assignments the tool actually has or permitting a used tool's removal.
-    if (catalog && !toolPages->browsing() && !t->drill && !toolUses->preview().isEmpty())
+    const auto targets = toolUses->preview();
+    if (catalog && !toolPages->browsing() && !t->drill && !targets.isEmpty())
     {
         auto proposal = profile;
         for (auto& step : proposal.cuts)
-            if (step.surface == toolUses->preview())
+            if (targets.contains(step.surface))
                 step.tool = t->id;
         fit = describeToolFit(*t, proposal, params, calc, split);
     }

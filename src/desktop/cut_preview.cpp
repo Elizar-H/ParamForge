@@ -5,6 +5,7 @@
 #include "theme.h"
 #include <QHeaderView>
 #include <QTableWidget>
+#include <QTextDocument>
 #include <QLabel>
 #include <QResizeEvent>
 #include <QToolButton>
@@ -16,23 +17,16 @@ namespace pf::ui
 {
 namespace
 {
-QString passName(PathStage stage)
-{
-    switch (stage)
-    {
-    case PathStage::Rough: return QObject::tr("Черновой");
-    case PathStage::Finish: return QObject::tr("Чистовой");
-    case PathStage::Turning: return QObject::tr("Рабочий");
-    case PathStage::Drill: return QObject::tr("Сверление");
-    }
-    return {};
-}
-
 constexpr int inlineLabelRole = Qt::UserRole + 3;
-QString groupPassName(QString name, PathStage stage)
+constexpr int chamferRole = Qt::UserRole + 4;
+
+QString groupPassName(const TurningProfile& shape, const Transition& step)
 {
-    if (stage == PathStage::Drill)
+    if (step.endChamfer)
+        return step.kind == "inner" ? QObject::tr("Вн. фаска") : QObject::tr("Нар. фаска");
+    if (pathStage(step) == PathStage::Drill)
         return QObject::tr("Сверление");
+    auto name = shape.label(step.surface);
     const auto holePrefix = QObject::tr("Отверстие ");
     if (name.startsWith(holePrefix))
         name = QObject::tr("Отв. %1").arg(name.sliced(holePrefix.size()));
@@ -43,6 +37,69 @@ QString groupPassName(QString name, PathStage stage)
     return name;
 }
 } // namespace
+
+// Keep the controls and the drawing still. Only the readout changes length,
+// and its tooltip and accessible name always contain the complete values.
+class CutPreview::Summary final : public QLabel
+{
+  public:
+    explicit Summary(QWidget* parent) : QLabel(parent)
+    {
+        setObjectName("cutPreviewSummary");
+        setTextFormat(Qt::RichText);
+        setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        setMinimumWidth(32);
+    }
+
+    void setVariants(const QStringList& values, const QString& hint = {})
+    {
+        variants = values;
+        measure();
+        setToolTip(hint.isEmpty() ? accessibleName() : accessibleName() + "\n" + hint);
+    }
+
+  protected:
+    void resizeEvent(QResizeEvent* event) override
+    {
+        QLabel::resizeEvent(event);
+        choose();
+    }
+
+    void changeEvent(QEvent* event) override
+    {
+        QLabel::changeEvent(event);
+        if (event->type() == QEvent::FontChange && !variants.isEmpty())
+            measure();
+    }
+
+  private:
+    QStringList variants;
+    QList<int> widths;
+
+    void measure()
+    {
+        QTextDocument doc;
+        doc.setDefaultFont(font());
+        doc.setDocumentMargin(0);
+        widths.clear();
+        for (const auto& value : variants)
+        {
+            doc.setHtml(value);
+            if (widths.isEmpty())
+                setAccessibleName(doc.toPlainText());
+            widths.append(qCeil(doc.idealWidth()));
+        }
+        choose();
+    }
+
+    void choose()
+    {
+        for (qsizetype i = 0; i < widths.size(); ++i)
+            if (widths[i] <= contentsRect().width())
+                return setText(variants[i]);
+        setText("…");
+    }
+};
 
 CutPreview::CutPreview(QWidget* parent) : QWidget(parent)
 {
@@ -65,7 +122,8 @@ CutPreview::CutPreview(QWidget* parent) : QWidget(parent)
     controls = new QWidget(this);
     layout->addWidget(controls);
     layout->addWidget(path, 1);
-    header = new QBoxLayout(QBoxLayout::LeftToRight, controls);
+    auto* header = new QHBoxLayout(controls);
+    header->setSpacing(ToolbarGroupGap);
     header->setContentsMargins(SidebarControlInset, SidebarControlInset, SidebarControlInset, SidebarControlInset);
     auto* row = new QHBoxLayout;
     row->setSpacing(0);
@@ -73,43 +131,19 @@ CutPreview::CutPreview(QWidget* parent) : QWidget(parent)
     row->addWidget(path->fitButton(controls, "cutPreviewFitSelection", true));
     row->addWidget(path->fitButton(controls, "cutPreviewFitTrajectory", false));
     row->addSpacing(ToolbarGroupGap);
-    const auto filter = [&](const QString& name, const QString& text, const QIcon& icon) {
-        auto* button = new SelectionButton(controls);
-        button->setText(text);
-        button->setToolTip(text);
-        button->setObjectName(name);
-        button->setIcon(icon);
-        button->setMinimumWidth(24);
-        button->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
-        button->setFocusPolicy(Qt::StrongFocus);
-        button->setCursor(Qt::PointingHandCursor);
-        button->setChecked(true);
-        row->addWidget(button);
-        return button;
-    };
-    const auto stageFilter = [&](PathStage stage, const QString& name, const QString& text) {
-        auto* button = filter(name, text, strokeIcon(stageColor(stage)));
-        button->hide();
-        stageButtons.insert(stage, button);
-        connect(button, &QToolButton::toggled, this, [this, stage](bool visible) {
-            path->showStage(stage, visible);
-            if (!visible && pass->currentRow() > 0 && pass->item(pass->currentRow(), 0)->data(Qt::UserRole).toInt() == int(stage))
-                pass->setCurrentCell(0, 0);
-        });
-    };
-    stageFilter(PathStage::Rough, "cutPreviewRoughing", tr("Черновые"));
-    stageFilter(PathStage::Finish, "cutPreviewFinishing", tr("Чистовые"));
-    stageFilter(PathStage::Turning, "cutPreviewTurning", tr("Без чистового"));
-    stageFilter(PathStage::Drill, "cutPreviewDrilling", tr("Сверление"));
-    rapids = filter("cutPreviewRapids", tr("Холостые"), strokeIcon(rapidColor(), true));
-    row->addStretch();
-    info = new QBoxLayout(QBoxLayout::LeftToRight);
-    header->addLayout(info, 1);
+    filters = new TrajectoryFilters(TrajectoryFilters::SelectedSurfaces, controls);
+    row->addWidget(filters);
+    for (auto it = filters->stageButtons.cbegin(); it != filters->stageButtons.cend(); ++it)
+    {
+        const auto stage = it.key();
+        connect(it.value(), &QToolButton::toggled, path, [this, stage](bool visible) { path->showStage(stage, visible); });
+    }
     setups = new SetupSelector(controls);
     setups->setObjectName("cutPreviewSetups");
-    info->addWidget(setups);
+    header->addWidget(setups);
     pass = new QTableWidget(0, 5, this);
     pass->setObjectName("cutPreviewPass");
+    pass->setItemDelegate(new ItemDelegate(pass));
     pass->setAccessibleName(tr("Проходы по кадрам УП"));
     pass->setSelectionBehavior(QAbstractItemView::SelectRows);
     pass->setSelectionMode(QAbstractItemView::SingleSelection);
@@ -134,20 +168,21 @@ CutPreview::CutPreview(QWidget* parent) : QWidget(parent)
     });
     pass->setCursor(Qt::PointingHandCursor);
     pass->hide();
-    connect(pass, &QTableWidget::currentCellChanged, this, [this] { refresh(); });
+    connect(pass, &QTableWidget::currentCellChanged, this, [this](int row)
+    {
+        if (row > 0 && pass->item(row, 0))
+            filters->stageButtons.value(PathStage(pass->item(row, 0)->data(Qt::UserRole).toInt()))->setChecked(true);
+        refresh();
+    });
     connect(pass, &QTableWidget::cellClicked, this, [this](int row, int column) {
         if (column == 4) openPass(row);
     });
     connect(pass, &QTableWidget::cellActivated, this, [this](int row, int) {
         openPass(row);
     });
-    summary = new QLabel(controls);
-    summary->setObjectName("cutPreviewSummary");
-    summary->setWordWrap(true);
-    summary->setTextFormat(Qt::RichText);
-    summary->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    info->addWidget(summary, 1);
-    connect(rapids, &QToolButton::toggled, path, &TrajectoryCanvas::showRapids);
+    summary = new Summary(controls);
+    header->addWidget(summary, 1);
+    filters->bindCanvas(path);
     connect(setups, &SetupSelector::currentIndexChanged, this,
             [this](int index)
             {
@@ -206,7 +241,7 @@ void CutPreview::setProject(const Project* result, const QString& error)
     pass->setAttribute(Qt::WA_TransparentForMouseEvents, pending);
     if (pending)
     {
-        summary->setText(tr("Пересчёт проходов…"));
+        summary->setVariants({tr("Пересчёт проходов…"), tr("Пересчёт…")});
         return;
     }
     const int side = setups->currentIndex();
@@ -239,6 +274,7 @@ void CutPreview::resetView()
     pass->hide();
     selectAllPasses();
     path->resetDocument();
+    filters->tip->setChecked(false);
     programs.clear();
     setupId.clear();
     surfaces.clear();
@@ -275,41 +311,11 @@ void CutPreview::showEvent(QShowEvent* event)
     refresh();
 }
 
-void CutPreview::resizeEvent(QResizeEvent* event)
-{
-    QWidget::resizeEvent(event);
-    arrangeHeader();
-}
-
-void CutPreview::arrangeHeader()
-{
-    const int pickers = setups->isHidden() ? 0 : setups->minimumSizeHint().width() + ToolbarGroupGap;
-    // Size for the two-stage case even when just one stage is present.
-    // Toggling finishing must not move or rescale the drawing.
-    const auto* filters = header->itemAt(0)->layout();
-    const int filterWidth = filters->itemAt(0)->sizeHint().width() + filters->itemAt(1)->sizeHint().width() +
-        ToolbarGroupGap + stageButtons.value(PathStage::Rough)->sizeHint().width() +
-        stageButtons.value(PathStage::Finish)->sizeHint().width() + rapids->sizeHint().width();
-    const int needed = filterWidth + pickers +
-                       fontMetrics().horizontalAdvance(tr("Глубина до 0,005 мм     1500–2500 об/мин     На подаче 123,456 мин")) +
-                       3 * ToolbarGroupGap;
-    const bool wrap = width() < needed;
-    const int twoMeasures = fontMetrics().horizontalAdvance(tr("Глубина до 0,005 мм     1500–2500 об/мин"));
-    const bool narrow = width() < pickers + twoMeasures + 2 * ToolbarGroupGap;
-    info->setDirection(narrow ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
-    info->setSpacing(narrow ? SidebarControlInset : ToolbarGroupGap);
-    header->setDirection(wrap ? QBoxLayout::TopToBottom : QBoxLayout::LeftToRight);
-    header->setSpacing(wrap ? SidebarControlInset : 2 * ToolbarGroupGap);
-}
-
 void CutPreview::changeEvent(QEvent* event)
 {
     QWidget::changeEvent(event);
     if (event->type() != QEvent::PaletteChange)
         return;
-    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
-        it.value()->setIcon(strokeIcon(stageColor(it.key())));
-    rapids->setIcon(strokeIcon(rapidColor(), true));
     for (int i = 1; i < pass->rowCount(); ++i)
         if (auto* cell = pass->item(i, 0))
             cell->setIcon(strokeIcon(stageColor(PathStage(cell->data(Qt::UserRole).toInt()))));
@@ -411,7 +417,9 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     const auto previousSurface = previous ? previous->data(Qt::UserRole + 2).toString() : QString{};
     const int previousStage = previous ? previous->data(Qt::UserRole).toInt() : -1;
     const int previousOrdinal = previous ? previous->data(Qt::UserRole + 1).toInt() : 0;
-    QHash<QString, QHash<PathStage, int>> ordinals;
+    // A land and its chamfer share a surface id. Count their passes independently.
+    const bool previousChamfer = previous && previous->data(chamferRole).toBool();
+    QHash<QPair<QString, bool>, QHash<PathStage, int>> ordinals;
     QSet<PathStage> shownStages;
     int chosen = 0;
     const auto cell = [this](int row, int column, const QString& text)
@@ -435,19 +443,18 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     }
     cell(0, 0, tr("Все проходы (%1)").arg(total));
     pass->setRowHidden(0, total == 1);
-    const auto stages = pathStages(params, program.transitions);
     const auto fm = pass->fontMetrics();
     passLabelWidth = 0;
     int item = 1;
-    for (qsizetype i = 0; i < program.transitions.size(); ++i)
+    for (const auto& step : program.transitions)
     {
-        const auto& step = program.transitions[i];
         if (!surfaces.contains(step.surface))
             continue;
-        const auto icon = strokeIcon(stageColor(stages[i]));
+        const auto stage = pathStage(step);
+        const auto icon = strokeIcon(stageColor(stage));
         const auto rpmHint = spindleHint(shape, step, params.n("rpmMax"));
-        const auto stage = stages[i];
-        const auto caption = multiple ? groupPassName(shape.label(step.surface), stage) : passName(stage);
+        const auto caption = multiple ? groupPassName(shape, step) : stageLabel(stage, step.endChamfer);
+        auto& passNumber = ordinals[{step.surface, step.endChamfer}][stage];
         int block = 0;
         for (int n = 0; n < step.passCount(); ++n, ++item)
         {
@@ -456,20 +463,21 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
             if (multiple && (stage == PathStage::Finish || stage == PathStage::Rough))
             {
                 label += stage == PathStage::Finish ? tr(" · чист.") : tr(" · черн.");
-                fullLabel += "\n" + passName(stage);
+                fullLabel += "\n" + stageLabel(stage);
                 passLabelWidth = std::max(passLabelWidth, fm.horizontalAdvance(label) + pass->iconSize().width() + 18);
             }
-            shownStages.insert(stages[i]);
-            const int ordinal = ++ordinals[step.surface][stages[i]];
+            shownStages.insert(stage);
+            const int ordinal = ++passNumber;
             auto* entry = cell(item, 0, label);
             entry->setData(inlineLabelRole, label);
             entry->setData(Qt::AccessibleTextRole, fullLabel);
             entry->setIcon(icon);
-            entry->setData(Qt::UserRole, int(stages[i]));
+            entry->setData(Qt::UserRole, int(stage));
             entry->setData(Qt::UserRole + 1, ordinal);
             entry->setData(Qt::UserRole + 2, step.surface);
-            if (!requestedBlock && previousSurface == step.surface &&
-                previousOrdinal == ordinal && previousStage == int(stages[i]))
+            entry->setData(chamferRole, step.endChamfer);
+            if (!requestedBlock && previousSurface == step.surface && previousChamfer == step.endChamfer &&
+                previousOrdinal == ordinal && previousStage == int(stage))
                 chosen = item;
             cell(item, 1, step.tool.mid(1))->setToolTip(step.tool + " D" + QString::number(step.corrector) + " — " + step.toolName);
             cell(item, 3, localized(step.rpm))->setToolTip(rpmHint);
@@ -514,26 +522,24 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     for (int column = 1; column < pass->columnCount(); ++column)
     {
         const auto label = pass->horizontalHeaderItem(column)->text();
-        int width = std::max(pass->horizontalHeader()->sectionSizeHint(column), headings.horizontalAdvance(label) + 18);
+        int width = std::max(pass->horizontalHeader()->sectionSizeHint(column), headings.horizontalAdvance(label) + 12);
         for (int row = 1; row <= total; ++row)
             width = std::max(width, fm.horizontalAdvance(pass->item(row, column)->text()) + 12);
         pass->setColumnWidth(column, width);
     }
     arrangePassRows(pass->columnWidth(0), true);
     pass->scrollToItem(pass->item(chosen, 0));
-    for (auto it = stageButtons.cbegin(); it != stageButtons.cend(); ++it)
-        it.value()->setVisible(shownStages.contains(it.key()));
-    if (chosen > 0 && total > 1)
-        stageButtons.value(PathStage(pass->item(chosen, 0)->data(Qt::UserRole).toInt()))->setChecked(true);
+    filters->setStages(shownStages);
+    if (requestedBlock && chosen > 0)
+        filters->stageButtons.value(PathStage(pass->item(chosen, 0)->data(Qt::UserRole).toInt()))->setChecked(true);
     QSet<int> shown = surfaceBlocks;
     const auto measure = [](const QString& name, const QString& value) {
         return "<nobr>" + name + " <b>" + value + "</b></nobr>";
     };
     const bool drill = visible.size() == 1 && visible.contains("drill");
-    const auto count = tr("%1 из %2").arg(visible.size()).arg(surfaces.size());
-    auto description = multiple ? measure(tr("Поверхностей в УП"), count) :
-        measure(drill ? tr("До вершины сверла") : total > 1 ? tr("Глубина до") : tr("Глубина"),
-                localized(maxDepth) + tr(" мм"));
+    auto value = multiple ? tr("%1 из %2").arg(visible.size()).arg(surfaces.size()) : localized(maxDepth) + tr(" мм");
+    auto description = measure(multiple ? tr("Поверхностей") : drill ? tr("До вершины сверла") :
+                               total > 1 ? tr("Глубина до") : tr("Глубина"), value);
     auto hint = multiple ? tr("Показаны проходы выбранных поверхностей в этом установе.") :
                 drill ? tr("Глубина от торца до вершины сверла.") : tr("Глубина за самый глубокий проход.");
     int wanted = total > 1 ? chosen : 0;
@@ -553,12 +559,18 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
                 minutes = stroke.cutMinutes;
                 minRpm = maxRpm = step.rpm;
                 const auto axis = step.kind == "face" ? tr("Торец, Z") : step.kind == "drill" ? tr("Вершина, Z") : tr("X");
-                description = measure(axis + " =", localized(stroke.coordinate) + tr(" мм"));
+                value = localized(stroke.coordinate) + tr(" мм");
+                description = measure(axis + " =", value);
+                value = (step.kind == "face" || step.kind == "drill" ? "Z " : "X ") + value;
                 if (step.kind == "face")
                     hint = qFuzzyIsNull(stroke.coordinate) ? tr("Z = 0 совпадает с готовым торцом этого установа.") :
                            tr("До готового торца Z = 0 остаётся %1 мм.").arg(localized(stroke.coordinate));
                 else if (step.kind == "drill")
                     hint = tr("Z показывает положение вершины сверла относительно готового торца.");
+                else if (step.kind == "groove" && !range.isEmpty())
+                    hint = groovePassHint(program, step, range.first(), range.last(), params.n("clearanceX"));
+                else if (step.endChamfer)
+                    hint = tr("X — координата условной вершины резца в начале фаски по УП.");
                 else
                     hint = tr("X показывает диаметр обработки.");
                 break;
@@ -566,17 +578,23 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
             first += stroke.moveCount;
         }
     }
-    summary->setToolTip(tr("Операция %1\n").arg(setupId) + hint +
-                        tr("\nВремя на подаче учитывает только рабочие перемещения. Фильтры меняют видимость линий."));
+    const auto time = localized(minutes, 3) + tr(" мин");
+    const auto gap = QStringLiteral(" &nbsp;&nbsp; ");
+    QString speed;
     if (maxRpm > 0)
     {
         const auto rpm = minRpm == maxRpm ? localized(maxRpm) : localized(minRpm) + "–" + localized(maxRpm);
-        description += " &nbsp;&nbsp; <nobr><b>" + rpm + tr(" об/мин") + "</b></nobr>";
+        speed = "<b>" + rpm + tr(" об/мин") + "</b>" + gap;
     }
-    summary->setText(description + " &nbsp;&nbsp; " + measure(tr("На подаче"), localized(minutes, 3) + tr(" мин")));
-    // The first visible frame already needs the final canvas height after a picker is added or removed.
-    arrangeHeader();
-    header->activate();
+    const auto full = description + gap + speed + measure(tr("На подаче"), time);
+    const auto duration = "<b>" + time + "</b>";
+    // When comparing setups keep the surface count next to 010/020, even in a narrow pane.
+    const bool countOnly = multiple && chosen == 0;
+    summary->setVariants({full, value + gap + speed + duration, (countOnly ? value + gap : speed) + duration,
+                          countOnly ? value : duration, value},
+                         tr("Операция %1\n").arg(setupId) + hint +
+                         tr("\nВремя на подаче включает все ходы G1, в том числе подвод. Фильтры меняют видимость линий."));
+    controls->layout()->activate();
     layout()->activate();
     path->setProgram(params, program);
     path->selectBlocks(shown, 0, chosen > 0);

@@ -263,8 +263,11 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
                                localized(roundTo(p.n("frontFacingAllowance") + c.drillDepth + p.n("clearanceZ"))) + " мм.");
                 if (!in(pr.drilling.feed, .001, 10))
                     report("drillFeed", "Укажите подачу сверла от 0,001 до 10 мм/об.");
-                if (!in(pr.drilling.rpm, 1, p.n("rpmMax")))
-                    report("drillRpm", "Укажите частоту вращения при сверлении от 1 до " + localized(p.n("rpmMax")) + " об/мин.");
+                if (!pr.drilling.rpm && !in(pr.drilling.speed, .1, 3000))
+                    report("drillSpeed", "Укажите скорость резания при сверлении от 0,1 до 3000 м/мин или задайте обороты вручную.");
+                if (pr.drilling.rpm && !in(pr.drilling.rpm, 1, p.n("rpmMax")))
+                    report("drillRpm", "Укажите частоту вращения при сверлении от 1 до " + localized(p.n("rpmMax")) +
+                                       " об/мин или выберите «Авто».");
             }
         }
         else if (!pr.inner.isEmpty() && p.n("stockBore") >= pr.smallestBoreTarget())

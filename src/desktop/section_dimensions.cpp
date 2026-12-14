@@ -909,10 +909,10 @@ void paintSectionDimensions(QPainter& p, const QVector<PlacedDimension>& marks, 
     const double y = axis.y1();
     for (const auto& mark : marks)
     {
-        // Length labels already have an inset on both sides. A wider mask
-        // would break their own extension lines on an exactly fitting land.
-        const double dx = mark.text.diameter ? -2. : .5;
-        captions.addRect(mark.caption.adjusted(dx, -2, -dx, 2));
+        // Length labels already include padding on all four sides. Extending
+        // the mask upwards clips the highlighted contour above the first row.
+        const double inset = mark.text.diameter ? -2. : .5;
+        captions.addRect(mark.caption.adjusted(inset, inset, -inset, -inset));
         if (mark.text.diameter && mark.caption.top() <= y && y <= mark.caption.bottom())
         {
             left = std::min(left, mark.caption.left() - 8);

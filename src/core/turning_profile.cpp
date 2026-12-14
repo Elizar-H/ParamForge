@@ -77,6 +77,27 @@ double SurfaceCut::spindleRpm(double diameter, double limit) const
     }
     return std::clamp(std::floor(1000 * speed / (std::numbers::pi * diameter)), 1., limit);
 }
+SurfaceCut TurningProfile::AxialDrilling::asCut() const
+{
+    SurfaceCut cut{"drill", "010", tool, false};
+    cut.feed = feed;
+    cut.speed = speed;
+    cut.fixedRpm = rpm;
+    return cut;
+}
+
+void TurningProfile::setDrillRpm(int rpm)
+{
+    if (!rpm && drilling.rpm > 0 && drilling.speed == 0)
+    {
+        // Existing projects only stored RPM. Round up to 0.001 m/min so
+        // flooring the calculated RPM preserves the previous whole number.
+        if (const auto* bit = tool(drilling.tool); bit && bit->drill)
+            drilling.speed = std::ceil(std::numbers::pi * bit->drill->diameter * drilling.rpm) / 1000.;
+    }
+    drilling.rpm = rpm;
+}
+
 int ProfileTool::plungeColumns(double width) const
 {
     if (grooveWidth <= 0)
@@ -372,8 +393,13 @@ QJsonObject TurningProfile::json() const
         route.append(entry);
     }
     QJsonObject data{{"outer", lands(outer)}, {"inner", lands(inner)}, {"tools", library}, {"cuts", route}};
-    if (!drilling.tool.isEmpty() || drilling.feed != 0 || drilling.rpm != 0)
-        data.insert("drilling", QJsonObject{{"tool", drilling.tool}, {"feed", drilling.feed}, {"rpm", drilling.rpm}});
+    if (!drilling.tool.isEmpty() || drilling.feed != 0 || drilling.rpm != 0 || drilling.speed != 0)
+    {
+        QJsonObject entry{{"tool", drilling.tool}, {"feed", drilling.feed}, {"rpm", drilling.rpm}};
+        if (drilling.speed != 0)
+            entry.insert("speed", drilling.speed);
+        data.insert("drilling", entry);
+    }
     if (!derivedBoreId.isEmpty())
         data.insert("derivedBoreId", derivedBoreId);
     if (firstEndLeft)
@@ -438,7 +464,7 @@ TurningProfile TurningProfile::fromJson(const QJsonObject& o)
         const int rpm = d.value("rpm").toInt(-1);
         if (rpm < 0)
             invalid("Для сверления задайте обороты целым числом.");
-        pr.drilling = {stringValue(d, "tool"), numeric(d, "feed"), rpm};
+        pr.drilling = {stringValue(d, "tool"), numeric(d, "feed"), rpm, d.contains("speed") ? numeric(d, "speed") : 0.};
     }
     for (const auto& item : list(o, "cuts"))
     {

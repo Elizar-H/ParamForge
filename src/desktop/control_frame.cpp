@@ -69,8 +69,7 @@ class ControlFrame final : public QWidget
         auto color = border();
         const auto focusColor = dark() ? QColor("#eeeeee") : QColor("#272727");
         QRectF box(rect());
-        if (name == "closeDimensionList" || name == "closeChamferList" || name == "kitLocation" ||
-            name == "fitTrajectory" || control->property("toolbarAction").toBool())
+        if (name == "kitLocation" || name == "fitTrajectory" || control->property("toolbarAction").toBool())
         {
             if (!focused)
                 return;

@@ -15,10 +15,14 @@ class AxialStock
 
     AxialStock(double length, double diameter, bool bore) : bands{{0, length, diameter}}, inside(bore) {}
 
-    double startingDiameter(double begin, double end, double target) const
+    // A cut removes material inside its span. A rapid must also clear any
+    // standing wall exactly at either end of the insert.
+    enum class Bounds { Interior, IncludeWalls };
+    double startingDiameter(double begin, double end, double target, Bounds bounds = Bounds::Interior) const
     {
         for (const auto& band : bands)
-            if (band.begin < end && band.end > begin)
+            if (bounds == Bounds::IncludeWalls ? band.begin <= end && band.end >= begin
+                                               : band.begin < end && band.end > begin)
                 target = inside ? std::min(target, band.diameter) : std::max(target, band.diameter);
         return target;
     }

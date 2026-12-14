@@ -8,7 +8,6 @@
 #include <QToolTip>
 #include <QScrollBar>
 #include <QPainter>
-#include <QStyledItemDelegate>
 #include <QShortcut>
 #include <QCryptographicHash>
 #include <QHeaderView>
@@ -119,15 +118,15 @@ constexpr int ToolIndex = Qt::UserRole + 1;
 constexpr int GroupHeading = ToolIndex + 1;
 constexpr int ProjectStations = GroupHeading + 1;
 
-class CatalogDelegate final : public QStyledItemDelegate
+class CatalogDelegate final : public ItemDelegate
 {
   public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    using ItemDelegate::ItemDelegate;
 
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
         if (!index.data(GroupHeading).toBool())
-            return QStyledItemDelegate::paint(painter, option, index);
+            return ItemDelegate::paint(painter, option, index);
         painter->save();
         painter->fillRect(option.rect, QApplication::palette().window());
         auto font = option.font;

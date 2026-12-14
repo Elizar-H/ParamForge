@@ -19,11 +19,14 @@
 #include <gp_Cylinder.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Pln.hxx>
+#include <gp_Torus.hxx>
+#include <iomanip>
 #include <iostream>
 #include <limits>
 #include <nlohmann/json.hpp>
 #include <numbers>
 #include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string_view>
 #include <vector>
@@ -35,6 +38,22 @@
 namespace
 {
 constexpr double tolerance = 1.e-5;
+
+// Keep sub-micron STEP features legible even when the posted grid rounds them to zero.
+std::string diagnosticLength(double mm)
+{
+    if (mm > 0 && mm < 1.e-9)
+        return "менее 0,000000001";
+    std::ostringstream stream;
+    stream << std::fixed << std::setprecision(9) << mm;
+    auto text = stream.str();
+    text.erase(text.find_last_not_of('0') + 1);
+    if (text.back() == '.')
+        text.pop_back();
+    std::replace(text.begin(), text.end(), '.', ',');
+    return text;
+}
+
 struct Surface
 {
     double lo, hi, r0, r1, area;
@@ -222,8 +241,9 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect)
         if (s.GetType() == GeomAbs_Sphere)
             throw std::runtime_error("Сферическая поверхность пока не поддерживается. УП для неё не сформирована.");
         if (s.GetType() == GeomAbs_Torus)
-            throw std::runtime_error("Тороидальная поверхность (например, галтель) пока не поддерживается. "
-                                     "Подменять скругление прямой фаской нельзя.");
+            throw std::runtime_error("Тело прошло проверку. Выделена тороидальная поверхность с радиусом профиля " +
+                                     diagnosticLength(s.Torus().MinorRadius()) + " мм. "
+                                     "ParamForge пока не рассчитывает обработку таких скруглений.");
         if (s.GetType() == GeomAbs_SurfaceOfRevolution)
             throw std::runtime_error("В профиле есть фасонная поверхность вращения. Пока поддерживаются "
                                      "цилиндры, торцы и прямолинейные фаски.");
@@ -253,6 +273,11 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect)
                 r1 = r;
             }
         }
+        if (cone && hi > lo && hi - lo < tolerance)
+            throw std::runtime_error("Тело прошло проверку. ParamForge не удалось распознать выделенную "
+                                     "коническую грань как фаску. Длина грани по оси — " +
+                                     diagnosticLength(hi - lo) + " мм. Порог распознавания — " +
+                                     diagnosticLength(tolerance) + " мм.");
         if (hi - lo < tolerance || !std::isfinite(hi - lo))
             throw std::runtime_error("Не определена осевая длина поверхности.");
         if (!cone)

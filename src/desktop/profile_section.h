@@ -100,8 +100,9 @@ class ProfileSection final : public QWidget
     void fitAvailabilityChanged(bool needed);
     void firstEndPicked(bool left);
     void lengthLandPicked(const QString&);
-    void surfacePicked(const QString&);
+    void surfacePicked(const QString& id, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void dimensionRequested(const QString&, bool diameter);
+    void backgroundClicked();
     void sizePreviewed(const TurningProfile&);
     void sizeCommitted(const QString&, bool diameter, double value);
 

@@ -1,5 +1,6 @@
 #pragma once
 #include "core/model.h"
+#include "core/turning_profile.h"
 #include "controls.h"
 #include "setup_drawing.h"
 #include <QPointer>
@@ -14,10 +15,48 @@ class CodeScrollBar;
 class InspectionBar;
 class MachiningTree;
 class NcPlayback;
-enum class PathStage { Rough, Finish, Turning, Drill };
-QVector<PathStage> pathStages(const Parameters&, const QVector<Transition>&);
+class TrajectoryCanvas;
+enum class PathStage { Rough, Finish, Drill };
+PathStage pathStage(const Transition&);
+QString stageLabel(PathStage, bool chamfer = false);
+QString groovePassHint(const Program&, const Transition&, int firstLine, int lastLine, double clearanceX);
 QColor stageColor(PathStage);
 QIcon strokeIcon(QColor color, bool dashed = false);
+QIcon allItemsIcon();
+
+// Both previews filter the same stages. Only the NC view can extend the scope
+// beyond the selection to every transition in the setup.
+class TrajectoryFilters final : public QWidget
+{
+  public:
+    enum Scope { SelectedSurfaces, AllTransitions };
+    TrajectoryFilters(Scope, QWidget* parent);
+    void setStages(const QSet<PathStage>&);
+    void bindCanvas(TrajectoryCanvas*);
+    int inlineWidth(bool minimum) const;
+    QSize sizeHint() const override;
+    QSize minimumSizeHint() const override;
+
+    QToolButton* all = nullptr;
+    QMap<PathStage, QToolButton*> stageButtons;
+    QToolButton* rapids;
+    QAction* tip = nullptr;
+
+  protected:
+    void resizeEvent(QResizeEvent*) override;
+    void changeEvent(QEvent*) override;
+
+  private:
+    static constexpr int minimumSample = 22, sampleWidth = 24, arrowWidth = 24, stackedWidth = 38;
+    QWidget* scope = nullptr;
+    QWidget* stages = new QWidget(this);
+    MenuButton* dropdown = new MenuButton({}, this, MenuButton::KeepOpen);
+    QIcon filterStack;
+    int sampleCount() const;
+    void arrange();
+    void updateSymbols();
+};
+
 class TrajectoryCanvas final : public QWidget
 {
     Q_OBJECT
@@ -25,6 +64,9 @@ class TrajectoryCanvas final : public QWidget
     explicit TrajectoryCanvas(QWidget* parent = nullptr);
     void setProgram(const Parameters&, const Program&);
     void selectBlocks(const QSet<int>&, int activeFrame = 0, bool singlePass = false);
+    bool hasChamferPath() const;
+    QString toolMarkerHint(int line) const;
+    void showProgrammedTip(bool);
     void showRapids(bool);
     void showStage(PathStage, bool visible);
     int adjacentBlock(bool forward) const;
@@ -64,7 +106,7 @@ class TrajectoryCanvas final : public QWidget
     struct Segment
     {
         QPointF a, b;
-        int line;
+        int line, priority;
     };
     Parameters parameters;
     std::optional<Program> program;
@@ -75,7 +117,12 @@ class TrajectoryCanvas final : public QWidget
     QVector<Segment> segments;
     Part3D* model = nullptr;
     bool solid = false;
-    QStringList highlighted;
+    // Only vertices affected by the nose radius, keyed by their verified block.
+    QHash<int, QPointF> chamferPoints;
+    QHash<int, ProfileTool> grooveTools; // T is unique within the project.
+    const ProfileTool* grooveTool(int number) const;
+    bool programmedTip = false;
+    QPointF pathPoint(const ParsedMove&) const;
     void resetModel();
     void syncModel();
     QRectF zoomArea() const;
@@ -90,6 +137,8 @@ class TrajectoryCanvas final : public QWidget
     Qt::MouseButton pressed = Qt::NoButton;
     bool panning = false;
     bool manualViewport = false;
+    bool checkPartVisibility = false;
+    bool partInView() const;
     SetupMapping fittedViewport() const;
     SetupMapping& viewport();
 };
@@ -130,9 +179,9 @@ class InspectionView final : public QWidget
     QString blockingProblem;
     InspectionBar* navigation;
     QAction* editCut;
-    QMap<PathStage, QToolButton*> stageButtons;
-    QToolButton* rapids;
-    QVector<PathStage> stages;
+    TrajectoryFilters* filters;
+    bool showSetupPaths = true, showOtherPaths = false;
+    bool& pathScope();
     QSet<int> passBlocks;
     NcPlayback* playback;
     QVector<int> playbackRows;
@@ -145,7 +194,6 @@ class InspectionView final : public QWidget
     void moveCodeCursor(int physical);
     void chooseBranch(int setup, int row, const QSet<int>& blocks, const QSet<QString>& group);
     void syncManager();
-    void updatePathIcons();
     CodeScrollBar* codeScroll;
     bool updating = false, pending = true;
     int activeFrame = 0;
@@ -166,10 +214,11 @@ class InspectionView final : public QWidget
     void rememberSetup();
     void loadSetup();
     const Transition* selectedStep() const;
-    void selectTransitions(const QSet<QString>& ids);
+    void selectTransitions(const QSet<QString>& ids, bool reveal = true);
     void highlightSelection();
     void updateSummary();
     void selectCodeFrame();
-    void selectFrame(int line, bool keepSelection, bool fromCode = false);
+    enum class FrameSource { View, Code, Restore };
+    void selectFrame(int line, bool keepSelection, FrameSource source = FrameSource::View);
 };
 } // namespace pf::ui

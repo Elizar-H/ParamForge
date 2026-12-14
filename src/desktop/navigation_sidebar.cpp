@@ -454,7 +454,11 @@ NavigationSidebar::NavigationSidebar(QWidget* parent) : QWidget(parent)
     dimensions->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Ignored);
     dimensions->layout()->setSizeConstraint(QLayout::SetNoConstraint);
     dimensions->setObjectName("dimensionHost");
+    expandDimensions = makePanelArrow(parent, "showDimensions", tr("Показать размеры"), Qt::RightArrow);
+    expandDimensions->setFixedSize(expandDimensions->size() + QSize(2 * PanelInset, 2 * PanelInset));
+    connect(expandDimensions, &QToolButton::clicked, this, [this] { showDimensions(true); });
     grid->setRowStretch(2, 1);
+    arrange();
 }
 
 void NavigationSidebar::addSection(Group group, const QString& text)
@@ -514,7 +518,7 @@ void NavigationSidebar::resizeEvent(QResizeEvent* event)
 }
 bool NavigationSidebar::eventFilter(QObject* object, QEvent* event)
 {
-    if (object == navigation->viewport() && event->type() == QEvent::Resize)
+    if (object == navigation->viewport() && (event->type() == QEvent::Resize || event->type() == QEvent::Show))
         QTimer::singleShot(0, this, &NavigationSidebar::arrange);
     return QWidget::eventFilter(object, event);
 }
@@ -569,6 +573,16 @@ void NavigationSidebar::showDimensions(bool visible)
             panel->closeEditor(false);
     arrange();
 }
+void NavigationSidebar::fitDimensions()
+{
+    if (auto* panel = dimensions->currentWidget())
+    {
+        const int room = window()->width() / 2 - width();
+        const int listWidth = std::clamp(room, 248, DimensionPanel::ListWidth);
+        panel->setFixedWidth(listWidth);
+        dimensions->setFixedWidth(listWidth);
+    }
+}
 void NavigationSidebar::arrange()
 {
     const bool rail = compact && editable;
@@ -582,15 +596,19 @@ void NavigationSidebar::arrange()
     toggle->setChecked(rail);
     toggle->setAccessibleName(rail ? tr("Развернуть панель") : tr("Свернуть панель"));
     backButton->setVisible(editable && !returnTitle.isEmpty());
-    navigation->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
     navigation->setVisible(documentOpen);
+    // The hidden viewport still has its small construction size. Its scroll
+    // range would otherwise paint a scrollbar over the icons on the first frame.
+    const bool laidOut = navigation->isVisible();
+    navigation->setVerticalScrollBarPolicy(laidOut ? Qt::ScrollBarAsNeeded : Qt::ScrollBarAlwaysOff);
     const bool showCode = rail || pageButtons[Technology]->isChecked();
     int visibleRows = rail ? 1 : int(pageButtons.size()) - int(!showCode);
     for (int i = 0; i < pageButtons.size(); ++i)
         if (editable && (rail || pageButtons[i]->isChecked()))
             visibleRows += int(sections[i].size()) - int(i == Part && !hasChamfers);
     const int gaps = rail ? int(groupLines.size()) * 11 : 0;
-    const int rowHeight = (navigation->viewport()->height() - 6 - gaps) / std::max(1, visibleRows);
+    const int rowHeight = laidOut ? (navigation->viewport()->height() - 6 - gaps) / std::max(1, visibleRows)
+                                  : SidebarBandHeight;
     for (int i = 0; i < pageButtons.size(); ++i)
     {
         auto* heading = static_cast<NavButton*>(pageButtons[i]);
@@ -620,7 +638,8 @@ void NavigationSidebar::arrange()
             }
         }
     }
-    const bool showPanel = editable && currentPage == Part && currentSection == 0 && dimensionsOpen;
+    const bool onDrawing = editable && currentPage == Part && currentSection == 0;
+    expandDimensions->setVisible(onDrawing && !dimensionsOpen);
 
     int openWidth = 0;
     for (auto* page : pageButtons)
@@ -632,7 +651,7 @@ void NavigationSidebar::arrange()
             const auto fm = child->fontMetrics();
             openWidth = std::max(openWidth, fm.horizontalAdvance(child->text()) + ChildInset + 8);
         }
-    if (navigation->verticalScrollBar()->maximum() > 0)
+    if (laidOut && navigation->verticalScrollBar()->maximum() > 0)
     {
         const int extra = navigation->verticalScrollBar()->sizeHint().width();
         openWidth += extra;
@@ -641,10 +660,9 @@ void NavigationSidebar::arrange()
     const int menuWidth = !documentOpen ? 82 : (rail ? condensed : openWidth);
     grid->setColumnMinimumWidth(0, menuWidth);
     grid->setColumnStretch(0, 1);
-    if (auto* panel = dimensions->currentWidget())
-        dimensions->setFixedWidth(panel->minimumWidth());
-    dimensions->setVisible(showPanel);
     setFixedWidth(menuWidth + 1);
+    fitDimensions();
+    dimensions->setVisible(onDrawing && dimensionsOpen);
     edge->update();
     Q_EMIT layoutChanged();
 }

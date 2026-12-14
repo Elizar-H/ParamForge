@@ -79,7 +79,8 @@ class ProfileView final : public QWidget
     bool technology, loading = false;
     Parameters params;
     TurningProfile profile;
-    QString selectedCut, selectedTool, selectedUse;
+    QString selectedCut, selectedTool;
+    QStringList selectedUses;
     QStringList groupCuts;
     QStringList editSurfaces() const;
     Part3D* model = nullptr;
@@ -118,7 +119,7 @@ class ProfileView final : public QWidget
     QDoubleSpinBox *depth = nullptr, *feed = nullptr, *finishFeed = nullptr, *speed = nullptr;
     QDoubleSpinBox *toolNo = nullptr, *corrector = nullptr, *minBore = nullptr, *reach = nullptr, *nose = nullptr;
     QDoubleSpinBox* grooveWidth = nullptr;
-    QDoubleSpinBox *drillDiameter = nullptr, *pointAngle = nullptr, *drillRpm = nullptr;
+    QDoubleSpinBox *drillDiameter = nullptr, *pointAngle = nullptr;
     QMap<QString, QDoubleSpinBox*> stock;
     QMap<QString, QCheckBox*> stockFlags;
     QFormLayout* cutForm = nullptr;
@@ -150,7 +151,7 @@ class ProfileView final : public QWidget
     void refreshDrawing();
     void finishDrawingEdit();
     void updateFixture();
-    void selectSurface(const QString& id);
+    void selectSurface(const QString& id, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
     void refreshTools(const Calculations&, const QHash<QString, SplitBore>&);
     void refreshToolTable();
     void showToolPrograms();

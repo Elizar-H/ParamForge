@@ -11,11 +11,13 @@ class QVBoxLayout;
 
 namespace pf::ui
 {
-QToolButton* makePanelCollapseButton(QWidget* parent, const QString& name, const QString& hint);
+QToolButton* makePanelArrow(QWidget* parent, const QString& name, const QString& hint,
+                            Qt::ArrowType direction = Qt::LeftArrow);
 class DimensionPanel : public QWidget
 {
     Q_OBJECT
   public:
+    static constexpr int ListWidth = 288;
     explicit DimensionPanel(QWidget* page);
     void useCardLayout(bool stacked, int tabHeight);
     const QVector<ParameterRow*>& rows() const
@@ -37,6 +39,7 @@ class DimensionPanel : public QWidget
     void showEditor(ParameterRow*, const Dimension&, const Parameters&);
     void expandRow(ParameterRow*, QWidget*);
     void closeEditor(bool restoreFocus = true);
+    void dismissEditor() { closeEditor(false); }
   Q_SIGNALS:
     void activeDimensionChanged(const QString& key);
     void editRequested(const QString& key);

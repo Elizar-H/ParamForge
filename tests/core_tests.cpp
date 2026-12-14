@@ -289,6 +289,62 @@ class CoreTests final : public QObject
                 QVERIFY(t.rpm <= 300.);
     }
 
+    void drillSpindleModes()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QByteArray step;
+        auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"), &step);
+        auto profile = pf::profileOf(p);
+        const auto legacy = profile.json();
+        QVERIFY(!legacy["drilling"].toObject().contains("speed"));
+        QCOMPARE(pf::TurningProfile::fromJson(legacy).drilling.rpm, 340);
+        profile.setDrillRpm(0);
+        QCOMPARE(profile.drilling.speed, 48.067);
+        QCOMPARE(profile.drilling.asCut().spindleRpm(45, 1200), 340.);
+        profile.drilling.speed = 60;
+        profile.setDrillRpm(350);
+        QCOMPARE(profile.drilling.asCut().spindleRpm(45, 1200), 350.);
+        profile.setDrillRpm(0);
+        QCOMPARE(profile.drilling.speed, 60.);
+        p.set("turning", profile.json());
+        QTemporaryDir folder;
+        const auto path = folder.filePath("automatic-drilling.pfpart");
+        pf::writePartFile(path, {p, step});
+        p = pf::readPartFile(path).parameters;
+        QCOMPARE(pf::profileOf(p).json(), profile.json());
+        const auto check = [&](int expected)
+        {
+            const auto result = pf::generate(p);
+            QVERIFY2(result.ok(), result.errors.isEmpty() ? "No project" : qPrintable(result.errors.first().message));
+            const auto& job = *result.project;
+            const auto& first = job.programs.first();
+            const auto t = std::ranges::find(first.transitions, QString("drill"), &pf::Transition::kind);
+            QVERIFY(t != first.transitions.end());
+            QCOMPARE(t->rpm, double(expected));
+            QVERIFY(first.verification.ok);
+            QVERIFY(first.text.contains("S" + QString::number(expected) + " M3"));
+            const auto cards = pf::cardDocument(job);
+            const auto row = std::ranges::find(cards.rows, t->id, &pf::CardRow::transition);
+            QVERIFY(row != cards.rows.end());
+            const auto rpm = std::ranges::find(cards.bindings, row->bindingPrefix + "rpm", &pf::CardBinding::key);
+            QVERIFY(rpm != cards.bindings.end());
+            QCOMPARE(rpm->value, QString::number(expected));
+        };
+        for (const auto& controller : {"sinumerik840dsl", "axioma"})
+        {
+            p.set("controller", controller);
+            p.set("rpmMax", 1200.);
+            profile.tools.last().drill->diameter = 45;
+            p.set("turning", profile.json());
+            check(424);
+            profile.tools.last().drill->diameter = 46;
+            p.set("turning", profile.json());
+            check(415);
+            p.set("rpmMax", 300.);
+            check(300);
+        }
+    }
+
     void independentFinishingTools()
     {
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
@@ -522,6 +578,11 @@ class CoreTests final : public QObject
         QVERIFY(fails("reach"));
         bit.reach = 150;
         profile.drilling.rpm = 0;
+        QVERIFY(fails("drillSpeed"));
+        profile.drilling.speed = 3001;
+        QVERIFY(fails("drillSpeed"));
+        profile.drilling.speed = 0;
+        profile.drilling.rpm = int(p.n("rpmMax")) + 1;
         QVERIFY(fails("drillRpm"));
         profile.drilling.rpm = 340;
         profile.drilling.feed = 0;
@@ -585,6 +646,8 @@ class CoreTests final : public QObject
             {
                 if (!t.endChamfer)
                     continue;
+                const auto cylinder = std::find_if(program.transitions.cbegin(), program.transitions.cend(),
+                    [&](const auto& step) { return !step.endChamfer && step.finishing && step.surface == t.surface; });
                 int contourCuts = 0;
                 for (qsizetype i = 1; i + 1 < program.moves.size(); ++i)
                 {
@@ -597,7 +660,21 @@ class CoreTests final : public QObject
                     const auto& leave = program.moves[i + 1];
                     QCOMPARE(leave.mode, "G1");
                     QCOMPARE(leave.x, cut.x);
-                    QCOMPARE(leave.z, 0.);
+                    if (t.finishing && cylinder != program.transitions.cend())
+                    {
+                        QCOMPARE(leave.transition, cylinder->id);
+                        QCOMPARE(cylinder->zStart, cut.z);
+                        QVERIFY(leave.z < cut.z);
+                    }
+                    else
+                    {
+                        // On the opposite end the cylinder can already be finished in the first setup.
+                        QCOMPARE(leave.transition, t.id);
+                        QCOMPARE(leave.z, 0.);
+                        QVERIFY(i + 2 < program.moves.size());
+                        QCOMPARE(program.moves.at(i + 2).mode, "G0");
+                        QVERIFY(program.moves.at(i + 2).z > 0.);
+                    }
                     ++contourCuts;
                 }
                 QCOMPARE(contourCuts, t.passes.size());
@@ -654,6 +731,56 @@ class CoreTests final : public QObject
                 QVERIFY(!pf::verify(lines.join('\n'), job.parameters, program.setup).ok);
             }
             QCOMPARE(finished, 2);
+        }
+    }
+
+    void shaftChamfersLeadIntoFinishContour()
+    {
+        const auto folder = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        auto p = pf::importStep(folder.filePath("Модели/Приводной вал 148 с четырьмя шейками.step"));
+        for (const auto controller : {"sinumerik840dsl", "axioma"})
+        {
+            p.set("controller", controller);
+            const auto result = pf::generate(p);
+            QVERIFY2(result.ok(), result.errors.isEmpty() ? "No project" : qPrintable(result.errors.first().message));
+            const auto cards = pf::cardDocument(*result.project);
+            QCOMPARE(result.project->programs.size(), 2);
+            for (const auto& program : result.project->programs)
+            {
+                verifyStrokeRanges(program);
+                const auto& steps = program.transitions;
+                const auto face = std::find_if(steps.cbegin(), steps.cend(), [](const auto& t) { return t.finishing; });
+                QVERIFY(steps.cend() - face >= 3);
+                QCOMPARE(face->kind, "face");
+                const auto& chamfer = face[1];
+                const auto& cylinder = face[2];
+                QVERIFY(chamfer.endChamfer && chamfer.finishing);
+                QCOMPARE(chamfer.title.section(", ", 0, 0), "Наружная фаска — чистовая");
+                QVERIFY(!cylinder.endChamfer && cylinder.finishing);
+                QCOMPARE(chamfer.surface, cylinder.surface);
+                QCOMPARE(chamfer.tool, cylinder.tool);
+                QCOMPARE(chamfer.corrector, cylinder.corrector);
+                QCOMPARE(chamfer.zEnd, program.setup.flipped ? -1.234 : -2.234);
+                QCOMPARE(cylinder.zStart, chamfer.zEnd);
+                const auto& moves = program.verification.moves;
+                const auto edge = std::find_if(moves.cbegin(), moves.cend(),
+                    [&](const auto& m) { return m.line == chamfer.blocks.last(); });
+                QVERIFY(edge != moves.cbegin() && moves.cend() - edge >= 2);
+                QCOMPARE(edge[-1].z, 0.);
+                QCOMPARE(edge->mode, "G1");
+                QCOMPARE(edge->z, chamfer.zEnd);
+                QCOMPARE(edge->x, cylinder.diameter);
+                QCOMPARE(edge[1].line, cylinder.blocks.first());
+                QCOMPARE(edge[1].mode, "G1");
+                QCOMPARE(edge[1].x, edge->x);
+                QVERIFY(edge[1].z < edge->z);
+                const auto row = std::find_if(cards.rows.cbegin(), cards.rows.cend(),
+                    [&](const auto& entry) { return entry.transition == chamfer.id; });
+                QVERIFY(cards.rows.cend() - row >= 2);
+                QVERIFY(row->text.contains("фаску"));
+                QCOMPARE(row[1].transition, cylinder.id);
+                QVERIFY(!row[1].text.contains("От торца до начала участка 0 мм"));
+            }
         }
     }
 
@@ -1447,6 +1574,78 @@ class CoreTests final : public QObject
         }
     }
 
+    void shaftReturnClearance()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        for (const bool chamfered : {false, true})
+        {
+            auto p = pf::importStep(root.filePath(chamfered ? "Модели/Приводной вал 148 с четырьмя шейками.step"
+                                                           : "Модели/Трёхступенчатый вал.step"));
+            if (!chamfered)
+            {
+                p.set("autoStockDiameter", false);
+                p.set("stockDiameter", 86.);
+            }
+            for (const auto controller : {"sinumerik840dsl", "axioma"})
+            {
+                p.set("controller", controller);
+                const auto g = pf::generate(p);
+                QVERIFY2(g.ok(), g.errors.isEmpty() ? "No project" : qPrintable(g.errors.first().message));
+                const auto& job = *g.project;
+                QCOMPARE(job.programs.size(), 2);
+                for (const auto& program : job.programs)
+                {
+                    verifyStrokeRanges(program);
+                    const auto& moves = program.verification.moves;
+                    const auto front = program.setup.stockFrontZ + p.n("clearanceZ");
+                    int returns = 0;
+                    for (int i = 1; i < moves.size(); ++i)
+                    {
+                        const auto& a = moves[i - 1];
+                        const auto& m = moves[i];
+                        if (a.tool == m.tool && m.mode == "G0")
+                            QVERIFY((a.x == m.x) != (a.z == m.z));
+                        const auto step = std::find_if(program.transitions.cbegin(), program.transitions.cend(),
+                            [&](const auto& t) { return t.blocks.contains(m.line); });
+                        if (step == program.transitions.cend() || step->kind != "outer" || step->finishing ||
+                            step->endChamfer || m.mode != "G1" || m.z >= a.z || m.x != a.x)
+                            continue;
+                        // The whole outgoing segment was just swept by this cut from the face.
+                        QVERIFY(a.z > 0 && m.z < 0);
+                        QVERIFY(i + 3 < moves.size());
+                        const auto& lift = moves[i + 1];
+                        const auto& radial = moves[i + 2];
+                        const auto& back = moves[i + 3];
+                        QCOMPARE(lift.mode, "G1");
+                        QCOMPARE(pf::roundTo(lift.z - m.z), .4);
+                        QCOMPARE(pf::roundTo(lift.x - m.x), .8);
+                        QCOMPARE(radial.mode, "G0");
+                        QCOMPARE(radial.z, lift.z);
+                        QCOMPARE(back.mode, "G0");
+                        QCOMPARE(radial.x, back.x);
+                        QCOMPARE(back.z, front);
+                        QCOMPARE(pf::roundTo((back.x - m.x) / 2.), p.n("clearanceX"));
+                        QVERIFY(step->blocks.contains(back.line));
+                        if (m.x == 41.9)
+                            QCOMPARE(back.x, 45.9);
+                        if (returns++ == 0)
+                        {
+                            auto lines = program.text.split('\n');
+                            auto& row = lines[back.physicalLine - 1];
+                            const auto old = row;
+                            row.replace("X" + pf::number(back.x), "X" + pf::number(m.x));
+                            QVERIFY(row != old);
+                            QVERIFY(!pf::verify(lines.join('\n'), job.parameters, program.setup).ok);
+                        }
+                    }
+                    QCOMPARE(returns, program.setup.flipped ? (chamfered ? 6 : 0) : (chamfered ? 8 : 13));
+                    QCOMPARE(moves.last().x, job.calculations.clearOut);
+                    QCOMPARE(moves.last().z, front);
+                }
+            }
+        }
+    }
+
     void steppedContourBeforeFinishing()
     {
         pf::Parameters p;
@@ -1624,6 +1823,14 @@ class CoreTests final : public QObject
             std::find_if(routed.cuts.begin(), routed.cuts.end(), [](const auto& c) { return c.surface == "od4"; });
         QVERIFY(near < far && far != routed.cuts.end());
         QCOMPARE(near->finishFeed, .15);
+        const auto& program = canonical.project->programs.first();
+        const auto& moves = program.verification.moves;
+        const auto entry = std::find_if(moves.cbegin(), moves.cend(), [](const auto& m)
+                                       { return m.tool == 1 && m.mode == "G1" && m.z == -46. && m.x == 70.; });
+        QVERIFY(entry != moves.cend() && entry != moves.cbegin());
+        QCOMPARE((entry - 1)->mode, "G0");
+        QCOMPARE((entry - 1)->z, entry->z);
+        QCOMPARE((entry - 1)->x, 70. + 2. * p.n("clearanceX"));
         find("od2")->finishFeed = find("od4")->finishFeed;
         p.set("turning", profile.json());
         QVERIFY(pf::generate(p).ok());
@@ -1673,6 +1880,100 @@ class CoreTests final : public QObject
                 ++checked;
             }
         QCOMPARE(checked, 2);
+    }
+
+    void grooveApproachFromRemainingStock()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        for (const bool shaft : {false, true})
+        {
+            auto p = pf::importStep(root.filePath(shaft ? "Модели/Вал 124 с шестью ступенями и двумя канавками.step"
+                                                       : "Модели/Втулка с двумя внутренними уступами и канавкой.step"));
+            p.set("finishAllowance", shaft ? 1. : .2);
+            p.set("clearanceX", 2.);
+            p.set("clearanceZ", 3.);
+            for (const auto controller : {"sinumerik840dsl", "axioma"})
+            {
+                p.set("controller", controller);
+                const auto g = pf::generate(p);
+                QVERIFY2(g.ok(), g.errors.isEmpty() ? "No project" : qPrintable(g.errors.first().message));
+                const auto& job = *g.project;
+                for (const auto& setup : job.programs)
+                    verifyStrokeRanges(setup);
+                const auto& program = job.programs.first();
+                const auto& moves = program.verification.moves;
+                int plunges = 0, necks = 0;
+                bool checkedRapid = false;
+                for (const auto& t : program.transitions)
+                {
+                    if (t.kind == "groove" && t.surface == (shaft ? "od3" : "od2"))
+                    {
+                        // The insert is 3 mm wide. At the two walls keep the full lip height.
+                        // In between, approach the surface left by the preceding layer.
+                        const double lipX = shaft ? 95.5 : 98.4;
+                        const int columns = shaft ? 9 : 3;
+                        QCOMPARE(t.passCount(), columns * (t.finishing ? 1 : 3));
+                        if (t.finishing)
+                            QCOMPARE(t.startDiameter, shaft ? 80.5 : 82.4);
+                        int index = 0;
+                        for (qsizetype i = 1; i < moves.size(); ++i)
+                        {
+                            const auto& a = moves[i - 1];
+                            const auto& m = moves[i];
+                            if (!t.blocks.contains(m.line))
+                                continue;
+                            if (m.mode == "G0")
+                            {
+                                QVERIFY((m.x == a.x) != (m.z == a.z));
+                                if (m.z != a.z)
+                                    QVERIFY(m.x >= lipX);
+                                if (m.z > 0)
+                                {
+                                    QCOMPARE(m.line, t.blocks.last());
+                                    QCOMPARE(m.x, job.calculations.clearOut);
+                                }
+                                continue;
+                            }
+                            QCOMPARE(m.z, a.z);
+                            QCOMPARE(a.mode, "G0");
+                            const auto layer = index / columns;
+                            QVERIFY(layer < t.passes.size());
+                            QCOMPARE(m.x, t.passes[layer]);
+                            const bool wall = m.z == t.zStart || m.z - 3. == t.zEnd;
+                            const auto before = layer ? t.passes[layer - 1] : t.startDiameter;
+                            QCOMPARE(a.x, wall ? lipX : pf::roundTo(before + 4.));
+                            if (t.finishing && !wall && !checkedRapid)
+                            {
+                                auto lines = program.text.split('\n');
+                                auto& row = lines[a.physicalLine - 1];
+                                row.replace("X" + pf::number(a.x), "X" + pf::number(m.x));
+                                QVERIFY(!pf::verify(lines.join('\n'), job.parameters, program.setup).ok);
+                                checkedRapid = true;
+                            }
+                            ++index;
+                        }
+                        QCOMPARE(index, t.passCount());
+                        plunges += index;
+                    }
+                    if (t.kind != "outer" || !t.finishing || t.endChamfer ||
+                        !(shaft ? t.surface == "od4" || t.surface == "od6" : t.surface == "od3"))
+                        continue;
+                    // A cleared groove no longer creates a fictitious full-height obstruction.
+                    const auto feed = std::find_if(moves.cbegin(), moves.cend(), [&](const auto& m)
+                                                   { return t.blocks.contains(m.line) && m.mode == "G1"; });
+                    QVERIFY(feed != moves.cend() && feed != moves.cbegin());
+                    QCOMPARE((feed - 1)->mode, "G0");
+                    QCOMPARE((feed - 1)->x, t.diameter);
+                    QCOMPARE((feed - 1)->z, shaft ? (t.surface == "od4" ? -64. : -102.) : -41.);
+                    QCOMPARE(feed->x, t.diameter);
+                    QVERIFY(feed->z < t.zStart);
+                    ++necks;
+                }
+                QVERIFY(checkedRapid);
+                QCOMPARE(plunges, shaft ? 36 : 12);
+                QCOMPARE(necks, shaft ? 2 : 1);
+            }
+        }
     }
 
     void grooveFlatBottomBetweenPlunges()
@@ -1910,22 +2211,32 @@ class CoreTests final : public QObject
                             QCOMPARE(pf::roundTo(lift.x - b.x), pf::roundTo(2 * (lift.z - b.z)));
                             QVERIFY(lift.z - b.z <= profile.tool("outside")->noseRadius + 1e-8);
                             QVERIFY(lift.z - b.z <= gap + 1e-8);
-                            const auto& next = moves[i + 2];
+                            auto afterLift = i + 2;
+                            if (moves[afterLift].mode == "G1")
+                            {
+                                // With a small gap the diagonal ends before the cylindrical tangent.
+                                QCOMPARE(moves[afterLift].x, lift.x);
+                                QCOMPARE(pf::roundTo(moves[afterLift].z - b.z), radius);
+                                ++afterLift;
+                            }
+                            QVERIFY(afterLift < moves.size());
+                            const auto& next = moves[afterLift];
                             QCOMPARE(next.mode, QString("G0"));
                             const bool radialMove = next.x != lift.x;
                             if (radialMove)
                             {
-                                QCOMPARE(next.z, lift.z);
+                                QCOMPARE(next.z, moves[afterLift - 1].z);
                                 QVERIFY(next.x > lift.x);
                             }
-                            const auto& back = moves[i + (radialMove ? 3 : 2)];
+                            QVERIFY(afterLift + int(radialMove) < moves.size());
+                            const auto& back = moves[afterLift + int(radialMove)];
                             QCOMPARE(back.mode, QString("G0"));
                             QCOMPARE(back.x, next.x);
                             if (back.x != g.project->calculations.clearOut)
                             {
-                                QVERIFY(finish && axialCut && b.z > plane && a.z > 0);
-                                QCOMPARE(pf::roundTo((back.x - b.x) / 2.), radialGap);
-                                QCOMPARE(radialMove, radialGap > radius);
+                                QVERIFY(axialCut && (!finish || b.z > plane) && a.z > 0);
+                                QCOMPARE(pf::roundTo((back.x - b.x) / 2.), p.n("clearanceX"));
+                                QCOMPARE(radialMove, p.n("clearanceX") > radius);
                                 ++shortReturns;
                             }
                             QVERIFY(back.z >= program.setup.stockFrontZ + p.n("clearanceZ") - .0001);
@@ -1940,7 +2251,7 @@ class CoreTests final : public QObject
                         if (transition.surface == neckId)
                             expectedWithdrawals += int(transition.passes.size());
                     QCOMPARE(withdrawals, expectedWithdrawals);
-                    QCOMPARE(shortReturns, finish ? withdrawals - facePasses + linked - 2 : 0);
+                    QCOMPARE(shortReturns, withdrawals - facePasses + linked - 1);
                 }
             }
         }

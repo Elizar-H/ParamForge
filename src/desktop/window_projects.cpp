@@ -1,6 +1,7 @@
 #include "core/turning_profile.h"
 #include "core/tolerances.h"
 #include <QLineEdit>
+#include "controls.h"
 #include "profile_section.h"
 #include "navigation_sidebar.h"
 #include "files/part_file.h"
@@ -39,12 +40,6 @@ bool isStepFile(const QFileInfo& file)
     const auto suffix = file.suffix().toLower();
     return suffix == "step" || suffix == "stp";
 }
-struct StepRead
-{
-    std::optional<PartFile> part;
-    QString error;
-    QJsonArray preview;
-};
 StepRead readStep(const QString& path, std::stop_token stop = {})
 {
     try
@@ -292,16 +287,23 @@ void Window::showStartPage(const QString& message)
     updateDocumentActions();
     startPage->setFocus();
 }
-bool Window::openInitialPart(const QString& file)
+InitialPart::InitialPart(const QString& file) : path(file.isEmpty() ? recentParts().value(0) : file)
 {
-    const auto path = file.isEmpty() ? recentParts().value(0) : file;
+    const QFileInfo info(path);
+    if (isStepFile(info))
+        step = QtConcurrent::run([filePath = path, token = stop.get_token()] { return readStep(filePath, token); });
+}
+
+bool Window::openInitialPart(const InitialPart& input)
+{
+    const auto& path = input.path;
     if (path.isEmpty())
         return false;
     if (!QFileInfo(path).isFile())
         showStartPage(QString("Файл «%1» не найден.").arg(QDir::toNativeSeparators(path)));
-    else if (isStepFile(QFileInfo(path)))
+    else if (input.step.isValid())
     {
-        startStepImport(path);
+        startStepImport(input);
         return true;
     }
     else if (openProject(path))
@@ -371,6 +373,7 @@ void Window::showAllParts()
     dialog.resize(560, 380);
     auto* layout = new QVBoxLayout(&dialog);
     auto* list = new QListWidget(&dialog);
+    list->setItemDelegate(new ItemDelegate(list));
     layout->addWidget(list);
     for (const auto& path : recentParts())
     {
@@ -493,18 +496,30 @@ void Window::cancelStepImport()
         stepProgress = nullptr;
     }
 }
-void Window::startStepImport(const QString& path, const QString& replacedRecent)
+void Window::startStepImport(const InitialPart& input, const QString& replacedRecent)
 {
     cancelStepImport();
-    stepStop = std::stop_source();
+    const auto path = input.path;
+    if (!isVisible() && input.step.isFinished())
+    {
+        finishStepImport(path, input.step.result(), replacedRecent);
+        return;
+    }
+    stepStop = input.stop;
     const auto token = stepStop.get_token();
     stepProgress = new QProgressDialog("Чтение модели " + QFileInfo(path).fileName(), "Отмена", 0, 0, this);
     stepProgress->setObjectName("stepImportProgress");
     stepProgress->setWindowTitle("Импорт STEP");
     stepProgress->setWindowModality(Qt::WindowModal);
-    stepProgress->setMinimumDuration(0);
     connect(stepProgress, &QProgressDialog::canceled, this, &Window::cancelStepImport);
-    stepProgress->show();
+    if (isVisible())
+        stepProgress->show();
+    else
+        QTimer::singleShot(0, stepProgress, [this, token, future = input.step]
+        {
+            if (!token.stop_requested() && !future.isFinished())
+                stepProgress->show();
+        });
     auto* task = new QFutureWatcher<StepRead>(this);
     connect(task, &QFutureWatcher<StepRead>::finished, this, [this, task, path, token, replacedRecent]
     {
@@ -513,20 +528,24 @@ void Window::startStepImport(const QString& path, const QString& replacedRecent)
             return;
         auto result = task->result();
         cancelStepImport();
-        if (!result.part)
-        {
-            rejectStep(path, result.error, result.preview);
-            return;
-        }
-        acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
-        if (!replacedRecent.isEmpty())
-        {
-            auto paths = recentParts();
-            paths.removeAll(replacedRecent);
-            QSettings().setValue("files/recentParts", paths);
-        }
+        finishStepImport(path, std::move(result), replacedRecent);
     });
-    task->setFuture(QtConcurrent::run([path, token] { return readStep(path, token); }));
+    task->setFuture(input.step);
+}
+void Window::finishStepImport(const QString& path, StepRead result, const QString& replacedRecent)
+{
+    if (!result.part)
+    {
+        rejectStep(path, result.error, result.preview);
+        return;
+    }
+    acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
+    if (!replacedRecent.isEmpty())
+    {
+        auto paths = recentParts();
+        paths.removeAll(replacedRecent);
+        QSettings().setValue("files/recentParts", paths);
+    }
 }
 void Window::rejectStep(const QString& file, const QString& message, const QJsonArray& geometry)
 {
@@ -596,7 +615,7 @@ bool Window::openChosenFile(const QString& path, const QString& replacedRecent)
         return false;
     if (isStepFile(QFileInfo(path)))
     {
-        startStepImport(path, replacedRecent);
+        startStepImport(InitialPart(path), replacedRecent);
         return true;
     }
     if (openProject(path))

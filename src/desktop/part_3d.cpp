@@ -264,8 +264,12 @@ void Part3D::setParameters(const Parameters& p)
 }
 void Part3D::setMachiningSetup(const Parameters& p, bool flipped, const QRectF& travel)
 {
+    checkSetupVisibility = true;
     if (parameters == p && setupFlipped == flipped && machiningTravel == travel)
+    {
+        update();
         return;
+    }
     parameters = p;
     setupFlipped = flipped;
     machiningTravel = travel;
@@ -589,7 +593,7 @@ void Part3D::rebuild()
     buffer.bind();
     buffer.allocate(vertices.constData(), static_cast<int>(vertices.size() * sizeof(Vertex)));
     buffer.release();
-    if (pickingSurface)
+    if (pickingSurface || machiningTravel)
         pickMesh = std::move(vertices);
     dirty = false;
 }
@@ -612,7 +616,7 @@ QMatrix4x4 Part3D::viewProjection() const
 }
 QString Part3D::surfaceAt(QPointF position) const
 {
-    if (dirty || pickMesh.isEmpty() || width() <= 0 || height() <= 0)
+    if (!pickingSurface || dirty || pickMesh.isEmpty() || width() <= 0 || height() <= 0)
         return {};
     const float x = float(2 * position.x() / width() - 1);
     const float y = float(1 - 2 * position.y() / height());
@@ -649,6 +653,32 @@ QString Part3D::surfaceAt(QPointF position) const
             return it.key().endsWith("/shoulder") ? QString{} : it.key();
     return {};
 }
+bool Part3D::setupInView() const
+{
+    // Test the projected triangles, including a rotated part or an end view
+    // through a bore. The origin and the toolpath alone are insufficient.
+    const auto matrix = viewProjection();
+    const QRectF screen(-1., -1., 2., 2.);
+    for (int i = 0; i + 2 < pickMesh.size(); i += 3)
+    {
+        const auto a = matrix.map(pickMesh[i].position).toPointF();
+        const auto b = matrix.map(pickMesh[i + 1].position).toPointF();
+        const auto c = matrix.map(pickMesh[i + 2].position).toPointF();
+        if (screen.contains(a) || screen.contains(b) || screen.contains(c))
+            return true;
+        if (std::min({a.x(), b.x(), c.x()}) > 1 || std::max({a.x(), b.x(), c.x()}) < -1 ||
+            std::min({a.y(), b.y(), c.y()}) > 1 || std::max({a.y(), b.y(), c.y()}) < -1)
+            continue;
+        QPainterPath triangle(a);
+        triangle.lineTo(b);
+        triangle.lineTo(c);
+        triangle.closeSubpath();
+        if (triangle.intersects(screen))
+            return true;
+    }
+    return false;
+}
+
 void Part3D::paintGL()
 {
     // Keep the overlay in the same framebuffer even when a parent widget is being captured.
@@ -671,6 +701,12 @@ void Part3D::paintGL()
         rebuild();
     if (alignment)
         advanceAlignment();
+    if (checkSetupVisibility && machiningTravel && !dirty)
+    {
+        checkSetupVisibility = false;
+        if ((!pan.isNull() || !rotationCenter.isNull() || zoom != 1) && !setupInView())
+            fitView();
+    }
     QMatrix4x4 model;
     model.rotate(orientation);
     shader.bind();
@@ -798,6 +834,8 @@ void Part3D::finishPan()
 
 bool Part3D::event(QEvent* e)
 {
+    if (e->type() == QEvent::Show && machiningTravel)
+        checkSetupVisibility = true;
     if (panStart && (e->type() == QEvent::UngrabMouse || e->type() == QEvent::WindowDeactivate ||
                      e->type() == QEvent::Hide))
         finishPan();
@@ -895,14 +933,21 @@ void Part3D::mouseReleaseEvent(QMouseEvent* e)
         const auto released = axisAt(e->position());
         if (pressedAxis && released == pressedAxis)
             alignToPlane(pressedAxis->axis, pressedAxis->reverse);
-        else if (pickingSurface && !pressedAxis && !released)
+        else if (!pressedAxis && !released)
         {
-            const auto id = surfaceAt(e->position());
-            if (!id.isEmpty())
-                Q_EMIT surfacePicked(id);
+            if (pickingSurface)
+            {
+                const auto id = surfaceAt(e->position());
+                if (!id.isEmpty())
+                    Q_EMIT surfacePicked(id, e->modifiers());
+                else
+                    Q_EMIT backgroundClicked();
+            }
+            else if (machiningTravel)
+                Q_EMIT viewClicked(e->position(), e->modifiers());
+            else
+                Q_EMIT backgroundClicked();
         }
-        else if (machiningTravel && !pressedAxis && !released)
-            Q_EMIT viewClicked(e->position(), e->modifiers());
     }
     else if (e->button() == Qt::LeftButton && rotated && snapEnabled)
         animateTo(magneticView(orientation));

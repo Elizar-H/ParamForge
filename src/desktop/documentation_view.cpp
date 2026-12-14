@@ -545,7 +545,6 @@ DocumentationView::DocumentationView(QWidget* parent) : QWidget(parent)
     frames = new QPlainTextEdit(preview);
     frames->setObjectName("cardFrames");
     frames->setAccessibleName(tr("Кадры УП для выбранной строки карты"));
-    frames->setStyleSheet("QPlainTextEdit { font-family: 'Cascadia Mono', 'Consolas'; }");
     frames->setReadOnly(true);
     frames->setLineWrapMode(QPlainTextEdit::NoWrap);
     frames->setMinimumHeight(72);

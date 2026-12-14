@@ -21,6 +21,7 @@
 #include <QMenu>
 #include <QScrollBar>
 #include <algorithm>
+#include <utility>
 
 namespace pf::ui
 {
@@ -98,7 +99,8 @@ void paintViewSwitch(QAbstractButton* button, Qt::Edge edge = Qt::TopEdge)
     auto label = QRect(left, y, span, box.height());
     if (icon)
     {
-        const auto mode = button->isEnabled() && button->isChecked() ? QIcon::Normal : QIcon::Disabled;
+        // Without a label the colour is the only way to identify an unchecked filter.
+        const auto mode = button->isEnabled() && (button->isChecked() || button->text().isEmpty()) ? QIcon::Normal : QIcon::Disabled;
         button->icon().paint(&p, left, (box.height() - iconSpan) / 2 + y, iconSpan, iconSpan, Qt::AlignCenter, mode);
         label.setLeft(left + iconSpan + iconGap);
     }
@@ -221,16 +223,65 @@ int modeArrowWidth(const QWidget* button)
 class ViewMenu final : public QMenu
 {
   public:
-    using QMenu::QMenu;
+    explicit ViewMenu(QWidget* parent) : QMenu(parent)
+    {
+        if (qobject_cast<QPushButton*>(parent))
+            parent->installEventFilter(this);
+    }
 
   protected:
+    bool eventFilter(QObject* object, QEvent* e) override
+    {
+        // On Windows a popup press can also arrive on the owner's window
+        // after release. Suppress only the original press, never the next click.
+        if (object == parentWidget() && closingPress &&
+            (e->type() == QEvent::MouseButtonPress || e->type() == QEvent::MouseButtonDblClick) &&
+            std::exchange(closingPress, 0) == static_cast<QMouseEvent*>(e)->timestamp())
+        {
+            e->accept();
+            return true;
+        }
+        return QMenu::eventFilter(object, e);
+    }
+
+    void paintEvent(QPaintEvent* e) override
+    {
+        QMenu::paintEvent(e);
+        // A regular menu icon replaces the check mark on Windows.
+        QPainter painter(this);
+        for (auto* item : actions())
+        {
+            const auto icon = item->property("trailingIcon").value<QIcon>();
+            if (icon.isNull() || !item->isVisible())
+                continue;
+            const auto row = actionGeometry(item);
+            icon.paint(&painter, row.right() - PanelInset - iconSpan, row.center().y() - iconSpan / 2,
+                       iconSpan, iconSpan, Qt::AlignCenter, item->isEnabled() ? QIcon::Normal : QIcon::Disabled);
+        }
+    }
+
     void mousePressEvent(QMouseEvent* e) override
     {
-        // Suppress the replay that would reopen the same menu when clicking its button.
+        // Consume a second click on the opener here. Besides a platform replay,
+        // QMenu itself can forward the press to the button after an Escape.
         if (!rect().contains(e->pos()))
-            if (const auto* button = qobject_cast<QToolButton*>(QApplication::widgetAt(e->globalPosition().toPoint()));
-                button && button->menu() == this)
+        {
+            const auto global = e->globalPosition().toPoint();
+            // A filter menu belongs to its arrow. Hit-test that button directly
+            // even while Qt is changing the active popup or the screen scale.
+            const auto* button = qobject_cast<const QPushButton*>(parentWidget());
+            const auto* tool = button ? nullptr : qobject_cast<const QToolButton*>(QApplication::widgetAt(global));
+            if ((button && button->menu() == this && button->rect().contains(button->mapFromGlobal(global))) ||
+                (tool && tool->menu() == this))
+            {
+                if (button)
+                    closingPress = e->timestamp();
                 setAttribute(Qt::WA_NoMouseReplay);
+                e->accept();
+                hide();
+                return;
+            }
+        }
         QMenu::mousePressEvent(e);
     }
     void mouseReleaseEvent(QMouseEvent* e) override
@@ -247,6 +298,9 @@ class ViewMenu final : public QMenu
         else
             QMenu::keyPressEvent(e);
     }
+
+  private:
+    quint64 closingPress = 0;
 };
 
 class DrawingModeButton final : public SelectionButton
@@ -792,12 +846,8 @@ void ItemDelegate::paintKeyboardFocus(QPainter* painter, const QStyleOptionViewI
 {
     if (!option.state.testFlags(QStyle::State_HasFocus | QStyle::State_KeyboardFocusChange))
         return;
-    QStyleOptionFocusRect focus;
-    focus.QStyleOption::operator=(option);
-    focus.rect = rect;
-    focus.backgroundColor = selection();
-    const auto* style = option.widget ? option.widget->style() : QApplication::style();
-    style->drawPrimitive(QStyle::PE_FrameFocusRect, &focus, painter, option.widget);
+    // Keep the row fill intact. A keyboard user still needs to see which cell is active.
+    painter->fillRect(rect.left() + 2, rect.bottom() - 1, rect.width() - 4, 2, accentColor());
 }
 namespace
 {
@@ -905,16 +955,28 @@ void ChoiceList::hidePopup()
     QComboBox::hidePopup();
     update();
 }
-MenuButton::MenuButton(const QString& text, QWidget* parent) : QPushButton(text, parent)
+MenuButton::MenuButton(const QString& text, QWidget* parent, Mode mode) : QPushButton(text, parent)
 {
     setProperty("disclosure", true);
-    setMenu(new QMenu(this));
+    setMenu(mode == KeepOpen ? new ViewMenu(this) : new QMenu(this));
     indicator = new PopupArrow(this, menu());
 }
 void MenuButton::paintEvent(QPaintEvent* event)
 {
-    QPushButton::paintEvent(event);
-    indicator->paint(this, {width() - 12., height() / 2.}, palette().color(QPalette::ButtonText));
+    const bool iconOnly = text().isEmpty() && !icon().isNull();
+    if (iconOnly)
+    {
+        // The native button centres a lone icon underneath the arrow.
+        QStyleOptionButton option;
+        initStyleOption(&option);
+        option.icon = {};
+        QStylePainter painter(this);
+        painter.drawControl(QStyle::CE_PushButton, option);
+        icon().paint(&painter, SidebarControlInset, (height() - iconSpan) / 2, iconSpan, iconSpan);
+    }
+    else
+        QPushButton::paintEvent(event);
+    indicator->paint(this, {width() - (iconOnly ? 9. : 12.), height() / 2.}, palette().color(QPalette::ButtonText));
 }
 void ChoiceList::paintEvent(QPaintEvent* event)
 {

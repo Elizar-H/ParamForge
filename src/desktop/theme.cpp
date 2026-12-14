@@ -3,6 +3,7 @@
 #include <QAbstractItemView>
 #include <QAbstractSpinBox>
 #include <QApplication>
+#include <QFontDatabase>
 #include <QPalette>
 #include <QPainter>
 #include <QPropertyAnimation>
@@ -298,6 +299,8 @@ namespace
 void applyWidgetStyleSheet(int points)
 {
     const bool useDark = dark();
+    // Resolve the fallback once, before the two hidden NC editors are polished.
+    const auto ncFont = QFontDatabase::hasFamily("Cascadia Mono") ? "Cascadia Mono" : "Consolas";
     qApp->setStyleSheet(QString(R"(
         QWidget { font-family: "Segoe UI"; font-size: %14pt; }
         pf--ui--PartCanvas, pf--ui--ProfileSection, pf--ui--ProcessDiagram, pf--ui--TrajectoryCanvas { font-size: 10pt; }
@@ -336,6 +339,7 @@ QComboBox#controller { padding-right: 4px; }
         QTableView { border: none; gridline-color: %1; background: %2; }
         QTableView::item { padding: 5px; }
         QTableWidget#cutPreviewPass::item { padding: 3px; }
+        QTableWidget#cutPreviewPass QHeaderView::section { padding: 8px 4px; }
         QWidget#cardToolbar QPushButton { padding: 3px 8px; }
         QPushButton[toolbarAction="true"], QToolButton#returnToSection {
             padding: 3px 7px; background: transparent; border: none; border-radius: 0;
@@ -355,7 +359,7 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QTableWidget#profileToolLibrary QHeaderView::section,
         QTableWidget#standardToolLibrary QHeaderView::section,
         QTableWidget#toolSurfaces QHeaderView::section { padding: 4px 5px; }
-        QTableWidget#toolSurfaces::item { padding: 2px 3px; }
+        QTableWidget#toolSurfaces::item { padding: 1px 2px; }
         QToolButton#toolProgramFrame { border: none; padding: 1px 2px; background: transparent; }
         QToolButton#toolProgramFrame:hover, QToolButton#toolProgramFrame:focus { background: %5; color: %7; }
         QTableWidget#standardToolLibrary::item, QTableWidget#profileToolLibrary::item { padding: 3px 5px; }
@@ -375,11 +379,14 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QPushButton[toolAction="true"]:hover, QPushButton[toolAction="true"]:focus { background: %5; }
         QPushButton[toolAction="true"]::menu-indicator { image: none; width: 0; }
         QPlainTextEdit { border: none; background: %2; color: %3; }
+        QPlainTextEdit#ncCode, QPlainTextEdit#cardFrames { font-family: "%17"; }
         QPlainTextEdit#ncCode { background: %9; }
         QMenu { padding: 2px; border: 1px solid %1; background: %2; }
         QMenu::item { padding: 4px 12px; }
         QMenu::separator { height: 1px; margin: 3px 6px; background: %1; }
         QMenu#viewOptions::item { padding: 4px 10px 4px 6px; }
+        QMenu#trajectoryFilterMenu::item { padding: 5px 36px 5px 6px; }
+        QMenu#trajectoryFilterMenu::item:disabled { color: %6; }
         QMenu::item:selected { background: %5; }
         QToolButton#fileMenuButton QMenu { padding: 3px; }
         QToolButton#fileMenuButton QMenu::item { padding: 4px 16px; }
@@ -400,8 +407,6 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QWidget#partParameters QMenu { padding: 2px; }
         QWidget#partParameters QMenu::item { padding: 4px 8px; }
         QLineEdit#surfaceNameEdit { padding: 2px; }
-        QToolButton#closeChamferList { margin: 0; padding: 0; border: 1px solid transparent; border-radius: %13px; background: transparent; }
-        QToolButton#closeChamferList:hover, QToolButton#closeChamferList:pressed { background: %5; }
         QTreeWidget#profileChamferEdges { background: %9; }
         QTreeWidget#profileChamferEdges::item { padding: 6px 8px; }
         QTreeWidget#profileChamferEdges::item:selected { background: %9; color: %3; }
@@ -415,6 +420,7 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QListWidget#profileSurfaces, QListWidget#additionPosition { padding: 0; }
         QListWidget#additionPosition::item { padding: 0; }
         QWidget#partParameters { background: %9; }
+        QAbstractScrollArea::corner { background: %9; border: none; }
         QScrollBar:vertical { background: %9; width: 12px; margin: 0; }
         QScrollBar:horizontal { background: %9; height: 12px; margin: 0; }
         QScrollBar::handle { background: %10; border: 2px solid %9; border-radius: %13px; }
@@ -440,7 +446,7 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
                                  qApp->palette().color(QPalette::Window).name(),
                                  useDark ? "#858585" : "#929292", useDark ? "#e69e9e" : "#a34343",
                                  useDark ? "rgba(27,27,27,220)" : "rgba(242,242,242,220)", QString::number(ControlCornerRadius),
-                                 QString::number(points), QString::number(points + 5), QString::number(points + 1)));
+                                 QString::number(points), QString::number(points + 5), QString::number(points + 1), ncFont));
 }
 } // namespace
 } // namespace pf::ui

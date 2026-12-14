@@ -62,7 +62,8 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
     QImage axisImage() const { return axes.image(devicePixelRatioF(), hoveredAxis); }
     QString surfaceAt(QPointF position) const;
   Q_SIGNALS:
-    void surfacePicked(const QString& id);
+    void surfacePicked(const QString& id, Qt::KeyboardModifiers modifiers = Qt::NoModifier);
+    void backgroundClicked();
     void viewClicked(QPointF position, Qt::KeyboardModifiers modifiers);
     void drawMachiningOverlay(QPainter& painter, const QTransform& projection);
 
@@ -120,6 +121,8 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
     double centerDistance = 0;
     float modelScale = 1;
     bool setupFlipped = false;
+    bool checkSetupVisibility = false;
+    bool setupInView() const;
     bool section = false, dirty = true, ready = false;
     void rebuild();
     void setRotation(const QQuaternion& rotation);

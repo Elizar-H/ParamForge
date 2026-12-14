@@ -9,7 +9,9 @@
 #include <QHeaderView>
 #include <QResizeEvent>
 #include <QScopedValueRollback>
+#include <QStyle>
 #include <QStyledItemDelegate>
+#include <algorithm>
 
 namespace pf::ui
 {
@@ -170,6 +172,7 @@ MachiningTree::MachiningTree(QWidget* parent) : QTreeWidget(parent)
     };
     connect(this, &QTreeWidget::itemSelectionChanged, this, [this, choose]
     {
+        chosenOnPress = true;
         auto* current = currentItem();
         if (current && !current->isSelected() && !selectedItems().isEmpty())
             current = selectedItems().first();
@@ -179,7 +182,8 @@ MachiningTree::MachiningTree(QWidget* parent) : QTreeWidget(parent)
     {
         // A linked NC line can already point at this pass, without restricting
         // the cursor or the drawing to its blocks. A direct click restricts it.
-        if (followingFrame)
+        // Re-selecting the current setup also restores its overview after it was hidden.
+        if (followingFrame || (node->type() == Operation && !chosenOnPress))
             choose(node);
     });
 }
@@ -198,6 +202,28 @@ bool MachiningTree::onValue(QPoint position) const
     const auto width = fontMetrics().horizontalAdvance(node->data(0, Value).toString());
     return position.x() >= rect.right() - width - 10 &&
            position.y() >= rect.bottom() - fontMetrics().height() - 7;
+}
+
+void MachiningTree::mousePressEvent(QMouseEvent* e)
+{
+    chosenOnPress = false;
+    QTreeWidget::mousePressEvent(e);
+}
+
+void MachiningTree::mouseDoubleClickEvent(QMouseEvent* e)
+{
+    // Qt delivers the second quick press as a double click. On a branch
+    // arrow it must follow the same path as the first press.
+    if (e->button() == Qt::LeftButton)
+    {
+        if (auto* node = itemAt(e->pos()))
+        {
+            const int offset = visualItemRect(node).left() - e->pos().x();
+            if (offset > 0 && offset <= indentation())
+                return mousePressEvent(e);
+        }
+    }
+    QTreeWidget::mouseDoubleClickEvent(e);
 }
 
 void MachiningTree::mouseMoveEvent(QMouseEvent* e)
@@ -234,7 +260,6 @@ void MachiningTree::rebuild(const Project& project, int setup)
         font.setBold(true);
         operation->setFont(0, font);
         operation->setExpanded(i == setup);
-        const auto stages = pathStages(project.parameters, program.transitions);
         for (int row = 0; row < program.transitions.size(); ++row)
         {
             const auto& t = program.transitions[row];
@@ -244,8 +269,9 @@ void MachiningTree::rebuild(const Project& project, int setup)
             auto* step = branch(operation, Step, t.id + "   " + t.title.left(suffix), i, row);
             if (suffix >= 0)
                 step->setData(0, Qt::AccessibleTextRole, t.id + "   " + t.title);
-            step->setData(0, Stage, int(stages[row]));
-            step->setIcon(0, strokeIcon(stageColor(stages[row])));
+            const auto type = pathStage(t);
+            step->setData(0, Stage, int(type));
+            step->setIcon(0, strokeIcon(stageColor(type)));
             const auto tool = tools.constFind(t.tool);
             const auto title = !t.toolName.isEmpty() || tool == tools.cend() ? t.toolName : tool->name;
             const auto detail = [&](const QString& name, const QString& value)
@@ -282,6 +308,27 @@ void MachiningTree::rebuild(const Project& project, int setup)
             group->setChildIndicatorPolicy(QTreeWidgetItem::ShowIndicator);
         }
     }
+    measureTitles();
+}
+
+void MachiningTree::measureTitles()
+{
+    // Measure both setups once, including collapsed rows. Expanding passes
+    // or switching programs must not move the splitter or the toolbar.
+    const auto fm = fontMetrics();
+    int widest = 0;
+    for (int i = 0; i < topLevelItemCount(); ++i)
+    {
+        const auto* operation = topLevelItem(i);
+        for (int j = 0; j < operation->childCount(); ++j)
+            widest = std::max(widest, fm.horizontalAdvance(operation->child(j)->text(0)));
+    }
+    // Allow two branch indents, the stage icon, text margins and a scrollbar.
+    // Exceptionally long custom names may wrap instead of squeezing the drawing.
+    const int padding = 2 * indentation() + iconSize().width() + 16 +
+                        style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, this) + 2;
+    const int normal = fm.horizontalAdvance(tr("010.03   Передний торец — черновая")) + 74;
+    titleWidth = std::clamp(widest + padding, normal, normal + 4 * fm.height());
 }
 
 void MachiningTree::changeEvent(QEvent* event)
@@ -289,6 +336,8 @@ void MachiningTree::changeEvent(QEvent* event)
     QTreeWidget::changeEvent(event);
     if (event->type() != QEvent::PaletteChange && event->type() != QEvent::FontChange)
         return;
+    if (event->type() == QEvent::FontChange)
+        measureTitles();
     // Rebuilding the tree would discard open passes, the current frame and multi-selection.
     auto heading = font();
     heading.setBold(true);
@@ -448,7 +497,12 @@ void MachiningTree::setAllExpanded(bool expand)
     openedStep = openedGroup = QPersistentModelIndex();
     if (!expand)
     {
-        collapseAll();
+        expandToDepth(0);
+        auto* current = currentItem();
+        while (current && current->parent() && current->parent()->parent())
+            current = current->parent();
+        if (current)
+            scrollToItem(current, EnsureVisible);
         return;
     }
     for (int i = 0; i < topLevelItemCount(); ++i)

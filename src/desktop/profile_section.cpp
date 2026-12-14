@@ -258,7 +258,7 @@ void ProfileSection::paintEvent(QPaintEvent*)
         }
         const auto bounds = QRectF(contentsRect().adjusted(8, 8, -8, -8));
         const auto viewport = fitSetup(bounds, *fixture, setup, SetupView::Fixture, true, nullptr, &c);
-        drawSetup(p, bounds, *fixture, setup, fixtureField, SetupView::Fixture, viewport, {}, &c);
+        drawSetup(p, bounds, *fixture, setup, fixtureField, SetupView::Fixture, viewport, &c);
         if (fixtureField == "drill")
         {
             drawCoordinateAxes(p, size(), viewport.zDirection);
@@ -762,7 +762,7 @@ void ProfileSection::mouseReleaseEvent(QMouseEvent* e)
         const auto id = pressedLand;
         pressedLand.clear();
         if (!id.isEmpty() && (point - down).manhattanLength() < QApplication::startDragDistance() && surfaceAt(point) == id)
-            Q_EMIT surfacePicked(id);
+            Q_EMIT surfacePicked(id, e->modifiers());
         return;
     }
     if (edge)
@@ -798,6 +798,8 @@ void ProfileSection::mouseReleaseEvent(QMouseEvent* e)
             inspectedLand = pressedLand;
             fitDirty = true;
         }
+        else if (!choosingLengthLand && !dimension && !up && !target && pressedLand.isEmpty())
+            Q_EMIT backgroundClicked();
     }
     pressedLand.clear();
     update();

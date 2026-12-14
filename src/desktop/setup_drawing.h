@@ -31,7 +31,7 @@ struct SetupMapping
 };
 SetupMapping drawSetup(QPainter&, const QRectF&, const Parameters&, const Setup&, const QString& highlight = {},
                        SetupView mode = SetupView::Fixture, std::optional<SetupMapping> viewport = {},
-                       const QStringList& surfaces = {}, const Calculations* result = nullptr);
+                       const Calculations* result = nullptr);
 SetupMapping fitSetup(const QRectF&, const Parameters&, const Setup&, SetupView mode = SetupView::Fixture,
                       bool commonFrame = false, const SetupMapping* previous = nullptr, const Calculations* result = nullptr);
 } // namespace pf::ui

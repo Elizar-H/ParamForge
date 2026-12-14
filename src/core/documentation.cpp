@@ -346,9 +346,9 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
                     if (!t.splitBore && (t.finishing || !finishingPass))
                         source += " Длина участка по чертежу " +
                                   token(cardDimensionKey(t.surface, false, true) + ".specified") + " мм.";
-                    if (t.finishing && t.zStart < 0 && !t.splitBore && !t.endChamfer)
+                    const auto start = program.setup.flipped ? profile->total(true) - end : begin;
+                    if (t.finishing && t.zStart < 0 && !t.splitBore && start > 0.)
                     {
-                        const auto start = program.setup.flipped ? profile->total(true) - end : begin;
                         source += " От торца до начала участка " + length("landStart", "Начало участка от торца", start) +
                                   " мм, до конца хода " + workingDepth + " мм.";
                     }

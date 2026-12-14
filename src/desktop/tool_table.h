@@ -12,8 +12,7 @@ namespace pf::ui
 {
 enum class PathStage;
 class ProfileLengthEditor;
-// Inspecting an assignment never replaces a tool. A candidate is only a
-// preview until the user applies it to that particular surface.
+// Inspecting a group previews the change. Only Apply replaces its tools.
 class ToolAssignments final : public QWidget
 {
     Q_OBJECT
@@ -28,13 +27,13 @@ class ToolAssignments final : public QWidget
         bool operator==(const Row&) const = default;
     };
     explicit ToolAssignments(QWidget* parent);
-    void setRows(const QString& tool, int number, const QList<Row>& uses, const QList<Row>& targets, const QString& current);
+    void setRows(const QString& tool, int number, const QList<Row>& uses, const QList<Row>& targets, const QStringList& current);
     void compare(const QString& caption, const QList<Row>& targets, const QString& valueHeader, bool showIssue = true);
     void setProject(const Project*);
-    bool finishesShoulder(const QString& tool, const QString& surface) const;
+    QStringList additionalEdges(const QStringList& tools, const QStringList& surfaces) const;
     QStringList programsFor(const QString& tool) const;
-    QString preview() const;
-    bool previewSurface(const QString& id);
+    QStringList preview() const;
+    bool pickSurface(const QString& id, Qt::KeyboardModifiers modifiers);
     void adjustLength(const TurningProfile& profile, const QString& id);
     void setDraft(const QString& key, const QString& text, bool invalid);
     void clearDrafts();
@@ -43,13 +42,13 @@ class ToolAssignments final : public QWidget
     void showDrillingControls(bool show);
 
   Q_SIGNALS:
-    void surfaceSelected(const QString& id);
+    void surfacesSelected(const QStringList& ids);
     void nameEdited(const QString& id, const QString& name);
     void nominalEdited(const QString& id, bool diameter, const QString& text);
     void lengthRequested(const QString& id);
     void programRequested(const QString& setup, const QString& surface, int line);
     void previewChanged();
-    void assignmentRequested(const QString& id);
+    void assignmentRequested(const QStringList& ids);
     void catalogRequested(const QString& id);
 
   private:
@@ -65,13 +64,14 @@ class ToolAssignments final : public QWidget
         QString setup, step, title;
         int line;
         PathStage stage;
-        bool finishesShoulder;
+        bool finishesShoulder, chamfer, flipped;
         bool operator==(const Frame&) const = default;
     };
     QHash<QString, QHash<QString, QList<Frame>>> references; // Tool ID, then surface ID.
     QList<Row> assigned, available;
     QWidget* frameLinks(int row, const QString& surface, const QList<Frame>&);
-    QString selected;
+    QStringList selected;
+    QStringList selectedIds() const;
     bool assigning = false;
     bool stacked = false;
     QHash<QString, QString> drafts;
@@ -85,7 +85,7 @@ class ToolAssignments final : public QWidget
     void cancelEditor();
     void markDrafts(int row);
     void changeEvent(QEvent*) override;
-    void populate(const QString& target = {});
+    void populate(const QStringList& targets = {});
     void fitHeights();
     void updateActions();
 };

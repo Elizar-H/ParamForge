@@ -360,19 +360,21 @@ QSize RouteList::sizeHint() const
 QString spindleHint(const TurningProfile& profile, const Transition& step, double limit)
 {
     const auto rpm = QObject::tr("%1 об/мин").arg(localized(step.rpm));
+    const auto describe = [&](const SurfaceCut& cut)
+    {
+        if (cut.fixedRpm)
+            return QObject::tr("Задано вручную · %1").arg(rpm);
+        auto text = QObject::tr("%1 м/мин · расчётный Ø%2 мм → %3")
+                        .arg(localized(cut.speed), localized(step.referenceDiameter), rpm);
+        if (step.rpm >= limit)
+            text += QObject::tr(" (предел)");
+        return text;
+    };
     if (step.kind == "drill")
-        return QObject::tr("Сверление · задано %1").arg(rpm);
+        return describe(profile.drilling.asCut());
     for (const auto& cut : profile.cuts)
         if (cut.surface == step.surface)
-        {
-            if (cut.fixedRpm)
-                return QObject::tr("Задано вручную · %1").arg(rpm);
-            auto text = QObject::tr("%1 м/мин · расчётный Ø%2 мм → %3")
-                            .arg(localized(cut.speed), localized(step.referenceDiameter), rpm);
-            if (step.rpm >= limit)
-                text += QObject::tr(" (предел)");
-            return text;
-        }
+            return describe(cut);
     return rpm;
 }
 
@@ -443,7 +445,7 @@ void RouteList::setRoute(const TurningProfile& profile, const QString& selected,
             const auto* tool = profile.tool(cut.tool);
             return cut.setup != "010" || (tool && tool->internal);
         });
-        route.insert(firstBore, SurfaceCut{"drill", "010", profile.drilling.tool, false});
+        route.insert(firstBore, profile.drilling.asCut());
     }
     // Only the presentation is sorted. Surface ids stay attached to the original route.
     if (sortBy != Order::Program)
@@ -488,10 +490,8 @@ void RouteList::setRoute(const TurningProfile& profile, const QString& selected,
         const QString summary = sizes.isEmpty() ? title : title + "   " + sizes + tr(" мм");
         const auto* tool = profile.tool(c.tool);
         const auto number = tool ? QString::number(tool->number) : QStringLiteral("—");
-        const bool drilling = c.surface == "drill";
-        const auto feed = drilling ? profile.drilling.feed : c.feed;
-        const auto primary = feed > 0 ? localized(feed) : QStringLiteral("—");
-        const auto finish = !drilling && c.finishPass ? localized(c.finishFeed) : QString{};
+        const auto primary = c.feed > 0 ? localized(c.feed) : QStringLiteral("—");
+        const auto finish = c.finishPass ? localized(c.finishFeed) : QString{};
         row->setData(SetupRole, QString(code).replace(" + ", "\n"));
         row->setData(NameRole, profile.label(c.surface));
         const auto* finalTool = profile.tool(c.toolFor(true));
@@ -507,7 +507,7 @@ void RouteList::setRoute(const TurningProfile& profile, const QString& selected,
                            .arg(number).arg(tool->corrector).arg(tool->name);
         if (different)
             details += tr("\nЧистовой T%1 D%2 — %3").arg(finalTool->number).arg(finalTool->corrector).arg(finalTool->name);
-        if (feed > 0)
+        if (c.feed > 0)
             details += finish.isEmpty() ? tr("\nПодача %1 мм/об").arg(primary)
                 : tr("\nЧерновая подача %1 мм/об\nЧистовая подача %2 мм/об").arg(primary, finish);
         row->setData(DetailsRole, details);

@@ -140,6 +140,7 @@ ProgramTools::ProgramTools(QWidget* parent) : QWidget(parent)
     tree->setHeaderLabels({tr("T и D"), tr("Инструмент"), tr("УП")});
     tree->setWordWrap(true);
     tree->setExpandsOnDoubleClick(false);
+    tree->setItemDelegate(new ItemDelegate(tree));
     tree->setItemDelegateForColumn(1, new ToolTitle(tree));
     tree->setRootIsDecorated(true);
     tree->setIndentation(12);

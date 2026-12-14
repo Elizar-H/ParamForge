@@ -129,6 +129,21 @@ class FormScrollArea final : public QScrollArea
   protected:
     bool eventFilter(QObject* watched, QEvent* e) override
     {
+        // The table scrolls within its own viewport. On short screens the form
+        // can still clip the current row. Wait for the keyboard move to finish.
+        if (e->type() == QEvent::KeyPress ||
+            (e->type() == QEvent::FocusIn && static_cast<QFocusEvent*>(e)->reason() != Qt::MouseFocusReason))
+        {
+            if (auto* table = qobject_cast<QTableWidget*>(watched))
+                QTimer::singleShot(0, table, [this, table]
+                {
+                    if (!table->hasFocus() || !table->currentItem())
+                        return;
+                    const auto cell = table->visualItemRect(table->currentItem());
+                    const auto center = table->viewport()->mapTo(widget(), cell.center());
+                    ensureVisible(center.x(), center.y(), 0, cell.height() / 2 + 2);
+                });
+        }
         const bool contentChanged = watched == widget() && e->type() == QEvent::LayoutRequest;
         const bool handled = QScrollArea::eventFilter(watched, e);
         if (contentChanged && formMinimum != minimumSizeHint().width())
@@ -233,10 +248,7 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
                 return;
             focusEditor(finish ? "finishFeed" : "feed");
         });
-        connect(list, &RouteList::editRpm, this, [this]
-        {
-            focusEditor(editSurfaces().contains("drill") ? "drillRpm" : "fixedRpm");
-        });
+        connect(list, &RouteList::editRpm, this, [this] { focusEditor("fixedRpm"); });
         auto* col = new QVBoxLayout(route);
         col->setContentsMargins(ContentSideInset, 0, ContentSideInset, 0);
         col->setSpacing(0);
@@ -394,8 +406,12 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
     model = new Part3D(views);
     model->setSurfacePicking(!technology);
     if (dimensions)
+    {
         model->installEventFilter(this);
-    connect(model, &Part3D::surfacePicked, this, [this](const QString& id)
+        connect(section, &ProfileSection::backgroundClicked, dimensions, &DimensionPanel::dismissEditor);
+        connect(model, &Part3D::backgroundClicked, dimensions, &DimensionPanel::dismissEditor);
+    }
+    connect(model, &Part3D::surfacePicked, this, [this](const QString& id, Qt::KeyboardModifiers modifiers)
     {
         if (dimensions)
         {
@@ -407,7 +423,7 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
             if (id == "back") changeEnd();
         }
         else
-            selectSurface(id);
+            selectSurface(id, modifiers);
     });
     model->setObjectName("profile3D");
     views->addWidget(section);
@@ -421,9 +437,10 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
     {
         auto* fields = static_cast<QVBoxLayout*>(cutBody->layout());
         fields->insertWidget(fields->count() - 1, passes->passList(), 1);
+        passes->passList()->installEventFilter(cutFields);
         connect(passes, &CutPreview::programRequested, this, &ProfileView::programRequested);
         connect(passes, &CutPreview::problemRequested, this, &ProfileView::problemRequested);
-        connect(passes, &CutPreview::surfacePicked, this, &ProfileView::selectSurface);
+        connect(passes, &CutPreview::surfacePicked, this, [this](const QString& id) { selectSurface(id); });
         connect(panels, &QStackedWidget::currentChanged, this, [this]
         {
             if (!profile.outer.isEmpty())
@@ -635,7 +652,7 @@ void ProfileView::resetView()
         clearToolFilter();
         toolPages->showEditor();
         selectedTool.clear();
-        selectedUse.clear();
+        selectedUses.clear();
         previewFixture(0);
         setSection(0);
     }
@@ -683,7 +700,7 @@ void ProfileView::focusToolField(const QString& id, const QString& key)
     toolPages->showEditor();
     clearToolFilter();
     selectedTool = id;
-    selectedUse.clear();
+    selectedUses.clear();
     refresh();
     focusEditor(key);
 }
@@ -691,7 +708,8 @@ bool ProfileView::focusActiveOperation(const QString& id, const QString& key)
 {
     if (!cutBody->isVisible())
         return false;
-    if (!id.isEmpty() || !drillSelected() || (key != "drill" && key != "drillFeed" && key != "drillRpm"))
+    if (!id.isEmpty() || !drillSelected() ||
+        (key != "drill" && key != "drillFeed" && key != "drillRpm" && key != "drillSpeed"))
         return false;
     focusEditor(key);
     return true;
@@ -700,7 +718,8 @@ void ProfileView::focusEditor(const QString& key)
 {
     const QMap<QString, QWidget*> fields{{"name", toolName}, {"number", toolNo}, {"corrector", corrector},
         {"minBore", minBore}, {"reach", reach}, {"noseRadius", nose}, {"grooveWidth", grooveWidth},
-        {"drillDiameter", drillDiameter}, {"pointAngle", pointAngle}, {"drillFeed", feed}, {"drillRpm", drillRpm},
+        {"drillDiameter", drillDiameter}, {"pointAngle", pointAngle}, {"drillFeed", feed}, {"drillRpm", fixedRpm},
+        {"drillSpeed", speed},
         {"drill", cutTool}, {"feed", feed}, {"finishFeed", finishFeed}, {"speed", speed->isEnabled() ? speed : fixedRpm},
                                          {"fixedRpm", fixedRpm}};
     auto* widget = fields.value(key, library);
@@ -835,7 +854,7 @@ void ProfileView::setParameters(const Parameters& p)
 }
 void ProfileView::selectCut(const QString& id)
 {
-    const auto surface = id == "drillFeed" || id == "drillRpm" ? QString("drill") : cutSurface(id);
+    const auto surface = id == "drillFeed" || id == "drillRpm" || id == "drillSpeed" ? QString("drill") : cutSurface(id);
     if (!technology || (!profile.land(surface) && surface != "front" && surface != "back" &&
                         !(surface == "drill" && profile.needsDrilling(params))))
         return;
@@ -1010,8 +1029,7 @@ QWidget* ProfileView::cutsPanel()
     depth->setSingleStep(.1);
     feed->setSingleStep(.01);
     finishFeed->setSingleStep(.01);
-    drillRpm = numberField(f, tr("Обороты, об/мин"), "profileDrillRpm", 0, 0, 10000);
-    f->labelForField(drillRpm)->setMinimumWidth(fontMetrics().horizontalAdvance(tr("Длина заготовки, мм")));
+    speed->findChild<QLineEdit*>()->setPlaceholderText("0,1 – 3000");
     feed->findChild<QLineEdit*>()->setPlaceholderText("0,001 – 10");
     const auto change = [this](QWidget* source) { changeCutField(source); };
     for (auto* stage : {noFinish, finishPass})
@@ -1026,7 +1044,7 @@ QWidget* ProfileView::cutsPanel()
         if (!loading && row >= 0)
             change(finishTool);
     });
-    for (auto* box : {depth, feed, finishFeed, speed, fixedRpm, drillRpm})
+    for (auto* box : {depth, feed, finishFeed, speed, fixedRpm})
         connect(box, &QDoubleSpinBox::valueChanged, this, [box, change] { change(box); });
 
     auto* group = addGroup(f, "motionGroup", tr("Общие параметры детали"));
@@ -1092,7 +1110,8 @@ void ProfileView::changeCutField(QWidget* source)
     {
         if (source == cutTool) profile.drilling.tool = cutTool->currentData().toString();
         if (source == feed) profile.drilling.feed = feed->value();
-        if (source == drillRpm) profile.drilling.rpm = int(drillRpm->value());
+        if (source == speed) profile.drilling.speed = speed->value();
+        if (source == fixedRpm) profile.setDrillRpm(int(fixedRpm->value()));
     }
     for (auto& c : profile.cuts)
     {
@@ -1106,7 +1125,6 @@ void ProfileView::changeCutField(QWidget* source)
         if (source == finishFeed && c.finishPass) c.finishFeed = finishFeed->value();
         if (source == speed) c.speed = speed->value();
         if (source == fixedRpm) c.fixedRpm = int(fixedRpm->value());
-        if (source == drillRpm) c.fixedRpm = int(drillRpm->value());
     }
     publish();
 }
@@ -1121,6 +1139,9 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
         return requiredToolKind(profile, id) == requiredToolKind(profile, selectedCut);
     });
     QList<const SurfaceCut*> cuts;
+    const auto drillCut = profile.drilling.asCut();
+    if (drill)
+        cuts << &drillCut;
     for (const auto& step : std::as_const(profile.cuts))
         if (ids.contains(step.surface))
             cuts << &step;
@@ -1133,11 +1154,11 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
     static_cast<QLabel*>(cutForm->labelForField(cutTool))->setText(label);
     cutForm->setRowVisible(cutTool, compatible);
     cutForm->setRowVisible(finishTool, compatible && finishing);
-    for (auto* field : QList<QWidget*>{passOptions, depth, speed, rpmRow})
-        cutForm->setRowVisible(field, turning);
-    cutForm->setRowVisible(feed, !ids.isEmpty());
+    cutForm->setRowVisible(passOptions, turning);
+    cutForm->setRowVisible(depth, turning);
+    for (auto* field : QList<QWidget*>{feed, speed, rpmRow})
+        cutForm->setRowVisible(field, !ids.isEmpty());
     cutForm->setRowVisible(finishFeed, finishing);
-    cutForm->setRowVisible(drillRpm, drill);
     const auto feedTitle = finishing ? tr("Черновая подача, мм/об") : tr("Подача, мм/об");
     static_cast<QLabel*>(cutForm->labelForField(feed))->setText(feedTitle);
     feed->setAccessibleName(feedTitle);
@@ -1168,12 +1189,12 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
             setup->setText(c->setup == "010" || c->setup == "020" ? tr("Операция %1").arg(operationNumber(params, c->setup))
                                                                    : tr("Нет доступного установа"));
     }
-    if (ids.isEmpty())
+    if (!c)
         return;
     // The sentinel is below the valid range. Typing even the first row's value commits to all selected rows.
-    const auto fill = [&](QDoubleSpinBox* box, auto member, double initial, double minimum)
+    const auto fill = [&](QDoubleSpinBox* box, auto member, double minimum)
     {
-        const double value = drill ? initial : c ? double(c->*member) : minimum;
+        const double value = c->*member;
         const bool different = std::any_of(cuts.cbegin(), cuts.cend(), [&](auto* step) {
             return double(step->*member) != value;
         });
@@ -1182,36 +1203,11 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
         box->setSpecialValueText(different ? tr("Разные") : box == fixedRpm ? tr("Авто") : QString{});
         box->setValue(different ? sentinel : value);
     };
-    fill(feed, &SurfaceCut::feed, profile.drilling.feed, drill && !multiple ? 0. : .001);
-    if (drill)
-    {
-        drillRpm->findChild<QLineEdit*>()->setPlaceholderText("1 – " + localized(params.n("rpmMax")));
-        drillRpm->setToolTip(multiple ? tr("Задать одни обороты вручную для всех выделенных строк.") :
-                                        tr("Обороты шпинделя при сверлении."));
-        fill(drillRpm, &SurfaceCut::fixedRpm, profile.drilling.rpm, 0.);
-        return;
-    }
-    if (!c)
-        return;
-    auto* stages = finishPass->group();
-    stages->setExclusive(false);
-    finishPass->setChecked(finishing);
-    noFinish->setChecked(plain);
-    stages->setExclusive(true);
-    const auto allowance = params.n("finishAllowance");
-    finishPass->setToolTip((multiple ? tr("Добавить чистовой проход для всех выбранных поверхностей.") :
-        profile.land(c->surface)
-            ? tr("Оставить %1 мм на сторону (%2 мм по диаметру) для чистового прохода.").arg(localized(allowance), localized(2 * allowance))
-            : tr("Оставить %1 мм вдоль оси Z для чистового прохода.").arg(localized(allowance))) +
-        tr("\nПрипуск задаётся в общих параметрах обработки."));
-    cutForm->labelForField(passOptions)->setToolTip(
-        finishing ? finishPass->toolTip() : plain ? noFinish->toolTip() : tr("У выбранных поверхностей разные проходы."));
-    fill(depth, &SurfaceCut::depth, 0., .001);
-    fill(finishFeed, &SurfaceCut::finishFeed, 0., .001);
-    fill(fixedRpm, &SurfaceCut::fixedRpm, 0., 0.);
+    fill(feed, &SurfaceCut::feed, drill && !multiple ? 0. : .001);
+    fill(fixedRpm, &SurfaceCut::fixedRpm, 0.);
     const bool automatic = fixedRpm->value() == 0;
     if (automatic)
-        fill(speed, &SurfaceCut::speed, 0., .001);
+        fill(speed, &SurfaceCut::speed, drill && !multiple ? 0. : .001);
     else
     {
         // The stored speed is for a future return to auto, not the current cutting speed.
@@ -1227,6 +1223,23 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
     fixedRpm->setToolTip(hint);
     cutForm->labelForField(rpmRow)->setToolTip(hint);
     speed->setToolTip(automatic ? hint : tr("Для расчёта по скорости резания выберите «Авто» в строке оборотов."));
+    if (!turning)
+        return;
+    auto* stages = finishPass->group();
+    stages->setExclusive(false);
+    finishPass->setChecked(finishing);
+    noFinish->setChecked(plain);
+    stages->setExclusive(true);
+    const auto allowance = params.n("finishAllowance");
+    finishPass->setToolTip((multiple ? tr("Добавить чистовой проход для всех выбранных поверхностей.") :
+        profile.land(c->surface)
+            ? tr("Оставить %1 мм на сторону (%2 мм по диаметру) для чистового прохода.").arg(localized(allowance), localized(2 * allowance))
+            : tr("Оставить %1 мм вдоль оси Z для чистового прохода.").arg(localized(allowance))) +
+        tr("\nПрипуск задаётся в общих параметрах обработки."));
+    cutForm->labelForField(passOptions)->setToolTip(
+        finishing ? finishPass->toolTip() : plain ? noFinish->toolTip() : tr("У выбранных поверхностей разные проходы."));
+    fill(depth, &SurfaceCut::depth, .001);
+    fill(finishFeed, &SurfaceCut::finishFeed, .001);
 }
 
 QWidget* ProfileView::stockPanel()
@@ -1442,7 +1455,7 @@ void ProfileView::insertTool(ProfileTool source, bool assign)
     if (!existing)
         profile.tools.append(tool);
     selectedTool = tool.id;
-    selectedUse = assign ? (tool.drill ? QStringLiteral("drill") : selectedCut) : QString{};
+    selectedUses = assign ? QStringList{tool.drill ? QStringLiteral("drill") : selectedCut} : QStringList{};
     clearToolFilter();
     if (!assign)
         toolPages->showEditor();
@@ -1606,14 +1619,14 @@ QWidget* ProfileView::toolsPanel()
         publish();
     });
     toolUses = new ToolAssignments(w);
-    catalogSlot->addWidget(toolUses);
-    connect(toolUses, &ToolAssignments::surfaceSelected, this, [this](const QString& id)
+    catalogSlot->addWidget(toolUses, 1);
+    connect(toolUses, &ToolAssignments::surfacesSelected, this, [this](const QStringList& ids)
     {
-        selectedUse = id;
-        if (!id.isEmpty())
+        selectedUses = ids;
+        if (!ids.isEmpty())
         {
             groupCuts.clear();
-            selectedCut = id;
+            selectedCut = ids.first();
         }
         updateFixture();
     });
@@ -1622,7 +1635,8 @@ QWidget* ProfileView::toolsPanel()
         if (panels->currentIndex() != 1)
             return;
         groupCuts.clear();
-        selectedUse = selectedCut = id;
+        selectedUses = {id};
+        selectedCut = id;
         chooseFromCatalog(id);
     });
     connect(toolUses, &ToolAssignments::previewChanged, this, [this]
@@ -1630,20 +1644,24 @@ QWidget* ProfileView::toolsPanel()
         if (!loading)
             refresh();
     });
-    connect(toolUses, &ToolAssignments::assignmentRequested, this, [this](const QString& id)
+    connect(toolUses, &ToolAssignments::assignmentRequested, this, [this](const QStringList& ids)
     {
         const auto* tool = profile.tool(selectedTool);
-        if (!tool || !profile.matchesToolType(id, *tool))
+        if (!tool || ids.isEmpty())
             return;
-        for (auto& step : profile.cuts)
-            if (step.surface == id && step.tool != selectedTool)
-            {
-                groupCuts.clear();
-                selectedCut = selectedUse = id;
-                step.tool = selectedTool;
-                publish();
+        // Revalidate the whole selection before changing even one surface.
+        for (const auto& id : ids)
+            if (!profile.matchesToolType(id, *tool) ||
+                std::none_of(profile.cuts.cbegin(), profile.cuts.cend(), [&](const SurfaceCut& step)
+                             { return step.surface == id && !step.usesTool(selectedTool); }))
                 return;
-            }
+        for (auto& step : profile.cuts)
+            if (ids.contains(step.surface))
+                step.tool = selectedTool; // A separate finishing tool stays assigned.
+        groupCuts.clear();
+        selectedUses = ids;
+        selectedCut = ids.first();
+        publish();
     });
     assignDrill = new QPushButton(w);
     assignDrill->setObjectName("assignDrill");
@@ -1654,7 +1672,8 @@ QWidget* ProfileView::toolsPanel()
             return;
         profile.drilling.tool = selectedTool;
         groupCuts.clear();
-        selectedCut = selectedUse = "drill";
+        selectedCut = "drill";
+        selectedUses = {selectedCut};
         publish();
     });
     drillSettings = new QPushButton(tr("Параметры сверления…"), w);
@@ -1757,7 +1776,7 @@ QWidget* ProfileView::toolsPanel()
         if (selectedTool != id)
         {
             selectedTool = id;
-            selectedUse.clear();
+            selectedUses.clear();
         }
         else if (!selectionChanged)
             return;
@@ -1937,20 +1956,18 @@ void ProfileView::updateFixture()
                     surfaces << cut.surface;
                     break;
                 }
-        if (single && surfaces.contains(selectedUse))
-            surfaces = {selectedUse};
+        if (single)
+        {
+            selectedUses.removeIf([&](const QString& id) { return !surfaces.contains(id); });
+            const auto targets = toolUses->preview();
+            if (!targets.isEmpty())
+                surfaces = targets;
+            else if (!selectedUses.isEmpty())
+                surfaces = selectedUses;
+        }
         else
-            selectedUse.clear();
-        if (single && !toolUses->preview().isEmpty())
-            surfaces = {toolUses->preview()};
-        const auto assigned = surfaces;
-        for (const auto& id : assigned)
-            for (const auto& tool : selected)
-                if (toolUses->finishesShoulder(tool, id))
-                {
-                    surfaces << id + "/shoulder";
-                    break;
-                }
+            selectedUses.clear();
+        surfaces.append(toolUses->additionalEdges(selected, surfaces));
     }
     else if (panels->currentIndex() == 2 && !selectedCut.isEmpty())
         surfaces = editSurfaces();

@@ -226,7 +226,7 @@ int ParameterRow::dimensionHeaderHeight() const
 void ParameterRow::setDimensionEditor(QWidget* editor)
 {
     auto* line = static_cast<QHBoxLayout*>(layout());
-    const auto cell = dimensionValue->sizeHint();
+    const auto cell = dimensionValue->sizeHint().boundedTo(dimensionValue->maximumSize());
     editor->setFixedSize(cell);
     dimensionValue->hide();
     line->addWidget(editor);

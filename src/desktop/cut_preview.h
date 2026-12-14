@@ -1,14 +1,11 @@
 #pragma once
 #include "core/model.h"
-#include <QMap>
 #include <QWidget>
 class QLabel;
-class QBoxLayout;
-class QToolButton;
 class QTableWidget;
 namespace pf::ui
 {
-enum class PathStage;
+class TrajectoryFilters;
 class TrajectoryCanvas;
 class SetupSelector;
 
@@ -32,7 +29,6 @@ class CutPreview final : public QWidget
 
   protected:
     void showEvent(QShowEvent*) override;
-    void resizeEvent(QResizeEvent*) override;
     void changeEvent(QEvent*) override;
 
   private:
@@ -47,12 +43,11 @@ class CutPreview final : public QWidget
     void selectAllPasses();
     void openPass(int row);
     void openBlock(int line);
-    QToolButton* rapids;
-    QMap<PathStage, QToolButton*> stageButtons;
-    QLabel *summary, *notice;
+    TrajectoryFilters* filters;
+    class Summary;
+    Summary* summary;
+    QLabel* notice;
     QWidget* controls;
-    QBoxLayout *header, *info;
-    void arrangeHeader();
     int passLabelWidth = 0;
     void arrangePassRows(int width, bool newPasses);
     void refresh(int block = 0);

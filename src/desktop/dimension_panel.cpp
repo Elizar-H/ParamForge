@@ -10,18 +10,17 @@
 #include <QLabel>
 #include <QScrollArea>
 #include <QScrollBar>
-#include <QStylePainter>
+#include <QPainter>
 #include <QTableWidget>
 #include <QTimer>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <utility>
 
 namespace pf::ui
 {
 namespace
 {
-// Reserve the same space for a standard bore caption and two deviations on every part.
-constexpr int ListWidth = 288;
 constexpr int CloseSize = 24;
 class DimensionMarker final : public QWidget
 {
@@ -39,7 +38,7 @@ class DimensionMarker final : public QWidget
     }
 };
 
-class CollapseButton final : public QToolButton
+class PanelArrow final : public QToolButton
 {
   public:
     using QToolButton::QToolButton;
@@ -47,23 +46,21 @@ class CollapseButton final : public QToolButton
   protected:
     void paintEvent(QPaintEvent*) override
     {
-        QStyleOptionToolButton option;
-        initStyleOption(&option);
-        option.text.clear();
-        if (!option.state.testFlag(QStyle::State_KeyboardFocusChange))
-            option.state &= ~QStyle::State_HasFocus;
-        QStylePainter painter(this);
-        painter.setRenderHint(QPainter::Antialiasing);
-        painter.drawComplexControl(QStyle::CC_ToolButton, option);
-        paintDisclosureArrow(painter, QRectF(rect()).center(), 90, palette().color(QPalette::ButtonText),
-                             isEnabled() && (underMouse() || isDown()));
+        QPainter painter(this);
+        const bool keyboard = hasFocus() && window()->testAttribute(Qt::WA_KeyboardFocusChange);
+        paintDisclosureArrow(painter, QRectF(rect()).center(), arrowType() == Qt::RightArrow ? -90 : 90,
+                             palette().color(QPalette::ButtonText), isEnabled() && (underMouse() || isDown() || keyboard));
     }
 };
 }
-QToolButton* makePanelCollapseButton(QWidget* parent, const QString& name, const QString& hint)
+QToolButton* makePanelArrow(QWidget* parent, const QString& name, const QString& hint, Qt::ArrowType direction)
 {
-    auto* button = new CollapseButton(parent);
+    auto* button = new PanelArrow(parent);
     button->setObjectName(name);
+    button->setProperty("flatSelection", true);
+    button->setArrowType(direction);
+    button->setCursor(Qt::PointingHandCursor);
+    button->setFocusPolicy(Qt::StrongFocus);
     button->setAccessibleName(hint);
     button->setToolTip(hint);
     button->setFixedSize(CloseSize, CloseSize);
@@ -90,8 +87,7 @@ DimensionPanel::DimensionPanel(QWidget* page) : QWidget(page)
     auto* caption = new QLabel(tr("Размеры, мм"), title);
     caption->setObjectName("dimensionListTitle");
     heading->addWidget(caption, 1);
-    auto* collapse = makePanelCollapseButton(title, "hideDimensions", tr("Скрыть размеры"));
-    collapse->setCursor(Qt::PointingHandCursor);
+    auto* collapse = makePanelArrow(title, "hideDimensions", tr("Скрыть размеры"));
     heading->addWidget(collapse);
     connect(collapse, &QToolButton::clicked, this, [this] { Q_EMIT visibilityRequested(false); });
     content->addWidget(title);
@@ -120,6 +116,7 @@ DimensionPanel::DimensionPanel(QWidget* page) : QWidget(page)
     selectionMarker = new DimensionMarker(panel);
     selectionMarker->setObjectName("dimensionSelectionMarker");
     host->installEventFilter(this);
+    title->installEventFilter(this);
 }
 
 void DimensionPanel::useCardLayout(bool stacked, int tabHeight)
@@ -185,8 +182,8 @@ ParameterRow* DimensionPanel::addRow(const Field& field)
             {
                 if (activeRow != item)
                     Q_EMIT editRequested(key);
-                else if (expanded && expanded->focusProxy())
-                    expanded->focusProxy()->setFocus();
+                else
+                    closeEditor();
             });
     connect(item, &ParameterRow::replaceRequested, this,
             [this](const QString& key, const QString& text)
@@ -330,6 +327,24 @@ void DimensionPanel::hideEvent(QHideEvent* event)
 
 bool DimensionPanel::eventFilter(QObject* object, QEvent* event)
 {
+    if (activeRow && event->type() == QEvent::MouseButtonPress &&
+        (object == scroll->widget() || object == scroll->viewport() || object == title))
+    {
+        const auto* mouse = static_cast<QMouseEvent*>(event);
+        // Child controls can propagate an ignored press. Keep their editors alive.
+        if (mouse->button() == Qt::LeftButton &&
+            (object == title || !static_cast<QWidget*>(object)->childAt(mouse->position().toPoint())))
+            dismissEditor();
+    }
+    if (event->type() == QEvent::Resize)
+        if (auto* row = qobject_cast<ParameterRow*>(object))
+        {
+            // In a narrow list take space from the value column before wrapping a bore caption.
+            const int limit = width() < ListWidth ? std::max(80, width() - 170) : QWIDGETSIZE_MAX;
+            row->dimensionValue->setMaximumWidth(limit);
+            if (row == activeRow)
+                editorCard->setFixedWidth(std::min(limit, row->dimensionValue->sizeHint().width()));
+        }
     if (event->type() == QEvent::KeyPress && editor())
     {
         const auto* key = static_cast<QKeyEvent*>(event);

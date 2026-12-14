@@ -15,6 +15,7 @@
 #include <QTranslator>
 #include <QWindow>
 #include <functional>
+#include <optional>
 
 int main(int argc, char** argv)
 {
@@ -44,6 +45,25 @@ int main(int argc, char** argv)
         QSettings::setDefaultFormat(QSettings::IniFormat);
         QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QDir(arguments[check + 1]).filePath("settings"));
     }
+    QString requestedFile;
+    for (qsizetype i = 1; i < arguments.size(); ++i)
+    {
+        if (arguments[i] == "--monitor" || arguments[i] == "--check-startup")
+        {
+            ++i;
+            continue;
+        }
+        const auto suffix = QFileInfo(arguments[i]).suffix().toLower();
+        if (suffix == "step" || suffix == "stp" || suffix == "pfpart" || suffix == "json")
+        {
+            requestedFile = arguments[i];
+            break;
+        }
+    }
+    const bool restoreRecent = !arguments.contains("--start-page");
+    std::optional<pf::ui::InitialPart> initial;
+    if (!requestedFile.isEmpty() || restoreRecent)
+        initial.emplace(requestedFile);
     pf::ui::applyTheme(QSettings().value("appearance/theme", "system").toString());
     pf::ui::Window window;
     app.setWindowIcon(window.windowIcon());
@@ -61,24 +81,9 @@ int main(int argc, char** argv)
                                      QSize(std::min(1280, bounds.width() - 40), std::min(820, bounds.height() - 60))));
         }
     }
-    QString requestedFile;
-    for (qsizetype i = 1; i < arguments.size(); ++i)
-    {
-        if (arguments[i] == "--monitor" || arguments[i] == "--check-startup")
-        {
-            ++i;
-            continue;
-        }
-        const auto suffix = QFileInfo(arguments[i]).suffix().toLower();
-        if (suffix == "step" || suffix == "stp" || suffix == "pfpart" || suffix == "json")
-        {
-            requestedFile = arguments[i];
-            break;
-        }
-    }
-    const bool restoreRecent = !arguments.contains("--start-page");
+    const bool opened = initial && window.openInitialPart(*initial);
+    initial.reset();
     window.show();
-    const bool opened = (!requestedFile.isEmpty() || restoreRecent) && window.openInitialPart(requestedFile);
     if (check >= 0 && check + 1 < arguments.size() && !arguments.contains("--interactive"))
     {
         const QDir folder(arguments[check + 1]);
