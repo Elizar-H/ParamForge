@@ -1180,6 +1180,7 @@ class UiTests final : public QObject
         pf::ui::Window reopened;
         QVERIFY(showActive(reopened));
         QVERIFY(reopened.openProject(path));
+        reopened.resize(w.size());
         showDimensions(reopened);
         auto* savedPanel = reopened.findChild<pf::ui::ProfileView*>("profilePart")->dimensionPanel();
         QTRY_COMPARE(savedPanel->width(), listWidth);
@@ -5600,11 +5601,16 @@ class UiTests final : public QObject
             // Clicking the File menu dismisses the tolerance flyout. Reopen it
             // to verify that the newly selected font also fits that panel.
             showGrades(pane);
-            const QList<QWidget*> controls{w.pageButtons[0], pane->toleranceToggle, pane->nominal,
+            // The compact sidebar replaces group headings with section icons.
+            auto* toggle = w.findChild<QToolButton*>("sidebarToggle");
+            QVERIFY(toggle);
+            QWidget* navigation = toggle->isChecked() ? w.findChild<QToolButton*>("section_0_0") : w.pageButtons[0];
+            const QList<QWidget*> controls{navigation, pane->toleranceToggle, pane->nominal,
                                           pane->standards, w.part->findChild<QToolButton*>("view2D")};
             for (const auto* widget : controls)
             {
-                QVERIFY(widget && widget->isVisible());
+                QVERIFY(widget);
+                QVERIFY2(widget->isVisible(), qPrintable(widget->objectName()));
                 QCOMPARE(widget->font().pointSizeF(), qreal(size + int(widget->property("navHeading").toBool())));
                 QTRY_VERIFY2(widget->visibleRegion().contains(widget->rect().center()), qPrintable(widget->objectName()));
             }
