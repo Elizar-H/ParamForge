@@ -2,6 +2,7 @@
     [Parameter(Mandatory = $true)][string]$Executable,
     [string]$OutputDirectory = '',
     [switch]$IsolateRuntime,
+    [string]$InputProject = '',
     [int]$Monitor = -1
 )
 $ErrorActionPreference = 'Stop'
@@ -25,6 +26,9 @@ foreach ($monitor in @($monitorIndex)) {
     $start.UseShellExecute = $false
     # The app must actually show its child windows; a hidden launch misses DPI startup failures.
     $start.Arguments = '--check-startup "' + $folder + '" --monitor ' + $monitor
+    if ($InputProject) {
+        $start.Arguments += ' "' + (Resolve-Path -LiteralPath $InputProject).Path + '"'
+    }
     if ($IsolateRuntime) {
         $start.EnvironmentVariables['PATH'] = $env:SystemRoot + '\System32;' + $env:SystemRoot
         foreach ($key in @('QT_PLUGIN_PATH', 'QT_QPA_PLATFORM_PLUGIN_PATH', 'QML2_IMPORT_PATH', 'QML_IMPORT_PATH', 'QT_SCALE_FACTOR', 'QT_QPA_PLATFORM')) {

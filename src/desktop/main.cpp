@@ -1,14 +1,15 @@
-#include "window.h"
 #include "theme.h"
+#include "window.h"
+#include <QAction>
 #include <QApplication>
 #include <QDir>
 #include <QFile>
+#include <QFileInfo>
 #include <QJsonDocument>
 #include <QLibraryInfo>
 #include <QLocale>
 #include <QScreen>
 #include <QSettings>
-#include <QStyleFactory>
 #include <QSurfaceFormat>
 #include <QTimer>
 #include <QTranslator>
@@ -21,12 +22,16 @@ int main(int argc, char** argv)
     QSurfaceFormat format;
     format.setDepthBufferSize(24);
     format.setStencilBufferSize(8);
+#ifdef Q_OS_WIN
+    // Desktop Window Manager presents the frame. Waiting for vblank here would also block mouse input.
+    format.setSwapInterval(0);
+#endif
     QSurfaceFormat::setDefaultFormat(format);
     QApplication app(argc, argv);
     app.setOrganizationName("ParamForge");
     app.setApplicationName("ParamForge");
     app.setApplicationVersion(pf::Version);
-    app.setStyle(QStyleFactory::create("Fusion"));
+    pf::ui::initializeWidgetStyle();
     QLocale::setDefault(QLocale(QLocale::Russian, QLocale::Russia));
     QTranslator russian;
     if (russian.load("qtbase_ru", QCoreApplication::applicationDirPath() + "/translations") ||
@@ -52,23 +57,50 @@ int main(int argc, char** argv)
         {
             window.windowHandle()->setScreen(screens[index]);
             const auto bounds = screens[index]->availableGeometry();
-            window.setMinimumSize(std::min(940, bounds.width() - 30), std::min(600, bounds.height() - 40));
             window.setGeometry(QRect(bounds.topLeft() + QPoint(20, 20),
                                      QSize(std::min(1280, bounds.width() - 40), std::min(820, bounds.height() - 60))));
         }
     }
+    QString requestedFile;
+    for (qsizetype i = 1; i < arguments.size(); ++i)
+    {
+        if (arguments[i] == "--monitor" || arguments[i] == "--check-startup")
+        {
+            ++i;
+            continue;
+        }
+        const auto suffix = QFileInfo(arguments[i]).suffix().toLower();
+        if (suffix == "step" || suffix == "stp" || suffix == "pfpart" || suffix == "json")
+        {
+            requestedFile = arguments[i];
+            break;
+        }
+    }
+    const bool restoreRecent = !arguments.contains("--start-page");
     window.show();
-    if (check >= 0 && check + 1 < arguments.size())
+    const bool opened = (!requestedFile.isEmpty() || restoreRecent) && window.openInitialPart(requestedFile);
+    if (check >= 0 && check + 1 < arguments.size() && !arguments.contains("--interactive"))
     {
         const QDir folder(arguments[check + 1]);
         QDir().mkpath(folder.path());
+        const auto initialFile = !opened ? QString() : requestedFile.isEmpty()
+                                                           ? QSettings().value("files/recentParts").toStringList().value(0)
+                                                           : QFileInfo(requestedFile).absoluteFilePath();
+        if (!opened)
+        {
+            if (!requestedFile.isEmpty() || !window.findChild<QWidget*>("startPage")->isVisible() ||
+                window.exportButton->isEnabled())
+                return 2;
+            window.grab().save(folder.filePath("start.png"));
+            window.setParameters(pf::Parameters{}, false);
+        }
         auto timer = new QTimer(&window);
         timer->setInterval(150);
         auto phase = std::make_shared<int>(0);
         auto ticks = std::make_shared<int>(0);
         QObject::connect(
             timer, &QTimer::timeout, &window,
-            [&, folder, timer, phase, ticks]
+            [&, folder, timer, phase, ticks, initialFile]
             {
                 if (++*ticks > 100)
                 {
@@ -89,13 +121,22 @@ int main(int argc, char** argv)
                     if (*phase == 3)
                     {
                         window.selectPage(0);
-                        window.part->views->setCurrentIndex(1);
+                        if (window.part->isVisible())
+                            window.part->views->setCurrentIndex(1);
+                        else
+                            window.findChild<QWidget*>("profilePart")
+                                ->findChild<QToolButton*>("profileview3D")
+                                ->click();
                         ++*phase;
                         return;
                     }
                     if (*phase == 4)
                     {
-                        if (!window.part->model->isValid() || window.part->model->grabFramebuffer().isNull())
+                        auto* model =
+                            window.part->isVisible()
+                                ? window.part->model
+                                : window.findChild<QWidget*>("profilePart")->findChild<pf::ui::Part3D*>("profile3D");
+                        if (!model || !model->isValid() || model->grabFramebuffer().isNull())
                         {
                             app.exit(1);
                             return;
@@ -107,8 +148,8 @@ int main(int argc, char** argv)
                     }
                     if (*phase == 5)
                     {
-                        if (!window.saveProject(folder.filePath("project.json")) ||
-                            !window.openProject(folder.filePath("project.json")))
+                        const auto partFile = folder.filePath("project.pfpart");
+                        if (!window.saveProject(partFile) || !window.openProject(partFile))
                         {
                             app.exit(1);
                             return;
@@ -124,6 +165,7 @@ int main(int argc, char** argv)
                         return;
                     }
                     report.write(QJsonDocument(QJsonObject{{"ok", ok},
+                                                           {"initialFile", initialFile},
                                                            {"version", pf::Version},
                                                            {"dpi", window.screen()->logicalDotsPerInch()},
                                                            {"monitor", window.screen()->name()},

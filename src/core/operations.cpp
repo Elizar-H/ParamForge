@@ -1,6 +1,5 @@
 #include "operations.h"
 #include "tooling.h"
-#include <QJsonDocument>
 
 namespace pf
 {
@@ -48,7 +47,7 @@ QVector<Operation> operations(const Parameters& p, const Calculations& c)
                  "; отверстия: " + boringTool(p).name +
                  ". Радиус вершины 0,4 мм; галтели "
                  "R≤0,5. Непрерывная СОЖ."},
-            {"020", "Токарная с ЧПУ — второй установ", "nc",
+            {"015", "Отрезка и ручная переустановка", "manual",
              "До запуска УП отделить деталь: отрезная полоса Z=" + localized(c.partingFrontZ) + "…" +
                  localized(c.partingBackZ) + " мм, ширина " + localized(c.cutoffWidth) +
                  " мм. Отрезка — отдельный ручной шаг, инструмент " + partingToolName(p) +
@@ -57,7 +56,9 @@ QVector<Operation> operations(const Parameters& p, const Calculations& c)
                  localized(c.targetBodyDiameter) + " мм. Контактный пояс " + localized(c.secondClampStart) + "…" +
                  localized(c.secondClampEnd) + " мм от первого торца; длина зажима 25 мм. Карман под буртик Ø" +
                  localized(c.softJawPocketDiameter) + " глубиной " + localized(c.softJawPocketDepth) +
-                 " мм, упор по первому торцу. Для этого установа заново задать G54: Z0 — окончательный задний торец; "
+                 " мм, упор по первому торцу."},
+            {"020", "Токарная с ЧПУ — второй установ", "nc",
+             "Заново задать G54: Z0 — окончательный задний торец; "
                  "исходный торец находится в Z+" +
                  localized(p.n("trimAllowance")) + " мм. УП снимает припуск до Z0, конечная длина " +
                  localized(c.targetLength) + " мм. Удалить заусенцы без изменения контролируемых размеров."},
@@ -76,21 +77,35 @@ QJsonObject projectJson(const Project& project)
                 passArray.append(v);
             for (auto v : t.blocks)
                 blocks.append(v);
-            transitions.append(QJsonObject{{"id", t.id},
-                                           {"title", t.title},
-                                           {"tool", t.tool},
-                                           {"kind", t.kind},
-                                           {"diameter", t.diameter},
-                                           {"startDiameter", t.startDiameter},
-                                           {"rpm", t.rpm},
-                                           {"feed", t.feed},
-                                           {"depth", t.depth},
-                                           {"referenceDiameter", t.referenceDiameter},
-                                           {"passes", passArray},
-                                           {"blocks", blocks},
-                                           {"zStart", t.zStart},
-                                           {"zEnd", t.zEnd},
-                                           {"cutMinutes", t.cutMinutes}});
+            QJsonObject entry{{"id", t.id},
+                              {"title", t.title},
+                              {"tool", t.tool},
+                              {"kind", t.kind},
+                              {"diameter", t.diameter},
+                              {"startDiameter", t.startDiameter},
+                              {"rpm", t.rpm},
+                              {"feed", t.feed},
+                              {"depth", t.depth},
+                              {"referenceDiameter", t.referenceDiameter},
+                              {"finishing", t.finishing},
+                              {"finishesShoulder", t.finishesShoulder},
+                              {"passes", passArray},
+                              {"blocks", blocks},
+                              {"zStart", t.zStart},
+                              {"zEnd", t.zEnd},
+                              {"cutMinutes", t.cutMinutes}};
+            if (!t.surface.isEmpty())
+            {
+                entry.insert("surface", t.surface);
+                if (t.splitBore)
+                    entry.insert("splitBore", true);
+                if (t.endChamfer)
+                    entry.insert("endChamfer", true);
+                entry.insert("toolName", t.toolName);
+                entry.insert("passCount", t.passCount());
+                entry.insert("corrector", t.corrector);
+            }
+            transitions.append(entry);
         }
         for (const auto& m : p.moves)
             moves.append(QJsonObject{{"x", m.x},
@@ -128,6 +143,7 @@ QJsonObject projectJson(const Project& project)
         operationsArray.append(
             QJsonObject{{"code", o.code}, {"title", o.title}, {"kind", o.kind}, {"description", o.description}});
     return {{"id", project.id},
+            {"ncRevision", project.ncRevision},
             {"version", Version},
             {"params", project.parameters.json()},
             {"calculations", project.calculations.json()},

@@ -2,41 +2,45 @@
 #include "core/model.h"
 #include "controls.h"
 #include "setup_drawing.h"
-#include <QAbstractTableModel>
-#include <QCheckBox>
+#include <QPointer>
 #include <QLabel>
 #include <QPlainTextEdit>
 #include <QSet>
 #include <QSplitter>
-#include <QTableView>
 
 namespace pf::ui
 {
-class TransitionModel final : public QAbstractTableModel
-{
-    Q_OBJECT
-  public:
-    explicit TransitionModel(QObject* parent = nullptr) : QAbstractTableModel(parent) {}
-    void setTransitions(const QVector<Transition>&);
-    int rowCount(const QModelIndex& parent = {}) const override;
-    int columnCount(const QModelIndex& parent = {}) const override;
-    QVariant data(const QModelIndex&, int role) const override;
-    QVariant headerData(int section, Qt::Orientation, int role) const override;
-    QVector<Transition> transitions;
-};
+class CodeScrollBar;
+class InspectionBar;
+class MachiningTree;
+class NcPlayback;
+enum class PathStage { Rough, Finish, Turning, Drill };
+QVector<PathStage> pathStages(const Parameters&, const QVector<Transition>&);
+QColor stageColor(PathStage);
+QIcon strokeIcon(QColor color, bool dashed = false);
 class TrajectoryCanvas final : public QWidget
 {
     Q_OBJECT
   public:
     explicit TrajectoryCanvas(QWidget* parent = nullptr);
     void setProgram(const Parameters&, const Program&);
-    void selectBlocks(const QSet<int>&, int activeFrame = 0);
+    void selectBlocks(const QSet<int>&, int activeFrame = 0, bool singlePass = false);
     void showRapids(bool);
+    void showStage(PathStage, bool visible);
+    int adjacentBlock(bool forward) const;
+    bool visibleMove(const ParsedMove&) const;
     void showAll(bool);
+    Part3D* createModel();
+    void showModel(bool enabled);
+    bool showingModel() const { return solid; }
+    void fitSelection();
+    FitButton* fitButton(QWidget* parent, const QString& name, bool selectionOnly);
     void clear();
     void resetDocument()
     {
-        view.reset();
+        if (model)
+            resetModel();
+        resetView();
         clear();
     }
     void resetView();
@@ -44,6 +48,7 @@ class TrajectoryCanvas final : public QWidget
   Q_SIGNALS:
     void blockClicked(int line, Qt::KeyboardModifiers);
     void clearSelectionRequested();
+    void surfacePicked(const QString& surface);
 
   protected:
     bool event(QEvent*) override;
@@ -64,13 +69,28 @@ class TrajectoryCanvas final : public QWidget
     Parameters parameters;
     std::optional<Program> program;
     QSet<int> selected;
+    QVector<QPair<QString, QLineF>> selectableEdges;
+    QHash<int, PathStage> blockStages;
+    QSet<PathStage> hiddenStages;
     QVector<Segment> segments;
-    bool rapids = true, all = true;
+    Part3D* model = nullptr;
+    bool solid = false;
+    QStringList highlighted;
+    void resetModel();
+    void syncModel();
+    QRectF zoomArea() const;
+    QPointer<FitButton> focusPath;
+    void refresh();
+    void drawMoves(QPainter&, const QTransform&);
+    void selectAt(QPointF, Qt::KeyboardModifiers);
+    bool rapids = true, all = true, showDirections = false;
     int activeFrame = 0;
     std::optional<SetupMapping> view;
     QPointF lastMouse, pressPoint;
     Qt::MouseButton pressed = Qt::NoButton;
     bool panning = false;
+    bool manualViewport = false;
+    SetupMapping fittedViewport() const;
     SetupMapping& viewport();
 };
 class InspectionView final : public QWidget
@@ -79,21 +99,25 @@ class InspectionView final : public QWidget
   public:
     explicit InspectionView(QWidget* parent = nullptr);
     void setProject(const Project&);
-    void setPending();
+    void setPending(const QString& problem = {});
     void resetDocument();
+    int setupIndex() const { return loadedSetup; }
+    const QStringList& setupIds() const { return programIds; }
+    void setSetup(int index);
+    void selectSurface(const QString& setup, const QString& surface, int line = 0);
     void clearSelection();
     QSet<QString> selectedTransitions() const
     {
         return selected;
     }
-    QTableView* table;
+    MachiningTree* manager;
     QPlainTextEdit* code;
-    ChoiceList* setups;
-    TransitionModel* transitions;
     TrajectoryCanvas* trajectory;
 
   Q_SIGNALS:
-    void parentRequested();
+    void cutRequested(const QString& setup, const QString& surface, int line, const QString& field);
+    void programsChanged(const QStringList& ids, int index);
+    void problemRequested();
 
   protected:
     void showEvent(QShowEvent*) override;
@@ -102,18 +126,50 @@ class InspectionView final : public QWidget
   private:
     std::optional<Project> project;
     QSet<QString> selected;
-    QLabel* detail;
+    QLabel* programNotice;
+    QString blockingProblem;
+    InspectionBar* navigation;
+    QAction* editCut;
+    QMap<PathStage, QToolButton*> stageButtons;
+    QToolButton* rapids;
+    QVector<PathStage> stages;
+    QSet<int> passBlocks;
+    NcPlayback* playback;
+    QVector<int> playbackRows;
+    bool advancing = false;
+    bool playSelection = false;
+    int commandRow = 0;
+    void resetPlayback();
+    void stepPlayback(bool forward);
+    void stopPlayback();
+    void moveCodeCursor(int physical);
+    void chooseBranch(int setup, int row, const QSet<int>& blocks, const QSet<QString>& group);
+    void syncManager();
+    void updatePathIcons();
+    CodeScrollBar* codeScroll;
     bool updating = false, pending = true;
     int activeFrame = 0;
     int loadedSetup = -1;
-    QMap<int, QSet<QString>> selectedBySetup;
-    QMap<int, int> frameBySetup;
-    QSplitter* split;
-    bool arrangePending = true;
+    QStringList programIds;
+    struct SetupState
+    {
+        QSet<QString> selected;
+        int frame = 0;
+        QSet<int> pass;
+        int command = 0;
+        std::optional<QPoint> codeScrollPosition;
+    };
+    QMap<QString, SetupState> stateBySetup;
+    Splitter *workspace, *rightPane;
+    std::optional<int> treeWidth, codeWidth;
     void arrangePanels();
+    void rememberSetup();
     void loadSetup();
-    void selectRows();
+    const Transition* selectedStep() const;
+    void selectTransitions(const QSet<QString>& ids);
     void highlightSelection();
-    void selectFrame(int line, bool keepSelection);
+    void updateSummary();
+    void selectCodeFrame();
+    void selectFrame(int line, bool keepSelection, bool fromCode = false);
 };
 } // namespace pf::ui

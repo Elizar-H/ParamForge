@@ -1,5 +1,8 @@
 {
   "defaults": {
+    "cardOverrides": {},
+    "cardAdditions": [],
+    "surfaceNames": {},
     "simulationBlank": true,
     "outerTool": "sclcr",
     "customOuterName": "Свой резец",
@@ -11,7 +14,7 @@
     "bodyCorrector": 1,
     "boringToolNumber": 2,
     "boringCorrector": 1,
-    "controller": "axioma",
+    "controller": "sinumerik840dsl",
     "lengthTolerance": "",
     "flangeTolerance": "",
     "boreTolerance": "",
@@ -258,7 +261,7 @@
       "min": 0.5,
       "max": 5,
       "step": 0.1,
-      "note": "\u041f\u0440\u0438\u043f\u0443\u0441\u043a, \u0441\u043d\u0438\u043c\u0430\u0435\u043c\u044b\u0439 \u0441 \u0437\u0430\u0434\u043d\u0435\u0433\u043e \u0442\u043e\u0440\u0446\u0430 \u0432 \u043e\u043f\u0435\u0440\u0430\u0446\u0438\u0438 020"
+      "note": "\u041f\u0440\u0438\u043f\u0443\u0441\u043a, \u0441\u043d\u0438\u043c\u0430\u0435\u043c\u044b\u0439 \u0441 \u0437\u0430\u0434\u043d\u0435\u0433\u043e \u0442\u043e\u0440\u0446\u0430 \u043d\u0430 \u0432\u0442\u043e\u0440\u043e\u043c \u0443\u0441\u0442\u0430\u043d\u043e\u0432\u0435"
     },
     {
       "key": "cutoffWidth",

@@ -1,7 +1,9 @@
 #include "projects.h"
 #include "core/engine.h"
+#include "core/card_additions.h"
 #include "core/operations.h"
 #include "core/tolerances.h"
+#include "core/turning_profile.h"
 #include "core/verifier.h"
 #include <QDir>
 #include <QFile>
@@ -28,17 +30,63 @@ void checkKeys(const QJsonObject& object, const QSet<QString>& allowed)
         if (!allowed.contains(i.key()))
             fail("Неизвестное поле: " + i.key());
 }
-} // namespace
-Parameters importParameters(const QString& path)
+void checkTextEntries(const QJsonObject& params, const QString& key)
+{
+    const auto value = params.value(key);
+    if (value.isUndefined())
+        return;
+    if (!value.isObject())
+        fail("Требуется словарь текстовых значений: " + key);
+    const auto entries = value.toObject();
+    for (auto it = entries.begin(); it != entries.end(); ++it)
+        if (!it.value().isString())
+            fail("Требуется текст строки: " + key + "/" + it.key());
+}
+QStringList profileFields()
+{
+    QStringList keys{"partName",      "material",   "controller",      "simulationBlank",   "autoStock",
+                     "stockDiameter", "stockBore",  "autoBlankLength", "autoBlankOverhang", "blankLength",
+                     "blankOverhang", "gripLength", "chuckClearance",  "cutoffWidth",       "frontFacingAllowance",
+                     "trimAllowance", "clearanceX", "clearanceZ",      "finishAllowance",   "rpmMax"};
+    for (const auto& item : schema()["cardFields"].toArray())
+        keys.append(item.toObject()["key"].toString());
+    keys.append("autoStockDiameter");
+    keys.append("autoStockBore");
+    keys.append("cardOverrides");
+    keys.append("cardAdditions");
+    keys.append("surfaceNames");
+    keys.removeDuplicates();
+    return keys;
+}
+void writeDocument(const QJsonObject& root, const QString& path)
+{
+    QSaveFile file(path);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly))
+        fail(file.errorString());
+    const auto bytes = QJsonDocument(root).toJson(QJsonDocument::Indented);
+    if (file.write(bytes) != bytes.size() || !file.commit())
+        fail(file.errorString());
+}
+QByteArray readParameterFile(const QString& path)
 {
     QFile file(path);
     if (!file.open(QIODevice::ReadOnly))
         fail(file.errorString());
     if (file.size() > 1000000)
         fail("Файл параметров превышает 1 МБ.");
-    const auto bytes = file.readAll();
+    const auto bytes = file.read(1000001);
     if (bytes.size() > 1000000)
         fail("Файл параметров превышает 1 МБ.");
+    return bytes;
+}
+} // namespace
+Parameters importParameters(const QString& path)
+{
+    return decodeParameters(readParameterFile(path));
+}
+Parameters decodeParameters(const QByteArray& bytes)
+{
     try
     {
         std::vector<std::set<std::string>> keys;
@@ -64,6 +112,30 @@ Parameters importParameters(const QString& path)
         fail("Некорректный JSON UTF-8: " + QString::fromUtf8(e.what()));
     }
     auto root = QJsonDocument::fromJson(bytes).object();
+    if (root.contains("profile") || root.value("schema").toString().startsWith("paramforge-turning"))
+    {
+        checkKeys(root, {"schema", "engineVersion", "params", "profile"});
+        if (root["schema"] != "paramforge-turning-v1" || !root["profile"].isObject() || !root["params"].isObject())
+            fail("Неизвестная версия или повреждённый файл проекта профиля.");
+        const auto values = root["params"].toObject();
+        checkTextEntries(values, "cardOverrides");
+        if (const auto error = checkCardAdditions(values.value("cardAdditions")); !error.isEmpty())
+            fail(error);
+        checkTextEntries(values, "surfaceNames");
+        const auto keys = profileFields();
+        checkKeys(values, QSet<QString>(keys.begin(), keys.end()));
+        const Parameters defaults;
+        for (auto it = values.begin(); it != values.end(); ++it)
+            if (it->type() != ((it.key() == "autoStockDiameter" || it.key() == "autoStockBore")
+                                   ? QJsonValue::Bool : defaults.json()[it.key()].type()))
+                fail("Неверный тип параметра: " + it.key());
+        Parameters p(values);
+        auto pr = TurningProfile::fromJson(root["profile"].toObject());
+        if (pr.outer.isEmpty())
+            fail("В проекте нет наружных поверхностей.");
+        p.set("turning", pr.json());
+        return resolveProfile(p);
+    }
     if (root.contains("project"))
     {
         checkKeys(root, {"project", "ok", "errors", "warnings"});
@@ -80,9 +152,19 @@ Parameters importParameters(const QString& path)
             fail("Параметры должны быть объектом JSON.");
         root = root["params"].toObject();
     }
+    checkTextEntries(root, "cardOverrides");
+    if (const auto error = checkCardAdditions(root.value("cardAdditions")); !error.isEmpty())
+        fail(error);
+    checkTextEntries(root, "surfaceNames");
     const auto defaults = schema()["defaults"].toObject();
     for (auto i = root.begin(); i != root.end(); ++i)
     {
+        if (i.key() == "autoStockDiameter" || i.key() == "autoStockBore")
+        {
+            if (!i->isBool())
+                fail("Неверный тип параметра: " + i.key());
+            continue;
+        }
         if (!defaults.contains(i.key()))
             fail("Неизвестный параметр: " + i.key());
         const auto expected = defaults[i.key()];
@@ -95,22 +177,46 @@ Parameters importParameters(const QString& path)
         fail(errors.first().message);
     return resolveStock(p);
 }
+QJsonObject storedParameters(const Parameters& p)
+{
+    auto values = p.json();
+    // Older readers reject unknown keys. A project with no additional rows
+    // should remain readable even after inserting and removing a note.
+    if (values.value("cardAdditions") == QJsonValue(QJsonArray{}))
+        values.remove("cardAdditions");
+    return values;
+}
 void saveParameters(const Project& project, const QString& path)
 {
+    if (hasProfile(project.parameters))
+    {
+        saveProfileParameters(project.parameters, path);
+        return;
+    }
     const auto errors = validate(project.parameters);
     if (!errors.isEmpty())
         fail(errors.first().message);
-    QSaveFile file(path);
-    file.setDirectWriteFallback(false);
-    if (!file.open(QIODevice::WriteOnly))
-        fail(file.errorString());
-    const QJsonDocument document(QJsonObject{{"schema", "kontur-project-v3"},
-                                             {"engineVersion", Version},
-                                             {"id", project.id},
-                                             {"params", project.parameters.json()}});
-    const auto bytes = document.toJson(QJsonDocument::Indented);
-    if (file.write(bytes) != bytes.size() || !file.commit())
-        fail(file.errorString());
+    writeDocument(QJsonObject{{"schema", "kontur-project-v3"},
+                              {"engineVersion", Version},
+                              {"id", project.id},
+                              {"params", storedParameters(project.parameters)}},
+                  path);
+}
+QJsonObject profileDocument(const Parameters& parameters)
+{
+    const auto values = storedParameters(resolveProfile(parameters));
+    QJsonObject common;
+    for (const auto& key : profileFields())
+        if (values.contains(key))
+            common.insert(key, values[key]);
+    return {{"schema", "paramforge-turning-v1"},
+            {"engineVersion", Version},
+            {"params", common},
+            {"profile", values["turning"]}};
+}
+void saveProfileParameters(const Parameters& parameters, const QString& path)
+{
+    writeDocument(profileDocument(parameters), path);
 }
 QStringList exportProject(const Project& project, const QString& folder)
 {
@@ -118,7 +224,7 @@ QStringList exportProject(const Project& project, const QString& folder)
     if (!canonical.ok() || projectJson(*canonical.project) != projectJson(project))
         fail("Результаты устарели: выполните расчёт перед выпуском.");
     QVector<std::pair<QString, QByteArray>> outputs = {{"Маршрутная карта.docx", routeCard(project)},
-                                                       {"Технологическая карта.docx", technologyCard(project)}};
+                                                       {"Операционная карта.docx", technologyCard(project)}};
     for (const auto& p : project.programs)
     {
         if (!p.verification.ok || !verify(p.text, project.parameters, p.setup).ok)

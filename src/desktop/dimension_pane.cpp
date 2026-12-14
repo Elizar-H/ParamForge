@@ -1,4 +1,6 @@
 #include "dimension_pane.h"
+#include "dimension_flyout.h"
+#include "controls.h"
 #include "core/tolerances.h"
 #include "drawing.h"
 #include "numeric_edit.h"
@@ -8,73 +10,131 @@
 #include <QGridLayout>
 #include <QKeyEvent>
 #include <QLabel>
-#include <QListWidget>
+#include <QHeaderView>
+#include <QTableWidget>
 #include <QPainter>
 #include <QSignalBlocker>
+#include <QStyle>
 #include <QStyledItemDelegate>
+#include <QVBoxLayout>
 #include <algorithm>
 
 namespace pf::ui
 {
 namespace
 {
-class DeviationDelegate final : public QStyledItemDelegate
+constexpr int GradeInset = 10;
+constexpr int GradeGap = 5;
+constexpr int GradeTail = 9;
+constexpr int FieldSpacing = 10;
+
+class GradeTable final : public QTableWidget
 {
   public:
-    using QStyledItemDelegate::QStyledItemDelegate;
+    using QTableWidget::QTableWidget;
+    QSize sizeHint() const override
+    {
+        return {QTableWidget::sizeHint().width(), verticalHeader()->length() + 2 * frameWidth()};
+    }
+};
+
+class DeviationDelegate final : public ItemDelegate
+{
+  public:
+    using ItemDelegate::ItemDelegate;
     void paint(QPainter* painter, const QStyleOptionViewItem& option, const QModelIndex& index) const override
     {
-        if (!index.data(Qt::UserRole + 1).isValid())
-        {
-            QStyledItemDelegate::paint(painter, option, index);
-            return;
-        }
-        const auto cell = option.rect.adjusted(2, 2, -7, -2);
-        painter->fillRect(cell, option.state.testFlag(QStyle::State_Selected)
-                                    ? selection()
-                                    : (dark() ? QColor("#292929") : QColor("#eaeaea")));
-        const auto color = option.palette.color(
-            option.state.testFlag(QStyle::State_Selected) ? QPalette::HighlightedText : QPalette::Text);
+        const auto cell = option.rect;
+        const bool enabled = index.flags().testFlag(Qt::ItemIsEnabled);
+        const auto limits = enabled ? index.data(Qt::UserRole + 3).toString() : QStringLiteral("—");
+        auto codeFont = option.font;
+        codeFont.setWeight(QFont::DemiBold);
+        const auto lastGrade = index.siblingAtRow(index.model()->rowCount() - 1);
+        const QFontMetrics codeMetrics(codeFont);
+        int codeWidth = codeMetrics.horizontalAdvance(lastGrade.data().toString());
+        const int valueWidth = option.fontMetrics.horizontalAdvance(limits);
+        if (codeWidth + GradeGap + valueWidth + GradeInset > cell.width())
+            codeWidth = codeMetrics.horizontalAdvance(index.data().toString());
+        const int textWidth = codeWidth + GradeGap + valueWidth;
+        const int room = qMax(0, cell.width() - textWidth);
+        const int inset = qMin(GradeInset, qMax(0, room - 1));
+        const int tail = qMin(GradeTail, room - inset);
+        const int tileWidth = qMin(cell.width() - tail, 2 * inset + textWidth);
+        const int tileHeight = qMin(cell.height(), option.fontMetrics.height() + 4);
+        const QRect tile(cell.x(), cell.y() + (cell.height() - tileHeight) / 2, tileWidth, tileHeight);
+
         painter->save();
-        painter->setPen(color);
-        auto font = option.font;
-        font.setBold(true);
-        painter->setFont(font);
-        painter->drawText(QRect(cell.left() + 8, cell.top(), 52, cell.height()), Qt::AlignVCenter | Qt::AlignLeft,
-                          index.data().toString());
+        painter->setClipRect(cell, Qt::IntersectClip);
+        const bool selected = option.state.testFlag(QStyle::State_Selected);
+        if (enabled && (selected || option.state.testFlag(QStyle::State_MouseOver)))
+        {
+            if (selected)
+                paintStateStripe(*painter, rowIndicatorRect(cell), Qt::LeftEdge, accentColor());
+            else
+                painter->fillRect(cell, selection());
+        }
+        if (index.column() + 1 < index.model()->columnCount())
+            painter->fillRect(QRectF(cell.right(), cell.y(), 1. / painter->device()->devicePixelRatioF(), cell.height()), border());
+        painter->setPen(option.palette.color(enabled ? QPalette::Active : QPalette::Disabled, QPalette::Text));
+        painter->save();
+        painter->setClipRect(cell.adjusted(0, 0, -tail, 0), Qt::IntersectClip);
+        painter->translate(cell.x() + inset, cell.center().y() + .5);
+        QRectF textArea(0, -cell.height() / 2., textWidth, cell.height());
+        painter->setFont(codeFont);
+        painter->drawText(textArea, Qt::AlignLeft | Qt::AlignVCenter, index.data().toString());
+        painter->setFont(option.font);
+        textArea.setLeft(codeWidth + GradeGap);
+        painter->drawText(textArea, Qt::AlignLeft | Qt::AlignVCenter, limits);
         painter->restore();
-        drawDeviation(*painter, QRectF(cell).adjusted(72, 0, -3, 0), index.data(Qt::UserRole + 1).toDouble(),
-                      index.data(Qt::UserRole + 2).toDouble(), color);
-    }
-    QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override
-    {
-        return {164, 40};
+        paintKeyboardFocus(painter, option, tile);
+        painter->restore();
     }
 };
 } // namespace
 DimensionPane::DimensionPane(const Dimension& d, const Parameters& p, QWidget* parent) : QFrame(parent), descriptor(d)
 {
     setObjectName("dimensionPane");
-    auto layout = new QGridLayout(this);
-    layout->setContentsMargins(10, 10, 10, 10);
-    layout->setHorizontalSpacing(8);
-    layout->setVerticalSpacing(4);
-    auto fields = new QWidget(this);
-    auto fieldLayout = new QGridLayout(fields);
-    fieldLayout->setContentsMargins(0, 0, 0, 0);
-    fieldLayout->setHorizontalSpacing(8);
-    fieldLayout->setVerticalSpacing(4);
-    fields->setFixedWidth(192);
+    auto* column = new QVBoxLayout(this);
+    column->setContentsMargins(0, 0, 0, 0);
+    column->setSpacing(5);
+    auto* header = new QHBoxLayout;
+    column->addLayout(header);
+    header->setContentsMargins(0, 0, 0, 0);
+    header->setSpacing(3);
+    details = new DimensionFlyout(this);
+    details->setObjectName("dimensionTolerancePanel");
+    auto* fieldLayout = new QGridLayout(details);
+    fieldLayout->setContentsMargins(10, 8, 10, 8);
+    fieldLayout->setHorizontalSpacing(FieldSpacing);
+    fieldLayout->setVerticalSpacing(5);
+    fieldLayout->setColumnStretch(0, 2);
+    fieldLayout->setColumnStretch(1, 3);
+    fieldLayout->setColumnMinimumWidth(0, fontMetrics().horizontalAdvance(QStringLiteral("−0,00000")) + 16);
     nominal = new NumericEdit(this);
     nominal->setObjectName("parameter_" + d.nominal);
     nominal->setAccessibleName("Номинал");
     nominal->setAlignment(Qt::AlignLeft);
-    nominal->setMinimumWidth(86);
-    nominal->setFixedHeight(48);
-    nominal->revertOnEscape = false;
-    fieldLayout->addWidget(new QLabel("Номинал", this), 0, 0);
-    fieldLayout->addWidget(new QLabel("Отклонения", this), 0, 1);
-    fieldLayout->addWidget(nominal, 1, 0, 2, 1);
+    toleranceToggle = new QToolButton(this);
+    toleranceToggle->setObjectName("dimensionToleranceToggle");
+    toleranceToggle->setCheckable(true);
+    toleranceToggle->setFocusPolicy(Qt::StrongFocus);
+    toleranceToggle->installEventFilter(this);
+    toleranceToggle->setText(QStringLiteral("±"));
+    toleranceToggle->setFixedSize(24, 24);
+    toleranceToggle->setProperty("toolbarAction", true);
+    toleranceToggle->setAccessibleName("Допуск размера");
+    toleranceToggle->setToolTip("Допуск");
+    header->addWidget(nominal, 1);
+    header->addWidget(toleranceToggle);
+    auto* upperTitle = new QLabel(tr("Верхнее отклонение"), details);
+    auto* lowerTitle = new QLabel(tr("Нижнее отклонение"), details);
+    int fieldRow = 0;
+    for (auto* label : {upperTitle, lowerTitle})
+    {
+        label->setWordWrap(true);
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        fieldLayout->addWidget(label, fieldRow++, 1);
+    }
     upper = new NumericEdit(this);
     lower = new NumericEdit(this);
     upper->setObjectName("upperDeviation");
@@ -83,116 +143,146 @@ DimensionPane::DimensionPane(const Dimension& d, const Parameters& p, QWidget* p
     lower->setAccessibleName("Нижнее отклонение");
     upper->setAlignment(Qt::AlignLeft);
     lower->setAlignment(Qt::AlignLeft);
-    upper->revertOnEscape = lower->revertOnEscape = false;
-    upper->setFixedHeight(24);
-    lower->setFixedHeight(24);
     upper->setToolTip("Верхнее отклонение");
     lower->setToolTip("Нижнее отклонение");
-    fieldLayout->addWidget(upper, 1, 1);
-    fieldLayout->addWidget(lower, 2, 1);
-    layout->addWidget(fields, 0, 0, Qt::AlignLeft);
+    fieldLayout->addWidget(upper, 0, 0);
+    fieldLayout->addWidget(lower, 1, 0);
     for (auto input : {nominal, upper, lower})
+    {
+        input->setProperty("dimensionInput", true);
+        input->selectOnFocus = true;
+        input->setCursor(Qt::IBeamCursor);
+        input->setMinimumWidth(0);
+        input->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
         input->setFocusPolicy(Qt::StrongFocus);
-    for (const auto& position : d.positions)
-        for (int grade = 6; grade <= 16; ++grade)
-            designations.append(position + QString::number(grade));
-    standards = new QListWidget(this);
+        input->installEventFilter(this);
+    }
+    setFocusProxy(nominal);
+    standards = new GradeTable(11, int(d.positions.size()), details);
+    fieldLayout->addWidget(standards, 3, 0, 1, 2);
+    standards->setFrameShape(QFrame::NoFrame);
     standards->setObjectName("standardTolerance");
     standards->setAccessibleName("Стандартные отклонения");
-    standards->setStyleSheet("QListWidget { padding: 0; } QListWidget::item { padding: 0; }");
+    standards->setSizeAdjustPolicy(QAbstractScrollArea::AdjustToContents);
+    standards->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Expanding);
+    standards->setMouseTracking(true);
+    standards->viewport()->setAutoFillBackground(false);
     standards->setTabKeyNavigation(false);
+    standards->setShowGrid(false);
+    standards->setSelectionMode(QAbstractItemView::SingleSelection);
+    standards->setEditTriggers(QAbstractItemView::NoEditTriggers);
+    auto* columns = standards->horizontalHeader();
+    auto* grades = standards->verticalHeader();
+    columns->hide();
+    grades->hide();
+    columns->setSectionResizeMode(QHeaderView::Stretch);
+    grades->setSectionResizeMode(QHeaderView::Fixed);
+    const int rowHeight = standards->fontMetrics().height() + 6;
+    grades->setMinimumSectionSize(rowHeight);
+    grades->setDefaultSectionSize(rowHeight);
     standards->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    standards->setVerticalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-    standards->setFlow(QListView::TopToBottom);
-    standards->setWrapping(true);
-    standards->setResizeMode(QListView::Adjust);
-    standards->setMovement(QListView::Static);
-    standards->setGridSize({164, 40});
-    const int maxRows = parent ? std::max(1, (parent->height() - 150) / 40) : 12;
-    const int rowCount = std::min(maxRows, 11);
-    const int columns = (designations.size() + rowCount - 1) / rowCount;
-    standards->setFixedSize(columns * 164 + 2 * standards->frameWidth(), rowCount * 40 + 2 * standards->frameWidth());
+    standards->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     standards->setItemDelegate(new DeviationDelegate(standards));
-    for (const auto& name : designations)
+    for (int col = 0; col < standards->columnCount(); ++col)
+        for (int row = 0; row < standards->rowCount(); ++row)
+            standards->setItem(row, col, new QTableWidgetItem(d.positions[col] + QString::number(6 + row)));
+    auto* gradeTitle = new QLabel(tr("Квалитет"), details);
+    gradeTitle->setObjectName("gradeTitle");
+    fieldLayout->addWidget(gradeTitle, 2, 0, 1, 2);
+    connect(toleranceToggle, &QToolButton::toggled, this, [this](bool open)
     {
-        auto item = new QListWidgetItem(name, standards);
-        item->setData(Qt::UserRole, name);
-    }
-    layout->addWidget(new QLabel("Квалитет", this), 1, 0);
-    layout->addWidget(standards, 2, 0);
-    for (auto child : {static_cast<QWidget*>(standards), static_cast<QWidget*>(nominal), static_cast<QWidget*>(upper),
-                       static_cast<QWidget*>(lower)})
-        child->installEventFilter(this);
-    setTabOrder(nominal, upper);
+        if (!open)
+        {
+            details->hide();
+            return;
+        }
+        // Both grade columns stretch equally, including when a vertical scrollbar is visible.
+        int columnWidth = 0;
+        for (int col = 0; col < standards->columnCount(); ++col)
+            for (int row = 0; row < standards->rowCount(); ++row)
+            {
+                const auto* item = standards->item(row, col);
+                const auto sample = item->text() + "  " + item->data(Qt::UserRole + 3).toString();
+                columnWidth = std::max(columnWidth, standards->fontMetrics().horizontalAdvance(sample));
+            }
+        const int tableWidth = standards->columnCount() * (columnWidth + 2 * GradeInset + GradeGap + GradeTail);
+        const auto margins = details->layout()->contentsMargins();
+        const int scrollbar = standards->style()->pixelMetric(QStyle::PM_ScrollBarExtent, nullptr, standards);
+        details->openAt(toleranceToggle, std::max(244, tableWidth + margins.left() + margins.right() + scrollbar));
+        upper->setFocus(Qt::TabFocusReason);
+    });
+    connect(details, &DimensionFlyout::dismissed, this, [this] {
+        const QSignalBlocker block(toleranceToggle);
+        toleranceToggle->setChecked(false);
+    });
+    standards->installEventFilter(this);
+    setTabOrder(nominal, toleranceToggle);
     setTabOrder(upper, lower);
     setTabOrder(lower, standards);
-    connect(standards, &QListWidget::currentRowChanged, this, &DimensionPane::chooseStandard);
-    connect(standards, &QListWidget::itemClicked, this,
-            [this](QListWidgetItem* item) { chooseStandard(standards->row(item)); });
+    connect(standards, &QTableWidget::itemClicked, this, &DimensionPane::chooseStandard);
     connect(nominal, &QLineEdit::textEdited, this,
             [this](const QString& text) { Q_EMIT numberEdited(descriptor.nominal, text); });
     connect(lower, &QLineEdit::textEdited, this,
             [this](const QString& text) { Q_EMIT numberEdited(descriptor.lower, text); });
     connect(upper, &QLineEdit::textEdited, this,
             [this](const QString& text) { Q_EMIT numberEdited(descriptor.upper, text); });
-    connect(lower, &NumericEdit::leaveEditor, this, &DimensionPane::closeRequested);
-    connect(upper, &NumericEdit::leaveEditor, this, &DimensionPane::closeRequested);
+    for (auto* field : {lower, upper})
+    {
+        connect(field, &NumericEdit::editingCancelled, this, [this] {
+            if (!originalGrade.isEmpty() && originalGrade != currentGrade)
+                Q_EMIT designationEdited(descriptor.key, originalGrade);
+        });
+        connect(field, &NumericEdit::leaveEditor, this, [this] {
+            details->hide();
+            toleranceToggle->setFocus();
+        });
+    }
     connect(nominal, &NumericEdit::leaveEditor, this, &DimensionPane::closeRequested);
-    connect(nominal, &NumericEdit::navigate, this,
-            [this](int direction)
-            {
-                if (direction > 0)
-                    standards->setFocus();
-            });
-    connect(lower, &NumericEdit::navigate, this,
-            [this](int direction)
-            {
-                if (direction < 0)
-                    upper->setFocus();
-                else
-                    standards->setFocus();
-            });
-    connect(upper, &NumericEdit::navigate, this,
-            [this](int direction)
-            {
-                if (direction > 0)
-                    lower->setFocus();
-            });
     setParameters(p);
 }
-void DimensionPane::chooseStandard(int row)
+
+void DimensionPane::chooseStandard(QTableWidgetItem* item)
 {
-    if (row < 0 || row >= designations.size())
-        return;
-    if (standards->model()->index(row, 0).flags().testFlag(Qt::ItemIsEnabled))
-        Q_EMIT designationEdited(descriptor.key, designations[row]);
+    if (item && item->flags().testFlag(Qt::ItemIsEnabled))
+        Q_EMIT designationEdited(descriptor.key, item->text());
 }
 void DimensionPane::refreshGrades(const Parameters& p)
 {
     const QSignalBlocker block(standards);
     const auto designation = p.s(descriptor.designation);
-    for (int row = 0; row < designations.size(); ++row)
-    {
-        const auto name = designations[row];
-        auto item = standards->item(row);
-        try
+    currentGrade = designation;
+    QTableWidgetItem* selected = nullptr;
+    for (int col = 0; col < standards->columnCount(); ++col)
+        for (int row = 0; row < standards->rowCount(); ++row)
         {
-            const auto [lo, hi] = deviations(descriptor, p.n(descriptor.nominal), name);
-            item->setData(Qt::UserRole + 1, lo);
-            item->setData(Qt::UserRole + 2, hi);
-            item->setToolTip(toleranceText(lo, hi));
-            item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+            auto* item = standards->item(row, col);
+            const auto name = item->text();
+            if (name == designation)
+                selected = item;
+            try
+            {
+                const auto [lo, hi] = deviations(descriptor, p.n(descriptor.nominal), name);
+                item->setData(Qt::UserRole + 1, lo);
+                item->setData(Qt::UserRole + 2, hi);
+                item->setData(Qt::UserRole + 3, toleranceText(lo, hi, DeviationLayout::Range));
+                const auto limits = QString("%1\nВерхнее отклонение %2 мм\nНижнее отклонение %3 мм")
+                                        .arg(name, localized(hi), localized(lo));
+                item->setToolTip(limits);
+                item->setData(Qt::AccessibleTextRole, limits);
+                item->setFlags(Qt::ItemIsSelectable | Qt::ItemIsEnabled);
+            }
+            catch (const std::exception&)
+            {
+                item->setToolTip({});
+                item->setData(Qt::UserRole + 1, {});
+                item->setData(Qt::UserRole + 2, {});
+                item->setData(Qt::UserRole + 3, {});
+                item->setData(Qt::AccessibleTextRole, name);
+                item->setFlags(Qt::NoItemFlags);
+            }
         }
-        catch (const std::exception&)
-        {
-            item->setData(Qt::UserRole + 1, {});
-            item->setData(Qt::UserRole + 2, {});
-            item->setFlags(Qt::NoItemFlags);
-        }
-    }
-    const auto row = designations.indexOf(designation);
-    standards->setCurrentIndex(standards->model()->index(row, 0));
-    if (row < 0)
+    standards->setCurrentItem(selected);
+    if (!selected)
         standards->clearSelection();
 }
 void DimensionPane::setParameters(const Parameters& p)
@@ -207,60 +297,43 @@ void DimensionPane::setParameters(const Parameters& p)
 }
 bool DimensionPane::eventFilter(QObject* object, QEvent* e)
 {
+    if (object == standards && e->type() == QEvent::FontChange)
+    {
+        const int rowHeight = standards->fontMetrics().height() + 6;
+        standards->verticalHeader()->setMinimumSectionSize(rowHeight);
+        standards->verticalHeader()->setDefaultSectionSize(rowHeight);
+        standards->updateGeometry();
+        if (details->isVisible())
+            details->reposition();
+    }
+    if ((object == upper || object == lower) && e->type() == QEvent::FocusIn)
+        originalGrade = currentGrade;
     if (e->type() == QEvent::KeyPress)
     {
         const auto key = static_cast<QKeyEvent*>(e)->key();
-        auto input = qobject_cast<NumericEdit*>(object);
-        if (input && input->navigationMode() && static_cast<QKeyEvent*>(e)->modifiers() == Qt::NoModifier)
+        if (object == standards && (key == Qt::Key_Return || key == Qt::Key_Enter))
         {
-            if (key == Qt::Key_Left)
-            {
-                if (input == nominal)
-                    Q_EMIT closeRequested();
-                else
-                    nominal->setFocus();
-                return true;
-            }
-            if (key == Qt::Key_Right)
-            {
-                if (input == nominal)
-                    upper->setFocus();
-                return true;
-            }
-            if (key == Qt::Key_Down)
-            {
-                if (input == upper)
-                    lower->setFocus();
-                else
-                    standards->setFocus();
-                return true;
-            }
-            if (key == Qt::Key_Up)
-            {
-                if (input == lower)
-                    upper->setFocus();
-                return true;
-            }
-        }
-        if (object == standards && key == Qt::Key_Up &&
-            (standards->currentRow() < 0 || standards->visualItemRect(standards->currentItem()).top() <= 0))
-        {
-            if (standards->currentRow() < 0 || standards->visualItemRect(standards->currentItem()).left() < 164)
-                nominal->setFocus();
-            else
-                lower->setFocus();
+            chooseStandard(standards->currentItem());
             return true;
         }
-        if (object == standards &&
-            (key == Qt::Key_Escape || key == Qt::Key_Return || key == Qt::Key_Enter ||
-             (key == Qt::Key_Left &&
-              (standards->currentRow() < 0 || standards->visualItemRect(standards->currentItem()).left() < 164))))
+        if (key == Qt::Key_Escape && (object == standards || object == toleranceToggle))
         {
-            Q_EMIT closeRequested();
+            if (details->isVisible())
+            {
+                details->hide();
+                toleranceToggle->setFocus();
+            }
+            else
+                Q_EMIT closeRequested();
             return true;
         }
     }
     return QFrame::eventFilter(object, e);
+}
+void DimensionPane::focusField(NumericEdit* field)
+{
+    toleranceToggle->setChecked(field == upper || field == lower);
+    field->setFocus();
 }
 void DimensionPane::setDraftText(const QString& key, const QString& text)
 {

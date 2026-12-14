@@ -1,38 +1,83 @@
 #include "core/engine.h"
+#include "core/documentation.h"
+#include "core/card_additions.h"
+#include <QPlainTextEdit>
+#include "files/kit_location.h"
+#include "core/verifier.h"
+#include "files/projects.h"
+#include "test_word_xml.h"
+#include <QXmlStreamReader>
+#include <QtMath>
+#include <QRegularExpression>
+#include <QTextEdit>
 #include "core/geometry.h"
 #include "core/planning.h"
 #include "core/tolerances.h"
+#include "core/turning_profile.h"
 #include "desktop/dimension_pane.h"
 #include "desktop/drawing.h"
 #include "desktop/numeric_edit.h"
+#include "desktop/machining_tree.h"
+#include "desktop/profile_section.h"
+#include "desktop/profile_view.h"
+#include "desktop/section_dimensions.h"
+#include "desktop/tool_sketch.h"
 #include "desktop/theme.h"
 #include "desktop/window.h"
+#include "documentation_ui_cases.h"
+#include "generated_profile_cases.h"
+#include "files/part_file.h"
+#include "files/step_import.h"
 #include <QAbstractItemView>
 #include <QAbstractNativeEventFilter>
 #include <QApplication>
+#include <QBackingStore>
 #include <QCheckBox>
 #include <QClipboard>
+#include <QComboBox>
 #include <QContextMenuEvent>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QDoubleSpinBox>
+#include <QDragEnterEvent>
 #include <QFile>
+#include <QFileDialog>
+#include <QFontDatabase>
+#include <QFormLayout>
+#include <QHeaderView>
+#include <QHash>
+#include <QHelpEvent>
 #include <QInputMethodEvent>
 #include <QItemSelectionModel>
 #include <QJsonDocument>
+#include <QListWidget>
+#include <QTreeWidget>
+#include <QMatrix4x4>
 #include <QMenu>
 #include <QMessageBox>
 #include <QMimeData>
 #include <QPainter>
 #include <QPainterPath>
+#include <QProcess>
+#include <QProcessEnvironment>
+#include <QProgressDialog>
+#include <QScopeGuard>
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
 #include <QSettings>
-#include <QStyleFactory>
+#include <QStandardPaths>
+#include <QSpinBox>
+#include <QStyleOptionSpinBox>
 #include <QStyleHints>
+#include <QTableWidget>
 #include <QTemporaryDir>
+#include <QTextBlock>
+#include <QToolTip>
 #include <QWindow>
+#include <QVBoxLayout>
 #include <QtTest>
+#include <cmath>
 #ifdef Q_OS_WIN
 #include <windows.h>
 #endif
@@ -68,24 +113,87 @@ class UiTests final : public QObject
   private:
     QString output;
     TestMouseIsolation mouseIsolation;
+    static int toolRow(QTableWidget* table, const QString& id)
+    {
+        for (int i = 0; i < table->rowCount(); ++i)
+            if (table->item(i, 0)->data(Qt::UserRole).toString() == id)
+                return i;
+        return -1;
+    }
+    static QString selectedToolId(QTableWidget* table)
+    {
+        auto* item = table->item(table->currentRow(), 0);
+        return item ? item->data(Qt::UserRole).toString() : QString{};
+    }
+    static bool hasAccentTint(const QColor& color, const QColor& accent)
+    {
+        const int difference = color.red() - color.blue();
+        return std::abs(difference) > 20 && (difference > 0) == (accent.red() > accent.blue()) &&
+               color.green() >= std::min(color.red(), color.blue()) && color.green() <= std::max(color.red(), color.blue());
+    }
+    static int highlightedSurfacePixels(pf::ui::Part3D* model)
+    {
+        const auto image = model->grabFramebuffer();
+        const auto axes = model->axisImage();
+        const int offset = image.height() - axes.height();
+        int pixels = 0;
+        const auto accent = pf::ui::accentColor();
+        for (int y = 0; y < image.height(); y += 2)
+            for (int x = 0; x < image.width(); x += 2)
+            {
+                // Exclude only the actual overlay, including when a surface lies behind it.
+                if (y >= offset && x < axes.width() && qAlpha(axes.pixel(x, y - offset)))
+                    continue;
+                const auto rgb = image.pixelColor(x, y);
+                pixels += hasAccentTint(rgb, accent);
+            }
+        return pixels;
+    }
+    static int markedPixelsIn(const QImage& image, const QRectF& rect, int maxDistance = 24)
+    {
+        const auto dpr = image.devicePixelRatio();
+        const auto pixels = QRectF(rect.topLeft() * dpr, rect.size() * dpr).toAlignedRect().intersected(image.rect());
+        const auto accent = pf::ui::accentColor();
+        int matches = 0;
+        // Black and white text also has coloured ClearType fringes on Windows.
+        for (int y = pixels.top(); y <= pixels.bottom(); ++y)
+            for (int x = pixels.left(); x <= pixels.right(); ++x)
+            {
+                const auto color = image.pixelColor(x, y);
+                matches += std::abs(color.red() - accent.red()) + std::abs(color.green() - accent.green()) +
+                               std::abs(color.blue() - accent.blue()) <= maxDistance;
+            }
+        return matches;
+    }
     pf::ui::NumericEdit* nominalEditor(pf::ui::Window& window, const QString& key = "length")
     {
-        if (!window.part->dimensionPane || window.part->dimensionPane->nominal->objectName() != "parameter_" + key)
+        if (!window.part->dimensionPane() || window.part->dimensionPane()->nominal->objectName() != "parameter_" + key)
             window.part->openDimension(key);
-        return window.part->dimensionPane->nominal;
+        return window.part->dimensionPane()->nominal;
     }
-    bool showActive(pf::ui::Window& window)
+    bool showActive(pf::ui::Window& window, bool useSleeve = true)
     {
         const auto screens = QGuiApplication::screens();
-        const auto screen = screens[std::min(1, int(screens.size()) - 1)];
+        const auto* primary = QGuiApplication::primaryScreen();
+        const auto rightDell = std::find_if(screens.cbegin(), screens.cend(), [primary](const QScreen* display)
+        {
+            return display != primary && display->geometry().center().x() > primary->geometry().center().x() &&
+                   display->model().contains(QStringLiteral("Dell"), Qt::CaseInsensitive);
+        });
+        const auto screen = rightDell != screens.cend() ? *rightDell : screens[std::min(1, int(screens.size()) - 1)];
         const auto available = screen->availableGeometry();
         window.winId();
         window.windowHandle()->setScreen(screen);
-        window.setMinimumSize(std::min(940, available.width() - 30), std::min(600, available.height() - 40));
         window.resize(std::min(1280, available.width() - 40), std::min(820, available.height() - 60));
         window.move(available.topLeft() + QPoint(15, 15));
         window.setAttribute(Qt::WA_ShowWithoutActivating);
         window.show();
+        if (useSleeve && window.findChild<QWidget*>("startPage")->isVisible())
+        {
+            pf::Parameters fixture;
+            fixture.set("autoStock", true);
+            window.setParameters(fixture, false);
+        }
         if (!QTest::qWaitForWindowExposed(&window))
             return false;
         // Exercise Qt focus without taking the foreground from the user's first screen.
@@ -97,18 +205,196 @@ class UiTests final : public QObject
         window.part->canvas->repaint();
         return true;
     }
-    void chooseStandard(pf::ui::DimensionPane* pane, const QString& designation)
+    static bool atNavigationSection(const pf::ui::Window& window, int page, int section)
     {
-        QVERIFY(pane->standards->isVisible());
-        for (int index = 0; index < pane->standards->count(); ++index)
-            if (pane->standards->item(index)->data(Qt::UserRole).toString() == designation)
+        const auto* child = page == 2 ? window.pageButtons[page]
+                                      : window.findChild<QToolButton*>(QString("section_%1_%2").arg(page).arg(section));
+        if (page == 2 && window.inspection->setupIndex() != section)
+            return false;
+        if (!child)
+            return false;
+        const auto* expected = child->isVisible() ? child : window.pageButtons[page];
+        int marked = 0;
+        for (auto* item : window.findChildren<QToolButton*>())
+            if (item->isVisible() && item->property("currentLocation").toBool())
+                ++marked;
+        return marked == 1 && expected->isVisible() && expected->property("currentLocation").toBool();
+    }
+    static void clickBranch(pf::ui::InspectionView* view, int setup, int row = -1,
+                            Qt::KeyboardModifiers modifiers = Qt::NoModifier)
+    {
+        auto* tree = view->manager;
+        auto* node = tree->topLevelItem(setup);
+        QVERIFY(node && tree->isVisible());
+        if (row >= 0)
+        {
+            node->setExpanded(true);
+            node = node->child(row);
+            QVERIFY(node);
+        }
+        tree->scrollToItem(node);
+        const auto target = tree->visualItemRect(node).intersected(tree->viewport()->rect());
+        QVERIFY(!target.isEmpty());
+        QCOMPARE(tree->itemAt(target.center()), node);
+        QTest::mouseClick(tree->viewport(), Qt::LeftButton, modifiers, target.center());
+    }
+    static void createForCut(QComboBox* picker)
+    {
+        QVERIFY(picker->isVisible() && picker->isEnabled());
+        QTest::mouseClick(picker, Qt::LeftButton, Qt::NoModifier, QPoint(picker->width() - 9, picker->height() / 2));
+        auto* menu = picker->findChild<QMenu*>("cutToolMenu");
+        QTRY_VERIFY(menu && menu->isVisible());
+        QVERIFY(QTest::qWaitForWindowExposed(menu));
+        auto* add = menu->findChild<QAction*>("catalogForCut");
+        QVERIFY(add && add->isEnabled() && !menu->actionGeometry(add).isEmpty());
+        const auto button = menu->actionGeometry(add).center();
+        QTest::mouseMove(menu, button);
+        QCOMPARE(menu->actionAt(button), add);
+        QSignalSpy opened(add, &QAction::triggered);
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, button);
+        QTRY_COMPARE(opened.count(), 1);
+        auto* catalog = picker->window()->findChild<QTableWidget*>("standardToolLibrary");
+        auto* apply = picker->window()->findChild<QPushButton*>("addStandardTool");
+        QTRY_VERIFY(catalog && catalog->isVisible() && apply && apply->isVisible());
+        for (int i = 0; i < catalog->rowCount(); ++i)
+        {
+            if (catalog->isRowHidden(i))
+                continue;
+            catalog->setCurrentCell(i, 0);
+            if (apply->isEnabled())
+                break;
+        }
+        QVERIFY(apply->isEnabled());
+        QTest::mouseClick(apply, Qt::LeftButton);
+    }
+
+    static void withSpareTool(pf::ui::Window& w)
+    {
+        auto p = w.parameters();
+        auto profile = pf::profileOf(p);
+        QVERIFY(!profile.tool("finish"));
+        profile.tools.append({"finish", "Наружный чистовой резец", false, 3, 1, 0, 0, .4});
+        p.set("turning", profile.json());
+        w.setParameters(p);
+    }
+
+    static void pickForSurface(pf::ui::Window& w, const QString& tool, const QString& surface)
+    {
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* list = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+        tech->findChild<QAbstractButton*>("allTools")->click();
+        const int row = toolRow(list, tool);
+        QVERIFY(row >= 0);
+        list->setCurrentCell(row, 0);
+        int target = 0;
+        while (target < uses->rowCount() && uses->item(target, 0)->data(Qt::UserRole).toString() != surface)
+            ++target;
+        QVERIFY(target < uses->rowCount());
+        uses->scrollToItem(uses->item(target, 1));
+        Q_EMIT uses->customContextMenuRequested(uses->visualItemRect(uses->item(target, 1)).center());
+        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        QVERIFY(menu);
+        auto* action = menu->findChild<QAction*>("pickForSurface");
+        QVERIFY(action && action->isEnabled());
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
+        QTRY_VERIFY(tech->findChild<QTableWidget*>("standardToolLibrary")->isVisible());
+    }
+
+    template <class Check>
+    static void withLibrarySettings(pf::ui::Window& w, Check check)
+    {
+        auto* menu = w.findChild<QMenu*>("settingsMenu");
+        auto* action = menu ? menu->findChild<QAction*>("manageToolLibrary") : nullptr;
+        QVERIFY(action && action->isEnabled());
+        bool opened = false;
+        QTimer::singleShot(0, &w, [&]
+        {
+            auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+            QVERIFY(dialog);
+            const auto close = qScopeGuard([dialog] { dialog->close(); });
+            QCOMPARE(dialog->objectName(), "toolLibrarySettings");
+            opened = true;
+            check(dialog);
+        });
+        action->trigger();
+        QVERIFY(opened);
+    }
+
+    static void importLibraryTool(QDialog* settings, const QString& name)
+    {
+        auto* button = settings->findChild<QPushButton*>("importProjectTool");
+        QVERIFY(button && button->menu());
+        auto* menu = button->menu();
+        menu->popup(button->mapToGlobal(QPoint(0, button->height())));
+        QTRY_VERIFY(menu->isVisible());
+        for (auto* item : menu->actions())
+            if (item->text().endsWith(name))
             {
-                pane->standards->scrollToItem(pane->standards->item(index));
-                QTest::mouseClick(pane->standards->viewport(), Qt::LeftButton, Qt::NoModifier,
-                                  pane->standards->visualItemRect(pane->standards->item(index)).center());
+                QVERIFY(item->isEnabled());
+                QTimer::singleShot(0, settings, [&]
+                {
+                    auto* editor = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                    QVERIFY(editor && editor != settings);
+                    const auto close = qScopeGuard([editor] { if (editor->isVisible()) editor->reject(); });
+                    auto* save = editor->findChild<QPushButton*>("saveCatalogTool");
+                    QVERIFY(save && save->isEnabled());
+                    QCOMPARE(editor->findChild<QLineEdit*>("catalogName")->text(), name);
+                    save->click();
+                });
+                menu->close();
+                item->trigger();
                 return;
             }
-        QFAIL("Standard not found");
+        menu->close();
+        QFAIL("Project tool missing in settings");
+    }
+
+    static void copyCatalogType(QWidget* pane, int kind)
+    {
+        auto* add = pane->findChild<QToolButton*>("standardTools");
+        auto* catalog = pane->findChild<QTableWidget*>("standardToolLibrary");
+        auto* filter = pane->findChild<QComboBox*>("standardToolFilter");
+        auto* copy = pane->findChild<QPushButton*>("addStandardTool");
+        QVERIFY(add && add->isVisible() && !add->menu() && filter && catalog && copy);
+        QTest::mouseClick(add, Qt::LeftButton);
+        QTRY_VERIFY(catalog->isVisible());
+        filter->setCurrentIndex(kind + 1);
+        QVERIFY(catalog->currentRow() >= 0 && copy->isEnabled());
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QTRY_VERIFY(!catalog->isVisible());
+    }
+    void showDimensions(pf::ui::Window& window)
+    {
+        auto* button = window.findChild<QToolButton*>("section_0_0");
+        if (button && !button->isVisible() && window.pageButtons[0]->isVisible())
+        {
+            auto* heading = window.pageButtons[0];
+            QTest::mouseClick(heading, Qt::LeftButton, Qt::NoModifier, QPoint(10, heading->height() / 2));
+        }
+        QVERIFY(button && button->isVisible());
+        if (!button->isChecked())
+            QTest::mouseClick(button, Qt::LeftButton);
+        QVERIFY(button->isChecked());
+    }
+    void showGrades(pf::ui::DimensionPane* pane)
+    {
+        if (pane->toleranceToggle->isVisible() && !pane->toleranceToggle->isChecked())
+            QTest::mouseClick(pane->toleranceToggle, Qt::LeftButton);
+        QApplication::processEvents();
+        QVERIFY(pane->standards->isVisible());
+    }
+    void chooseStandard(pf::ui::DimensionPane* pane, const QString& designation)
+    {
+        showGrades(pane);
+        QVERIFY(pane->standards->isVisible());
+        const auto matches = pane->standards->findItems(designation, Qt::MatchExactly);
+        QCOMPARE(matches.size(), 1);
+        auto* item = matches.first();
+        pane->standards->scrollToItem(item);
+        QTest::mouseClick(pane->standards->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          pane->standards->visualItemRect(item).center());
     }
     void chooseFromList(pf::ui::ChoiceList* choice, int index)
     {
@@ -125,7 +411,12 @@ class UiTests final : public QObject
         const auto popup = choice->view()->window();
         QVERIFY(popup->geometry().top() >= choice->mapToGlobal(QPoint(0, choice->height())).y() ||
                 popup->geometry().bottom() <= choice->mapToGlobal(QPoint()).y());
-        QVERIFY(choice->screen()->availableGeometry().contains(popup->geometry()));
+        const auto available = choice->screen()->availableGeometry();
+        QVERIFY2(available.contains(popup->geometry()),
+                 qPrintable(QString("Screen %1, popup %2, choice %3, DPR %4")
+                                .arg(QDebug::toString(available), QDebug::toString(popup->geometry()),
+                                     QDebug::toString(QRect(choice->mapToGlobal(QPoint()), choice->size())))
+                                .arg(choice->devicePixelRatioF())));
         const auto item = choice->model()->index(index, 0);
         choice->view()->scrollTo(item);
         const auto point = choice->view()->viewport()->mapTo(popup, choice->view()->visualRect(item).center());
@@ -136,7 +427,45 @@ class UiTests final : public QObject
         QCOMPARE(choice->currentIndex(), index);
         QTRY_VERIFY(guard && guard->window()->isActiveWindow());
     }
-    void screenshot(pf::ui::Window& w, const QString& name)
+    static QImage renderedArea(const QWidget* widget, const QRect& area)
+    {
+        auto* window = widget->window();
+        return window->grab(QRect(widget->mapTo(window, area.topLeft()), area.size())).toImage();
+    }
+    static void verifySheetCenter(QWidget& canvas, int zDirection = 1)
+    {
+        auto image = canvas.grab().toImage().convertToFormat(QImage::Format_RGB32);
+        const auto background = image.pixelColor(0, 0);
+        // The fixed axes are a viewport legend; measure the drawing with all its dimensions and leaders.
+        QPainter painter(&image);
+        painter.setFont(canvas.font());
+        const auto axes = pf::ui::drawCoordinateAxes(painter, canvas.size(), zDirection);
+        painter.fillRect(axes.adjusted(-2, -2, 2, 2), background);
+        painter.end();
+        int first = image.height(), last = -1;
+        const int paper = qGray(background.rgb());
+        for (int y = 0; y < image.height(); ++y)
+        {
+            const auto* row = reinterpret_cast<const QRgb*>(image.constScanLine(y));
+            if (std::any_of(row, row + image.width(), [paper](QRgb pixel) { return std::abs(qGray(pixel) - paper) > 24; }))
+            {
+                first = std::min(first, y);
+                last = y;
+            }
+        }
+        QVERIFY(first < last);
+        const auto area = pf::ui::dimensionSheetArea(canvas.size(), 1, canvas.fontMetrics(), zDirection,
+                                                      canvas.contentsMargins().top());
+        QVERIFY(area.top() >= canvas.contentsMargins().top() + pf::ui::DimensionTextGap);
+        QVERIFY(canvas.height() - area.bottom() >= pf::ui::SidebarBandHeight + pf::ui::DimensionTextGap);
+        const double above = first / image.devicePixelRatio() - area.top();
+        const double below = area.bottom() - (last + 1) / image.devicePixelRatio();
+        const auto gaps = QString("%1 %2x%3: clearances above %4, below %5")
+                              .arg(canvas.objectName()).arg(canvas.width()).arg(canvas.height()).arg(above).arg(below);
+        QVERIFY2(above >= -1 && below >= -1, qPrintable(gaps));
+        QVERIFY2(std::abs(above - below) <= 8, qPrintable(gaps));
+    }
+    void screenshot(QWidget& w, const QString& name)
     {
         QApplication::processEvents();
         if (!output.isEmpty())
@@ -145,7 +474,4002 @@ class UiTests final : public QObject
             QVERIFY(w.grab().save(QDir(output).filePath(name + ".png")));
         }
     }
+    void prepareImported(pf::ui::Window& w, const QString& path)
+    {
+        QVERIFY(!w.findChild<QWidget*>("partPreparation"));
+        QVERIFY(atNavigationSection(w, 0, 0));
+        QVERIFY(w.saveProject(path));
+        QVERIFY(w.exportButton->isEnabled());
+        QTRY_VERIFY(w.isReady());
+    }
+    pf::ui::DimensionPane* profileEditor(pf::ui::Window& w, const QString& key)
+    {
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* panel = part->dimensionPanel();
+        showDimensions(w);
+        panel->closeEditor(false);
+        auto* row = panel->row(key);
+        if (!row)
+            return nullptr;
+        panel->focusRow(row);
+        row->dimensionValue->click();
+        return panel->editor();
+    }
   private Q_SLOTS:
+    void managerIdentifiesHolder()
+    {
+        auto parameters = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto profile = pf::profileOf(parameters);
+        for (auto& tool : profile.tools)
+            tool.name = QString("Оснастка %1").arg(tool.number);
+        parameters.set("turning", profile.json());
+        for (const auto* controller : {"axioma", "sinumerik840dsl"})
+        {
+            parameters.set("controller", controller);
+            const auto result = pf::generate(parameters);
+            QVERIFY(result.ok());
+            pf::ui::InspectionView view;
+            view.resize(520, 480);
+            view.show();
+            view.setProject(*result.project);
+            QVERIFY(!view.findChild<QLabel*>("ncSelectionSummary"));
+            QTRY_VERIFY(view.trajectory->isVisible());
+            for (int setup = 0; setup < result.project->programs.size(); ++setup)
+            {
+                view.setSetup(setup);
+                QApplication::processEvents();
+                view.trajectory->grab();
+                const auto origin = [&] { return view.trajectory->mapTo(&view, view.trajectory->projectPoint(0, 0)); };
+                const auto initial = origin();
+                const auto& transitions = result.project->programs[setup].transitions;
+                auto* operation = view.manager->topLevelItem(setup);
+                QCOMPARE(operation->childCount(), transitions.size());
+                for (int row = 0; row < transitions.size(); ++row)
+                {
+                    const auto& t = transitions[row];
+                    const auto number = t.tool + " D" + QString::number(t.corrector);
+                    const auto full = number + " — " + t.toolName;
+                    QCOMPARE(operation->child(row)->child(0)->text(0), number + "  " + t.toolName);
+                    clickBranch(&view, setup, row);
+                    QVERIFY(view.code->accessibleDescription().contains(full));
+                    if (!t.blocks.isEmpty())
+                    {
+                        view.selectSurface(result.project->programs[setup].setupId, t.surface, t.blocks.first());
+                        QApplication::processEvents();
+                        QVERIFY(view.code->accessibleDescription().startsWith("N" + QString::number(t.blocks.first())));
+                        QVERIFY(view.code->accessibleDescription().endsWith(" мин"));
+                        QCOMPARE(origin(), initial);
+                    }
+                }
+                view.clearSelection();
+                QApplication::processEvents();
+                QVERIFY(view.code->accessibleDescription().isEmpty());
+                QCOMPARE(origin(), initial);
+            }
+        }
+    }
+
+    void profileEditingAndRepeatOrder()
+    {
+        QTemporaryDir dir;
+        QVERIFY(dir.isValid());
+        const auto firstRun = qEnvironmentVariable("PARAMFORGE_STEP_RESTART_TEST");
+        const QDir shared(firstRun.isEmpty() ? dir.path() : firstRun);
+        const auto work = output.isEmpty() ? shared.path() : QDir(output).filePath("step-orders");
+        QVERIFY(QDir().mkpath(work));
+        const auto source = shared.filePath("Вал.step"), json = QDir(work).filePath("Вал 107.pfpart");
+        auto exportBoth = [&](pf::ui::Window& w, const QString& job)
+        {
+            for (const auto& controller : {QString("axioma"), QString("sinumerik840dsl")})
+            {
+                w.setController(controller);
+                QVERIFY(w.exportTo(QDir(work).filePath(job + "/" + (controller == "axioma" ? "AxiOMA" : "SINUMERIK"))));
+            }
+        };
+        if (!firstRun.isEmpty())
+        {
+            pf::ui::Window w;
+            QVERIFY(showActive(w));
+            QVERIFY(w.openProject(source));
+            withSpareTool(w);
+            prepareImported(w, json);
+            auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+            QVERIFY(part && part->isVisible());
+            auto* view = part->findChild<pf::ui::ProfileSection*>();
+            QTest::mouseClick(view, Qt::LeftButton, Qt::NoModifier, view->projectPoint(-49, 12).toPoint());
+            auto* pane = profileEditor(w, "od2/length");
+            QVERIFY(pane);
+            chooseStandard(pane, "IT8");
+            screenshot(w, "step-shaft-tolerance");
+            pane = profileEditor(w, "od2/diameter");
+            QVERIFY(pane);
+            QCOMPARE(pane->nominal->text(), QString("52"));
+            pane->focusField(pane->lower);
+            const auto prior = pf::profileOf(w.parameters()).outer[1].diameter.lower;
+            QTest::keyClick(pane->lower, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(pane->lower, "-0,04");
+            QCOMPARE(pf::profileOf(w.parameters()).outer[1].diameter.lower, -.04);
+            QTest::keyClick(pane->lower, Qt::Key_Escape);
+            QCOMPARE(pf::profileOf(w.parameters()).outer[1].diameter.lower, prior);
+            pane->focusField(pane->lower);
+            pane->lower->selectAll();
+            QTest::keyClicks(pane->lower, "-0,04");
+            QTest::keyClick(pane->lower, Qt::Key_Return);
+            QCOMPARE(pf::profileOf(w.parameters()).outer[1].diameter.lower, -.04);
+            w.selectMachiningSection(3);
+            auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+            tech->selectCut("od2");
+            auto* tool = tech->findChild<QComboBox*>("profileCutTool");
+            tool->setCurrentIndex(tool->findData("finish"));
+            tech->findChild<QDoubleSpinBox*>("profileFeed")->setValue(.18);
+            auto* route = tech->findChild<QListWidget*>("profileSurfaces");
+            const int pos = route->currentRow();
+            QVERIFY(pos > 0 && !route->currentItem()->flags().testFlag(Qt::ItemIsDragEnabled));
+            auto dragAbove = [&](int from, int to)
+            {
+                const auto source = route->visualItemRect(route->item(from)).center();
+                const auto target = route->visualItemRect(route->item(to));
+                const QPoint drop(target.center().x(), target.top() + 1);
+                QTest::mousePress(route->viewport(), Qt::LeftButton, Qt::NoModifier, source);
+                QTest::mouseMove(route->viewport(), drop);
+                QTest::mouseRelease(route->viewport(), Qt::LeftButton, Qt::NoModifier, drop);
+            };
+            const auto reordered = pf::profileOf(w.parameters()).json();
+            dragAbove(pos, pos - 1);
+            QCOMPARE(pf::profileOf(w.parameters()).json(), reordered);
+            dragAbove(pos - 1, 0);
+            QCOMPARE(pf::profileOf(w.parameters()).json(), reordered);
+            QTest::keyClick(route, Qt::Key_Down, Qt::AltModifier);
+            QCOMPARE(pf::profileOf(w.parameters()).json(), reordered);
+            w.setController("sinumerik840dsl");
+            QTRY_VERIFY(w.isReady());
+            QVERIFY(w.saveProject(json));
+            exportBoth(w, "Вал 107");
+            screenshot(w, "step-technology");
+            w.selectPage(0);
+            screenshot(w, "step-shaft");
+            part->findChild<QToolButton*>("profileview3D")->click();
+            QTest::qWait(100);
+            auto* gl = part->findChild<pf::ui::Part3D*>("profile3D");
+            QVERIFY(gl && gl->isVisible());
+            const auto viewBeforeClick = gl->grabFramebuffer();
+            QVERIFY(!viewBeforeClick.isNull());
+            QTest::mouseClick(gl, Qt::LeftButton, Qt::NoModifier, gl->rect().center());
+            QCOMPARE(gl->grabFramebuffer(), viewBeforeClick);
+            screenshot(w, "step-shaft-3d");
+            return;
+        }
+        QVERIFY(QFile::copy(QFINDTESTDATA("data/step/three-land-shaft.step"), source));
+        // Close the creating process before moving its STEP and opening the saved order.
+        QProcess creator;
+        auto environment = QProcessEnvironment::systemEnvironment();
+        environment.insert("PARAMFORGE_STEP_RESTART_TEST", shared.absolutePath());
+        creator.setProcessEnvironment(environment);
+        creator.setProcessChannelMode(QProcess::MergedChannels);
+        creator.start(QCoreApplication::applicationFilePath(), {QString::fromLatin1(QTest::currentTestFunction())});
+        QVERIFY2(creator.waitForFinished(45000), qPrintable(creator.errorString()));
+        const auto firstRunLog = creator.readAllStandardOutput();
+        QVERIFY2(creator.exitStatus() == QProcess::NormalExit && creator.exitCode() == 0, firstRunLog.constData());
+        QVERIFY(QFile::rename(source, shared.filePath("перенесён.step")));
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(json));
+        QTRY_VERIFY(w.isReady());
+        auto* pane = profileEditor(w, "od2/length");
+        QVERIFY(pane);
+        pane->nominal->setFocus();
+        QTest::keyClick(pane->nominal, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClicks(pane->nominal, "56");
+        const auto withOldGrade = pf::profileOf(w.parameters());
+        QCOMPARE(withOldGrade.outer[1].length.lower, -.023);
+        chooseStandard(pane, "IT7");
+        QTRY_VERIFY(w.isReady());
+        const auto changed = pf::profileOf(w.parameters());
+        QCOMPARE(changed.outer[1].length.upper, .015);
+        QCOMPARE(changed.outer[1].diameter.lower, -.04);
+        const auto adjusted = std::find_if(changed.cuts.begin(), changed.cuts.end(),
+            [](const auto& cut) { return cut.surface == "od2"; });
+        QVERIFY(adjusted != changed.cuts.end());
+        QCOMPARE(adjusted->tool, QString("finish"));
+        QCOMPARE(adjusted->feed, .18);
+        QCOMPARE(changed.total(), 128.);
+        QVERIFY(w.saveProject(QDir(work).filePath("Вал 128.pfpart")));
+        QCOMPARE(pf::profileOf(pf::readPartFile(json).parameters).total(), 107.);
+        exportBoth(w, "Вал 128");
+        w.selectPage(1);
+        screenshot(w, "step-repeat-nc");
+        QVERIFY(!w.openProject(QFINDTESTDATA("data/step/cross-drilled-shaft.step")));
+        QVERIFY(!w.isReady());
+        QVERIFY(!w.exportButton->isEnabled());
+        QVERIFY(!w.exportTo(dir.path()));
+        QVERIFY(!w.saveProject(dir.filePath("отклонённая модель.json")));
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 128.);
+        const auto sleeve = shared.filePath("Втулка.step");
+        QVERIFY(QFile::copy(QFINDTESTDATA("data/step/stepped-sleeve.step"), sleeve));
+        QVERIFY(w.openProject(sleeve));
+        prepareImported(w, QDir(work).filePath("Втулка.pfpart"));
+        QVERIFY(w.exportButton->isEnabled());
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(w.saveProject(QDir(work).filePath("Втулка.json")));
+        exportBoth(w, "Втулка");
+        w.selectPage(0);
+        auto* sleeveView = w.findChild<pf::ui::ProfileView*>("profilePart");
+        QVERIFY(sleeveView);
+        auto* drawing = sleeveView->findChild<pf::ui::ProfileSection*>();
+        QVERIFY(drawing);
+        drawing->repaint();
+        const auto sleeveProfile = pf::profileOf(w.parameters());
+        QVector<QRectF> onAxis;
+        for (const auto* chain : {&sleeveProfile.outer, &sleeveProfile.inner})
+            for (const auto& land : *chain)
+            {
+                const auto box = drawing->dimensionBounds(land.id, true);
+                QVERIFY2(!box.isEmpty(), qPrintable(land.id));
+                QCOMPARE(box.center().y(), drawing->projectPoint(0, 0).y());
+                for (const auto& other : onAxis)
+                    QVERIFY(!other.intersects(box));
+                onAxis.append(box);
+            }
+        screenshot(w, "step-sleeve");
+        QVERIFY(w.openProject(QFINDTESTDATA("data/v3.0.1-sleeve.json")));
+        QTRY_VERIFY(w.isReady());
+        // The engine version contributes to the ID. Recalculate imported 3.0.1 data once, then keep the new ID.
+        QCOMPARE(w.parameters().n("length"), 116.);
+        QCOMPARE(w.parameters().n("flangeDiameter"), 120.);
+        QCOMPARE(w.parameters().n("boreDiameter"), 47.3);
+        const auto migratedId = w.currentProject()->id;
+        QVERIFY(migratedId.startsWith("V-") && migratedId != "V-0EC58D4821452622");
+        const auto migratedPath = QDir(work).filePath("Втулка после переноса.pfpart");
+        QVERIFY(w.saveProject(migratedPath));
+        QVERIFY(w.openProject(migratedPath));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.currentProject()->id, migratedId);
+        exportBoth(w, "Втулка 3.0.1");
+    }
+    void groovedRollerInteraction()
+    {
+        QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto step = QFINDTESTDATA("data/step/grooved-roller.step");
+        const QDir work(output.isEmpty() ? folder.path() : QDir(output).filePath("step-orders"));
+        QVERIFY(QDir().mkpath(work.path()));
+        const auto base = work.filePath("Ролик 70.pfpart");
+        QVERIFY(w.openProject(step));
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* sizes = part->dimensionPanel();
+        QVERIFY(sizes);
+        showDimensions(w);
+        screenshot(w, "roller-1-profile");
+        auto* firstDiameter = sizes->row(pf::profileOf(w.parameters()).outer.first().id + "/diameter");
+        QVERIFY(firstDiameter);
+        firstDiameter->setFocus();
+        QTest::keyClick(firstDiameter->dimensionValue, Qt::Key_F2);
+        auto* firstName = firstDiameter->findChild<QLineEdit*>("surfaceNameEdit");
+        QVERIFY(firstName && firstName->hasFocus());
+        firstName->setText("Опорная шейка");
+        QTest::keyClick(firstName, Qt::Key_Return);
+        w.selectMachiningSection(1);
+        screenshot(w, "roller-2-stock");
+        w.selectMachiningSection(3);
+        screenshot(w, "roller-3-route");
+        QVERIFY(w.saveProject(base));
+        w.selectPage(0);
+        showDimensions(w);
+        QTRY_VERIFY(w.isReady());
+        QFile source(step);
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        const auto persisted = pf::readPartFile(base);
+        QCOMPARE(persisted.sourceStep, source.readAll());
+        QCOMPARE(pf::profileOf(persisted.parameters).outer.first().name, QString("Опорная шейка"));
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        auto profile = pf::profileOf(w.parameters());
+        const auto id = profile.outer[1].id;
+        const auto [start, end] = profile.span(id);
+        section->repaint();
+        auto* grooveDiameter = sizes->row(id + "/diameter");
+        auto* grooveLength = sizes->row(id + "/length");
+        QVERIFY(grooveDiameter && grooveLength);
+        QCOMPARE(grooveDiameter->dimensionValue->text(), QString("60"));
+        QCOMPARE(grooveLength->dimensionValue->text(), QString("6"));
+        for (const auto& theme : {"light", "dark"})
+        {
+            pf::ui::applyTheme(theme);
+            section->repaint();
+            const auto drawing = section->grab().toImage();
+            QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier,
+                              section->projectPoint(-start - .2 * (end - start), -15).toPoint());
+            QCOMPARE(section->grab().toImage(), drawing);
+            QVERIFY(!sizes->editingRow());
+            for (auto* row : {grooveDiameter, grooveLength})
+                QVERIFY(!row->dimensionValue->isChecked());
+            screenshot(w, QString("roller-") + theme);
+            part->findChild<QToolButton*>("profileview3D")->click();
+            QApplication::processEvents();
+            screenshot(w, QString("roller-3d-") + theme);
+            part->findChild<QToolButton*>("profileview2D")->click();
+            section->repaint();
+            QVERIFY(!section->dimensionBounds(id, false).isEmpty());
+        }
+        pf::ui::applyTheme("light");
+        auto* rename = grooveDiameter->findChild<QAction*>("renameSurface");
+        QVERIFY(rename && rename->shortcut() == QKeySequence(Qt::Key_F2));
+        QCOMPARE(rename->text(), QString("Переименовать участок"));
+        QVERIFY(!rename->isShortcutVisibleInContextMenu());
+        QTest::mouseClick(grooveDiameter->dimensionValue, Qt::LeftButton);
+        QVERIFY(sizes->editor());
+        QVERIFY(grooveDiameter->dimensionValue->isChecked());
+        QVERIFY(!grooveLength->dimensionValue->isChecked());
+        QTest::keyClick(sizes->editor()->nominal, Qt::Key_F2);
+        auto* entry = qobject_cast<QLineEdit*>(QApplication::focusWidget());
+        QVERIFY(entry && grooveDiameter->isAncestorOf(entry) && !sizes->editor());
+        entry->setText("Черновик");
+        QTest::keyClick(entry, Qt::Key_Escape);
+        QVERIFY(pf::profileOf(w.parameters()).outer[1].name.isEmpty());
+        sizes->focusRow(grooveDiameter, Qt::ShortcutFocusReason);
+        const QPoint labelPoint(grooveDiameter->dimensionValue->x() / 2, grooveDiameter->height() / 2);
+        const auto anchor = grooveDiameter->mapTo(&w, labelPoint);
+        const auto globalAnchor = w.mapToGlobal(anchor);
+        QCOMPARE(w.childAt(anchor), grooveDiameter);
+        QTest::mouseMove(w.windowHandle(), anchor);
+        QSignalSpy renameTriggered(rename, &QAction::triggered);
+        QTimer selectFromMenu;
+        connect(&selectFromMenu, &QTimer::timeout, &w, [&]
+        {
+            auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+            if (!menu || !menu->isVisible())
+                return;
+            selectFromMenu.stop();
+            const auto dismiss = qScopeGuard([menu] { menu->close(); });
+            QTRY_VERIFY(menu->windowHandle() && menu->windowHandle()->isExposed());
+            const auto bounds = menu->actionGeometry(rename);
+            auto point = bounds.center();
+            if ((menu->mapToGlobal(point) - globalAnchor).manhattanLength() <= QApplication::startDragDistance())
+                point.setX(bounds.right() - 2);
+            QCOMPARE(menu->actionAt(point), rename);
+            if (!output.isEmpty())
+                menu->grab().save(QDir(output).filePath("rename-menu.png"));
+            QTest::mouseMove(menu->windowHandle(), point);
+            QTest::mouseClick(menu->windowHandle(), Qt::LeftButton, Qt::NoModifier, point);
+        });
+        selectFromMenu.start(10);
+        QTest::mouseClick(w.windowHandle(), Qt::RightButton, Qt::NoModifier, anchor);
+        QTRY_COMPARE(renameTriggered.count(), 1);
+        QTRY_VERIFY((entry = qobject_cast<QLineEdit*>(QApplication::focusWidget())) &&
+                    entry->objectName() == "surfaceNameEdit" && grooveDiameter->isAncestorOf(entry) && entry->isVisible());
+        QVERIFY(!entry->geometry().intersects(grooveDiameter->dimensionValue->geometry()));
+        entry->setText("Кольцевая канавка");
+        QTest::keyClick(entry, Qt::Key_Return);
+        QCOMPARE(pf::profileOf(w.parameters()).outer[1].name, QString("Кольцевая канавка"));
+        for (const auto& name : {QString("Масляная канавка"), QString()})
+        {
+            grooveDiameter->setFocus();
+            QTest::keyClick(grooveDiameter->dimensionValue, Qt::Key_F2);
+            entry = qobject_cast<QLineEdit*>(QApplication::focusWidget());
+            QVERIFY(entry && grooveDiameter->isAncestorOf(entry));
+            entry->setText(name);
+            QTest::keyClick(entry, Qt::Key_Return);
+            const auto saved = pf::profileOf(w.parameters());
+            QCOMPARE(saved.outer[1].name, name);
+            QVERIFY(grooveDiameter->dimensionValue->accessibleName().simplified().contains(name.isEmpty() ? QString("канавки 2") : name));
+            if (!name.isEmpty())
+            {
+                QVERIFY(w.exportTo(work.filePath("Именованный участок")));
+                bool namedTransition = false;
+                for (const auto& program : w.currentProject()->programs)
+                    for (const auto& transition : program.transitions)
+                        if (transition.surface == id)
+                        {
+                            QVERIFY(transition.title.contains(name));
+                            namedTransition = true;
+                        }
+                QVERIFY(namedTransition);
+            }
+        }
+        QTest::mouseClick(grooveDiameter->dimensionValue, Qt::LeftButton);
+        auto* fromRow = sizes->editor();
+        QVERIFY(fromRow && fromRow->isVisible());
+        QCOMPARE(fromRow->nominal->text(), QString("60"));
+        QTest::keyClick(fromRow->nominal, Qt::Key_Escape);
+        QApplication::sendPostedEvents(nullptr, QEvent::DeferredDelete);
+        section->repaint();
+        auto label = section->dimensionBounds(id, false);
+        QVERIFY(!label.isEmpty());
+        QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, label.center().toPoint());
+        auto* pane = w.findChild<pf::ui::DimensionPane*>();
+        QVERIFY(pane && pane->isVisible());
+        QCOMPARE(pane->nominal->text(), QString("6"));
+        QTest::keyClick(pane->nominal, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClicks(pane->nominal, "-");
+        QVERIFY(!w.isReady());
+        QVERIFY(!w.exportTo(folder.path()));
+        QVERIFY(!w.saveProject(folder.filePath("незавершённый размер.pfpart")));
+        QTest::keyClick(pane->nominal, Qt::Key_Escape);
+        QTRY_VERIFY(w.isReady());
+        pane = profileEditor(w, "od2/length");
+        QVERIFY(pane);
+        QCOMPARE(pane->nominal->text(), QString("6"));
+        QTest::keyClick(pane->nominal, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClicks(pane->nominal, "8");
+        QTest::keyClick(pane->nominal, Qt::Key_Return);
+        QTRY_VERIFY(w.isReady());
+        profile = pf::profileOf(w.parameters());
+        QCOMPARE(profile.total(), 72.);
+        section->repaint();
+        const auto edge = section->projectPoint(-profile.span(id).second, 33).toPoint();
+        const auto distance = QLineF(section->projectPoint(0, 0), section->projectPoint(5, 0)).length();
+        const auto to = edge - QPoint(qRound(distance), 0);
+        QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, section->mapTo(&w, edge));
+        QTest::mouseMove(w.windowHandle(), section->mapTo(&w, to));
+        QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, section->mapTo(&w, to));
+        QTRY_COMPARE(pf::profileOf(w.parameters()).outer[1].length.nominal, 13.);
+        const auto shifted = pf::profileOf(w.parameters());
+        QCOMPARE(shifted.total(), 72.);
+        QCOMPARE(shifted.outer[0].length.nominal, profile.outer[0].length.nominal);
+        QCOMPARE(shifted.outer[2].length.nominal, profile.outer[2].length.nominal - 5);
+        // Only pulling the free end should also lengthen the roller.
+        const auto endPoint = section->projectPoint(-shifted.total(), shifted.outer.last().diameter.nominal / 4).toPoint();
+        const auto at = section->mapTo(&w, endPoint);
+        QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, at);
+        QTest::mouseMove(w.windowHandle(), at - QPoint(qRound(distance), 0));
+        QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, at - QPoint(qRound(distance), 0));
+        QTRY_COMPARE(pf::profileOf(w.parameters()).total(), 77.);
+        QCOMPARE(pf::profileOf(w.parameters()).outer[1].length.nominal, 13.);
+        QTRY_VERIFY(w.isReady());
+        for (const auto& controller : {QString("axioma"), QString("sinumerik840dsl")})
+        {
+            w.setController(controller);
+            QVERIFY(w.exportTo(work.filePath("Ролик 77/" + controller)));
+        }
+        QVERIFY(w.saveProject(work.filePath("Ролик 77.pfpart")));
+        QVERIFY(w.openProject(base));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 70.);
+        QVERIFY(!w.findChild<QWidget*>("partPreparation"));
+        QVERIFY(w.openProject(step));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 70.);
+        QVERIFY(!w.openProject(QFINDTESTDATA("data/step/cross-drilled-shaft.step")));
+        screenshot(w, "unsupported-face");
+        QVERIFY(!w.exportTo(folder.path()));
+    }
+    void profileDimensionActions_data()
+    {
+        QTest::addColumn<QString>("model");
+        QTest::addColumn<int>("index");
+        QTest::newRow("Ступенчатый вал") << QString("data/step/three-land-shaft.step") << 1;
+        QTest::newRow("Ступенчатая втулка") << QString("data/step/stepped-sleeve.step") << 0;
+    }
+    void profileDimensionActions()
+    {
+        QFETCH(QString, model);
+        QFETCH(int, index);
+        QTemporaryDir folder;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        showDimensions(w);
+        QVERIFY(w.openProject(QFINDTESTDATA(qPrintable(model))));
+        const auto base = folder.filePath("База.pfpart");
+        prepareImported(w, base);
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        const auto before = pf::profileOf(w.parameters());
+        const auto id = before.outer[index].id;
+        const auto length = before.outer[index].length.nominal;
+        const auto edit = [&](pf::ui::DimensionPane* pane, double v)
+        {
+            QVERIFY(pane && pane->isVisible());
+            QTest::keyClick(pane->nominal, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(pane->nominal, QString::number(v));
+            QTest::keyClick(pane->nominal, Qt::Key_Return);
+            QTRY_VERIFY(w.isReady());
+        };
+        auto* sizes = part->dimensionPanel();
+        showDimensions(w);
+        QVERIFY(sizes && !part->findChild<QTableWidget*>());
+        auto* reference = w.part->rows().first();
+        auto* row = sizes->row(id + "/length");
+        QCOMPARE(row->dimensionValue->size(), reference->dimensionValue->size());
+        QCOMPARE(row->dimensionValue->mapTo(sizes, QPoint()).x(),
+                 reference->dimensionValue->mapTo(w.part->dimensionPanel(), QPoint()).x());
+        QCOMPARE(sizes->rows().size(), 1 + 2 * (before.outer.size() + before.inner.size()));
+        QVERIFY(sizes->row("total")->isEnabled());
+        if (!before.inner.isEmpty())
+        {
+            QVERIFY(sizes->row(before.inner.last().id + "/length")->isEnabled());
+            auto* bore = profileEditor(w, before.inner.first().id + "/diameter");
+            QVERIFY(bore);
+            chooseStandard(bore, "H7");
+            QCOMPARE(pf::profileOf(w.parameters()).inner.first().diameter.grade, QString("H7"));
+        }
+        auto* diameter = profileEditor(w, id + "/diameter");
+        QVERIFY(diameter);
+        chooseStandard(diameter, "h7");
+        QCOMPARE(pf::profileOf(w.parameters()).outer[index].diameter.grade, QString("h7"));
+        edit(profileEditor(w, id + "/length"), length + 1);
+        section->repaint();
+        auto label = section->dimensionBounds(id, false);
+        QVERIFY(!label.isEmpty());
+        QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, label.center().toPoint());
+        pf::ui::DimensionPane* visible = nullptr;
+        for (auto* pane : w.findChildren<pf::ui::DimensionPane*>())
+            if (pane->isVisible())
+                visible = pane;
+        edit(visible, length + 2);
+        const auto current = pf::profileOf(w.parameters());
+        section->repaint();
+        const auto edge =
+            section
+                ->projectPoint(-current.span(id).second,
+                               (current.outer[index].diameter.nominal + current.outer[index + 1].diameter.nominal) / 4)
+                .toPoint();
+        const auto delta = QPoint(qRound(QLineF(section->projectPoint(0, 0), section->projectPoint(5, 0)).length()), 0);
+        const auto from = section->mapTo(&w, edge);
+        QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, from);
+        QTest::mouseMove(w.windowHandle(), from - delta);
+        QTest::keyClick(section, Qt::Key_Escape);
+        QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, from - delta);
+        section->repaint();
+        QCOMPARE(pf::profileOf(w.parameters()).total(), before.total() + 2);
+        QCOMPARE(pf::profileOf(w.parameters()).outer[index].length.nominal, length + 2);
+        for (const auto& land : current.outer)
+            QVERIFY(!section->dimensionBounds(land.id, true).isEmpty());
+        QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, from);
+        QTest::mouseMove(w.windowHandle(), from - delta);
+        QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, from - delta);
+        QTRY_COMPARE(pf::profileOf(w.parameters()).outer[index].length.nominal, length + 7);
+        const auto shifted = pf::profileOf(w.parameters());
+        QCOMPARE(shifted.total(), before.total() + 2);
+        QCOMPARE(shifted.outer[index + 1].length.nominal, current.outer[index + 1].length.nominal - 5);
+        for (const auto& hole : current.inner)
+            QCOMPARE(shifted.span(hole.id), current.span(hole.id));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.currentProject()->calculations.targetLength, shifted.total());
+        QVERIFY(w.exportTo(folder.path()));
+        QVERIFY(w.openProject(base));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).total(), before.total());
+    }
+    void singleColumnSizeEditing()
+    {
+        QSettings settings;
+        const auto key = QStringLiteral("appearance/twoColumnDimensions");
+        const auto previous = settings.value(key);
+        const auto restore = qScopeGuard([&] {
+            if (previous.isValid())
+                settings.setValue(key, previous);
+            else
+                settings.remove(key);
+        });
+        settings.setValue(key, true); // An old preference must not reserve an unused inspector.
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        const auto path = tmp.filePath("Размеры.pfpart");
+        prepareImported(w, path);
+        w.resize(w.minimumSize());
+        showDimensions(w);
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        auto* panel = part->dimensionPanel();
+        QVERIFY(!panel->findChild<QAbstractButton*>("dimensionColumns"));
+        QVERIFY(!panel->findChild<QWidget*>("dimensionInspector"));
+        const int listWidth = panel->width();
+        const auto bounds = [&](const QWidget* a) { return QRect(a->mapTo(&w, QPoint()), a->size()); };
+        const auto click = [&](QWidget* a)
+        {
+            const auto pt = bounds(a).center();
+            QCOMPARE(w.childAt(pt), a);
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, pt);
+            QApplication::processEvents();
+        };
+        const auto profile = pf::profileOf(w.parameters());
+        const auto first = profile.outer.first();
+        auto* diameter = panel->row(first.id + "/diameter");
+        auto* length = panel->row(first.id + "/length");
+        QVERIFY(diameter && length);
+        const auto height = diameter->height();
+        click(diameter->dimensionValue);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Tab);
+        QVERIFY(panel->editor()->toleranceToggle->hasFocus());
+        QTest::keyClick(w.windowHandle(), Qt::Key_Tab);
+        QCOMPARE(panel->editingRow(), length);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Backtab, Qt::ShiftModifier);
+        QCOMPARE(panel->editingRow(), diameter);
+        const auto drawing = bounds(section);
+        auto* editor = panel->editor();
+        QVERIFY(editor && editor->nominal->hasFocus());
+        QTest::mouseClick(editor->toleranceToggle, Qt::LeftButton);
+        QTRY_VERIFY(editor->standards->isVisible());
+        QVERIFY(w.rect().contains(bounds(editor->standards)));
+        QCOMPARE(panel->width(), listWidth);
+        QCOMPARE(bounds(section), drawing);
+        chooseStandard(editor, "h7");
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().diameter.grade, QString("h7"));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
+        QTRY_VERIFY(!panel->editor() || !panel->editor()->standards->isVisible());
+        click(length->dimensionValue);
+        QCOMPARE(panel->editingRow(), length);
+        QCOMPARE(bounds(section), drawing);
+        QVERIFY(panel->editor()->nominal->hasSelectedText());
+        const auto newLength = first.length.nominal + 1;
+        const auto initialOrigin = section->projectPoint(0, 0);
+        QTest::keyClicks(panel->editor()->nominal, QString::number(newLength));
+        QCOMPARE(section->projectPoint(0, 0), initialOrigin);
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().length.nominal, newLength);
+        QCOMPARE(panel->width(), listWidth);
+        QTRY_COMPARE(length->height(), height);
+        QCOMPARE(panel->editor()->nominal->text(), pf::localized(newLength));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Return);
+        click(panel->row("total")->dimensionValue);
+        auto* total = panel->findChild<QLineEdit*>("newTotalLength");
+        auto* adjust = panel->window()->findChild<QComboBox*>("lengthLand");
+        QVERIFY(total && total->hasSelectedText() && adjust && adjust->isVisible());
+        auto* disclose = panel->findChild<QToolButton*>("lengthStepToggle");
+        QVERIFY(disclose && disclose->isChecked());
+        click(disclose);
+        QVERIFY(disclose->isVisible() && !disclose->isChecked() && !adjust->isVisible());
+        click(disclose);
+        QVERIFY(disclose->isChecked() && adjust->isVisible());
+        total->setFocus();
+        total->selectAll();
+        QTest::keyClicks(total, "150");
+        QTest::keyClick(w.windowHandle(), Qt::Key_Tab);
+        QVERIFY(adjust->hasFocus());
+        QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
+        QTRY_VERIFY(!panel->editingRow());
+        QCOMPARE(pf::profileOf(w.parameters()).total(), profile.total() + 1);
+        QCOMPARE(bounds(section), drawing);
+        click(length->dimensionValue);
+        QTest::keyClicks(panel->editor()->nominal, QString::number(newLength + 1));
+        QVERIFY(w.saveProject(path));
+        pf::ui::Window reopened;
+        QVERIFY(showActive(reopened));
+        QVERIFY(reopened.openProject(path));
+        showDimensions(reopened);
+        auto* savedPanel = reopened.findChild<pf::ui::ProfileView*>("profilePart")->dimensionPanel();
+        QTRY_COMPARE(savedPanel->width(), listWidth);
+        const auto saved = pf::profileOf(reopened.parameters()).outer.first();
+        QCOMPARE(saved.length.nominal, newLength + 1);
+        QCOMPARE(saved.diameter.grade, QString("h7"));
+    }
+
+    void dimensionPanelStaysPut_data()
+    {
+        QTest::addColumn<bool>("compact");
+        QTest::newRow("normal") << false;
+        QTest::newRow("compact") << true;
+    }
+    void dimensionPanelStaysPut()
+    {
+        QFETCH(bool, compact);
+        QTemporaryDir tmp;
+        const auto initialTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(initialTheme); });
+        pf::ui::applyTheme(compact ? "dark" : "light");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        const auto bounds = [&w](const QWidget* widget) { return QRect(widget->mapTo(&w, QPoint()), widget->size()); };
+        const auto appearance = [](const QWidget* widget, const QRect& area)
+        {
+            const auto image = renderedArea(widget, area);
+            return std::pair{image.pixelColor(image.width() / 2, 0),
+                             image.pixelColor(image.width() / 2, qRound(4 * image.devicePixelRatio()))};
+        };
+        if (compact)
+            w.resize(w.minimumSize());
+        else
+            prepareImported(w, tmp.filePath("Вал.pfpart"));
+        QApplication::processEvents();
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* panel = part->dimensionPanel();
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        showDimensions(w);
+        const auto geometry = [&]
+        {
+            QList<QRect> result;
+            for (auto* row : panel->rows())
+                result.append(bounds(row->dimensionValue));
+            return result;
+        };
+        const auto initial = geometry();
+        const auto fullDrawing = bounds(section);
+        QCOMPARE(fullDrawing.bottomRight(), bounds(part).bottomRight());
+        for (auto* row : panel->rows())
+        {
+            for (auto* label : row->findChildren<QLabel*>())
+                QVERIFY(label->alignment().testFlag(Qt::AlignLeft));
+            QCOMPARE(row->contentsMargins().top(), 0);
+        }
+        auto* card = part->dimensionPanel()->findChild<QFrame*>("dimensionEditorCard");
+        QVERIFY(card && !card->isVisible());
+        const auto* toolbar = part->findChild<pf::ui::DrawingToolbar*>();
+        QVERIFY(toolbar && bounds(section).contains(bounds(toolbar)));
+        for (const auto& land : pf::profileOf(w.parameters()).outer)
+            for (const bool diameter : {false, true})
+                QVERIFY(!bounds(toolbar).intersects(section->dimensionBounds(land.id, diameter).toAlignedRect()
+                                                    .translated(bounds(section).topLeft())));
+        auto* flat = toolbar->findChild<QToolButton*>("profileview2D");
+        auto* solid = toolbar->findChild<QToolButton*>("profileview3D");
+        QVERIFY(flat && solid);
+        QVERIFY(qAbs(bounds(section).right() - bounds(solid).right() - pf::ui::PanelInset) <= 1);
+        QCOMPARE(bounds(solid).top() - bounds(section).top(), pf::ui::PanelInset);
+        const auto insets = panel->findChild<QWidget*>("partParameters")->layout()->contentsMargins();
+        QCOMPARE(insets, QMargins(0, pf::ui::PanelInset, 0, pf::ui::PanelInset));
+        QCOMPARE(card->layout()->contentsMargins(), QMargins());
+        const auto modeIdle = appearance(solid, solid->rect());
+        for (auto* mode : {solid, flat})
+        {
+            QCOMPARE(w.childAt(bounds(mode).center()), mode);
+            QTest::mouseMove(w.windowHandle(), QPoint(3, 3));
+            QTest::mouseMove(w.windowHandle(), bounds(mode).center());
+            QTRY_VERIFY2(mode->underMouse(), qPrintable(mode->objectName()));
+            QTRY_VERIFY2(appearance(mode, mode->rect()).second == pf::ui::selection(),
+                         qPrintable(QString("%1 hover at %2, %3").arg(mode->objectName())
+                                        .arg(bounds(mode).x()).arg(bounds(mode).y())));
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, bounds(mode).center());
+            QTest::mouseMove(w.windowHandle(), QPoint(3, 3));
+            QVERIFY(mode->isChecked());
+            QCOMPARE(appearance(mode, mode->rect()), std::make_pair(pf::ui::accentColor(), modeIdle.second));
+            auto* other = mode == flat ? solid : flat;
+            QCOMPARE(appearance(other, other->rect()), modeIdle);
+        }
+        const auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+        QVERIFY(sidebar && panel->isVisible());
+        const auto* list = panel->findChild<QWidget*>("partParameters");
+        QVERIFY(list && list->isVisible());
+        const auto* host = w.findChild<QStackedWidget*>("dimensionHost");
+        QVERIFY2(host && bounds(host).contains(bounds(list)) && !bounds(host).intersects(bounds(section)),
+                 qPrintable(QString("sidebar x=%1 width=%2, host x=%3 width=%4, list x=%5 width=%6, drawing x=%7")
+                                .arg(bounds(sidebar).x()).arg(sidebar->width()).arg(bounds(host).x()).arg(host->width())
+                                .arg(bounds(list).x()).arg(list->width()).arg(bounds(section).x())));
+        QCOMPARE(bounds(section).width(), fullDrawing.width());
+        const int initialPanelWidth = panel->width();
+        const auto firstButton = panel->rows().first()->dimensionValue;
+        const auto checkedCount = [&]
+        {
+            return std::count_if(panel->rows().cbegin(), panel->rows().cend(),
+                                 [](const auto* row) { return row->dimensionValue->isChecked(); });
+        };
+        QCOMPARE(checkedCount(), 0);
+        if (compact)
+            screenshot(w, "compact-closed");
+        QRect nominalBox;
+        int gradeRowHeight = 0;
+        const auto firstLand = pf::profileOf(w.parameters()).outer.first().id;
+        auto* diameterRow = panel->row(firstLand + "/diameter");
+        auto* diameterButton = diameterRow->dimensionValue;
+        const auto buttonColors = [&] { return appearance(diameterButton, diameterButton->rect()); };
+        QTest::mouseMove(w.windowHandle(), bounds(panel).topLeft() + QPoint(4, 4));
+        QVERIFY(buttonColors().first != pf::ui::selection());
+        QTest::mouseMove(w.windowHandle(), bounds(diameterRow).topLeft() + QPoint(15, diameterRow->height() / 2));
+        QCOMPARE(buttonColors().first, pf::ui::selection());
+        QCOMPARE(buttonColors().second, pf::ui::selection());
+        for (auto* row : {panel->row(firstLand + "/diameter"), panel->row(firstLand + "/length"),
+                          panel->row("total"), panel->row(firstLand + "/diameter")})
+        {
+            panel->focusRow(row);
+            auto* button = row->dimensionValue;
+            const auto closedRow = bounds(row);
+            const auto numberArea = QRect(bounds(button).left(), closedRow.center().y() - button->fontMetrics().height() / 2,
+                                          5 + button->fontMetrics().horizontalAdvance(QLatin1Char('0')),
+                                          button->fontMetrics().height());
+            const auto digitInk = [&] {
+                const auto image = renderedArea(&w, numberArea);
+                QRect ink;
+                const auto textGray = qGray(pf::ui::ink().rgb());
+                for (int y = 0; y < image.height(); ++y)
+                    for (int x = 0; x < image.width(); ++x)
+                        if (std::abs(qGray(image.pixel(x, y)) - textGray) < 30)
+                            ink |= QRect(x, y, 1, 1);
+                return ink;
+            };
+            const auto idleDigit = digitInk();
+            QVERIFY(!idleDigit.isEmpty());
+            QList<QPair<QLabel*, QRect>> captions;
+            for (auto* caption : row->findChildren<QLabel*>())
+                if (caption->isVisible())
+                    captions.append({caption, bounds(caption)});
+            QCOMPARE(w.childAt(bounds(button).center()), button);
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, bounds(button).center());
+            QApplication::processEvents();
+            if (row->key != "total")
+            {
+                // Inspect the pixels Qt actually presented after the input replaced the readout.
+                const auto* device = w.backingStore()->paintDevice();
+                QVERIFY(device && device->devType() == QInternal::Image);
+                const auto* frame = static_cast<const QImage*>(device);
+                const int y = closedRow.top() + 2;
+                const auto left = frame->pixelColor(QPoint(closedRow.left() + 12, y) * frame->devicePixelRatio());
+                const auto right = frame->pixelColor(QPoint(closedRow.right() - 3, y) * frame->devicePixelRatio());
+                QCOMPARE(left, right);
+                QVERIFY(left != pf::ui::selection());
+            }
+            QTest::mouseMove(w.windowHandle(), bounds(card).topLeft() + QPoint(28, 12));
+            QApplication::processEvents();
+            QCOMPARE(panel->editingRow(), row);
+            QCOMPARE(bounds(row), closedRow);
+            const auto editedDigit = digitInk();
+            QCOMPARE(editedDigit.left(), idleDigit.left());
+            QVERIFY(qAbs(editedDigit.top() - idleDigit.top()) <= 1);
+            for (const auto& [label, rect] : captions)
+                QCOMPARE(bounds(label), rect);
+            QCOMPARE(checkedCount(), 1);
+            QVERIFY(button->isChecked() && card->isVisible());
+            QVERIFY(row->isVisible());
+            QVERIFY(row->isAncestorOf(card));
+            QCOMPARE(bounds(section), fullDrawing);
+            QCOMPARE(panel->width(), initialPanelWidth);
+            section->repaint();
+            for (const auto& land : pf::profileOf(w.parameters()).outer)
+                for (bool diameter : {false, true})
+                {
+                    const auto label = section->dimensionBounds(land.id, diameter);
+                    QVERIFY(!label.isEmpty() && section->rect().contains(label.toAlignedRect()));
+                    if (row->key != "total")
+                        QCOMPARE(w.childAt(section->mapTo(&w, label.center().toPoint())), section);
+                }
+            if (auto* editor = panel->editor())
+            {
+                QVERIFY(!bounds(editor).intersects(bounds(section)));
+                QVERIFY(panel->isAncestorOf(card) && card->isAncestorOf(editor));
+                if (nominalBox.isNull())
+                    nominalBox = bounds(editor->nominal);
+                QCOMPARE(bounds(editor->nominal).size(), nominalBox.size());
+                QVERIFY(bounds(row).contains(bounds(editor->nominal)));
+                QCOMPARE(w.childAt(bounds(editor->nominal).center()), editor->nominal);
+                QVERIFY(!bounds(editor->nominal).intersects(bounds(editor->toleranceToggle)));
+                QVERIFY(!editor->upper->isVisible() && !editor->lower->isVisible());
+                QVERIFY(!editor->standards->isVisible());
+                QCOMPARE(editor->nominal->selectedText(), editor->nominal->text());
+                QTest::mouseClick(editor->toleranceToggle, Qt::LeftButton);
+                QVERIFY(editor->upper->isVisible() && editor->lower->isVisible());
+                for (auto* caption : editor->upper->parentWidget()->findChildren<QLabel*>(QString(), Qt::FindDirectChildrenOnly))
+                    if (caption->objectName() != "gradeTitle")
+                        QVERIFY(bounds(editor->upper).right() < bounds(caption).left());
+                QVERIFY(editor->standards->isVisible());
+                QVERIFY(bounds(editor->standards).top() > bounds(editor->lower).bottom());
+                const auto menu = bounds(editor->standards->parentWidget());
+                QVERIFY(w.rect().contains(menu));
+                const int preferredLeft = bounds(editor->toleranceToggle).right() + 6;
+                QCOMPARE(menu.left(), std::clamp(preferredLeft, 4, w.width() - menu.width() - 4));
+                QCOMPARE(bounds(row), closedRow);
+                for (const auto& [label, rect] : captions)
+                    QCOMPARE(bounds(label), rect);
+                QCOMPARE(bounds(section), fullDrawing);
+                const auto grid = editor->standards;
+                if (gradeRowHeight == 0)
+                    gradeRowHeight = grid->rowHeight(0);
+                QCOMPARE(grid->rowHeight(0), gradeRowHeight);
+                const auto lastColumn = grid->visualItemRect(grid->item(0, grid->columnCount() - 1));
+                QCOMPARE(lastColumn.right(), grid->viewport()->rect().right());
+                QTRY_COMPARE(grid->verticalScrollBar()->isVisible(),
+                             grid->verticalHeader()->length() > grid->viewport()->height());
+                if (!grid->verticalScrollBar()->isVisible())
+                    QVERIFY(grid->viewport()->rect().contains(grid->visualItemRect(grid->item(grid->rowCount() - 1, 0))));
+                if (compact && row->key.endsWith("/length"))
+                    screenshot(w, "compact-length-grades");
+            }
+            else
+            {
+                const auto lengthBox = bounds(card->findChild<QLineEdit*>("newTotalLength"));
+                QVERIFY(bounds(row).contains(lengthBox));
+                QCOMPARE(w.childAt(lengthBox.center()), card->findChild<QLineEdit*>("newTotalLength"));
+                QCOMPARE(lengthBox.width(), nominalBox.width());
+            }
+        }
+        screenshot(w, compact ? "stable-compact" : "stable-normal");
+        auto* grades = panel->editor()->standards;
+        QVERIFY(grades->horizontalHeader()->isHidden() && grades->verticalHeader()->isHidden());
+        QCOMPARE(grades->item(0, 0)->text(), QString("h6"));
+        QCOMPARE(grades->item(0, 0)->data(Qt::UserRole + 3).toString(), QString("−0,016…0"));
+        QCOMPARE(grades->item(0, 1)->text(), QString("js6"));
+        QCOMPARE(grades->item(0, 1)->data(Qt::UserRole + 3).toString(), QString("±0,008"));
+        const auto h6 = grades->visualItemRect(grades->item(0, 0));
+        const auto h7 = grades->visualItemRect(grades->item(1, 0));
+        auto* viewport = grades->viewport();
+        const auto gradeColors = [&](const QRect& cell)
+        {
+            const auto image = renderedArea(viewport, cell);
+            return std::pair{image.pixelColor(1, image.height() / 2),
+                             image.pixelColor(qRound(pf::ui::StateStripeGap * image.devicePixelRatio()) + 1,
+                                              image.height() / 2)};
+        };
+        const auto plainGrade = gradeColors(h7);
+        const auto highlighted = std::make_pair(pf::ui::selection(), pf::ui::selection());
+        const auto selectedGrade = std::make_pair(plainGrade.first, pf::ui::accentColor());
+        QVERIFY(plainGrade.first != highlighted.first);
+        const auto cellTail = [&](const QRect& cell)
+        { return viewport->mapTo(&w, QPoint(cell.right() - 3, cell.center().y())); };
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, cellTail(h6));
+        QVERIFY(grades->isVisible());
+        showGrades(panel->editor());
+        QTest::mouseMove(w.windowHandle(), cellTail(h7));
+        QCOMPARE(grades->currentRow(), 0);
+        QCOMPARE(gradeColors(h6), selectedGrade);
+        QCOMPARE(gradeColors(h7), highlighted);
+        const auto h6ByMouse = renderedArea(viewport, h6);
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, viewport->mapTo(&w, h7.center()));
+        showGrades(panel->editor());
+        QTest::mouseMove(w.windowHandle(), bounds(card).topLeft() + QPoint(28, 12));
+        QCOMPARE(grades->currentRow(), 1);
+        QCOMPARE(gradeColors(h6), plainGrade);
+        QCOMPARE(gradeColors(h7), selectedGrade);
+        screenshot(w, compact ? "selected-dimension-grade" : "selected-dimension-grade-light");
+        QTest::keyClick(w.windowHandle(), Qt::Key_Up);
+        QCOMPARE(grades->currentRow(), 0);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Right);
+        QCOMPARE(grades->currentItem()->text(), QString("js6"));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Return);
+        QCOMPARE(panel->editor()->upper->text(), QString("0,008"));
+        QCOMPARE(panel->editor()->lower->text(), QString("-0,008"));
+        showGrades(panel->editor());
+        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
+        QCOMPARE(grades->currentItem()->text(), QString("h6"));
+        QCOMPARE(panel->editor()->upper->text(), QString("0,008"));
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, viewport->mapTo(&w, h6.center()));
+        showGrades(panel->editor());
+        QCOMPARE(panel->editor()->upper->text(), QString("0"));
+        QCOMPARE(panel->editor()->lower->text(), QString("-0,016"));
+        QTest::mouseMove(w.windowHandle(), bounds(card).topLeft() + QPoint(28, 12));
+        QCOMPARE(renderedArea(viewport, h6), h6ByMouse);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
+        QVERIFY(!grades->isVisible() && !panel->editor()->upper->isVisible());
+        QTest::keyClick(panel->editor()->nominal, Qt::Key_Escape);
+        QApplication::processEvents();
+        QVERIFY(!panel->editor());
+        QVERIFY(!card->isVisible());
+        QCOMPARE(checkedCount(), 0);
+        auto* lengthButton = panel->row(firstLand + "/length")->dimensionValue;
+        QTest::mouseClick(lengthButton, Qt::LeftButton);
+        QCOMPARE(panel->editingRow(), panel->row(firstLand + "/length"));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
+        QTest::mouseClick(firstButton, Qt::LeftButton);
+        QApplication::processEvents();
+        QVERIFY(card->isVisible() && firstButton->isChecked());
+        QVERIFY(!card->findChild<QToolButton*>("closeDimensionEditor"));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
+        QVERIFY(!card->isVisible());
+        QTRY_COMPARE(bounds(section), fullDrawing);
+        QCOMPARE(QApplication::focusWidget(), firstButton);
+        QCOMPARE(checkedCount(), 0);
+        QCOMPARE(geometry(), initial);
+        const auto clickOnDrawing = [&](QPoint spot)
+        {
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, section->mapTo(&w, spot));
+            QApplication::processEvents();
+            section->repaint();
+        };
+        section->repaint();
+        clickOnDrawing(section->dimensionBounds(firstLand, true).center().toPoint());
+        QCOMPARE(panel->editingRow(), diameterRow);
+        clickOnDrawing(section->dimensionBounds(firstLand, false).center().toPoint());
+        QCOMPARE(panel->editingRow(), panel->row(firstLand + "/length"));
+        clickOnDrawing(QPoint(5, 5));
+        QVERIFY(card->isVisible());
+        QCOMPARE(panel->editingRow(), panel->row(firstLand + "/length"));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
+        QVERIFY(!card->isVisible());
+        QCOMPARE(bounds(section), fullDrawing);
+        if (compact)
+        {
+            auto* bar = panel->findChild<QScrollBar*>("dimensionRowsScrollBar");
+            QVERIFY(bar);
+            panel->setFixedHeight(225);
+            QTRY_VERIFY(bar->isVisible() && bar->maximum() > 0);
+            bar->setValue(bar->maximum());
+            const int scrolled = bar->value();
+            auto* last = panel->rows().last();
+            const int rowTop = bounds(last).top();
+            const auto valueBox = bounds(last->dimensionValue);
+            const auto position = valueBox.center();
+            QCOMPARE(w.childAt(position), last->dimensionValue);
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, position);
+            QApplication::processEvents();
+            QCOMPARE(panel->editingRow(), last);
+            QCOMPARE(bar->value(), scrolled);
+            QCOMPARE(bounds(last).top(), rowTop);
+            QCOMPARE(bounds(panel->editor()->nominal).left(), valueBox.left());
+            showGrades(panel->editor());
+            auto* table = panel->editor()->standards;
+            QCOMPARE(table->verticalScrollBar()->isVisible(),
+                     table->verticalHeader()->length() > table->viewport()->height());
+            QCOMPARE(bar->value(), scrolled);
+            auto* lastGrade = table->item(table->rowCount() - 1, 0);
+            table->scrollToItem(lastGrade);
+            QVERIFY(table->viewport()->rect().contains(table->visualItemRect(lastGrade)));
+            QTRY_VERIFY(bounds(part).contains(bounds(section)));
+            section->repaint();
+            for (const auto& land : pf::profileOf(w.parameters()).outer)
+                QVERIFY(section->rect().contains(section->dimensionBounds(land.id, true).toAlignedRect()));
+            screenshot(w, "short-editor-scroll");
+            panel->closeEditor();
+            QCOMPARE(QApplication::focusWidget(), last->dimensionValue);
+            const auto* rowViewport = panel->findChild<QScrollArea*>()->viewport();
+            QTRY_VERIFY(rowViewport->rect().contains(last->mapTo(rowViewport, last->rect().center())));
+        }
+    }
+    void toleranceEditsKeepDrawingStill_data()
+    {
+        QTest::addColumn<bool>("imported");
+        QTest::addColumn<bool>("compact");
+        QTest::newRow("shaft") << true << false;
+        QTest::newRow("shaft-compact") << true << true;
+        QTest::newRow("sleeve") << false << false;
+        QTest::newRow("sleeve-compact") << false << true;
+    }
+    void toleranceEditsKeepDrawingStill()
+    {
+        QFETCH(bool, imported);
+        QFETCH(bool, compact);
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        if (compact)
+            w.resize(w.minimumSize());
+        if (imported)
+            QVERIFY(w.openProject(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        else
+            w.part->openDimension("flangeWidth");
+        auto* profile = w.findChild<pf::ui::ProfileView*>("profilePart");
+        QVERIFY(!imported || profile);
+        auto* section = imported ? profile->findChild<pf::ui::ProfileSection*>() : nullptr;
+        auto* pane = imported ? profileEditor(w, "od3/diameter") : w.part->dimensionPane();
+        QVERIFY(pane && (!imported || section));
+        auto* tolerances = imported ? profile->findChild<QAction*>("profiledrawingTolerances")
+                                    : w.part->findChild<QAction*>("drawingTolerances");
+        QVERIFY(tolerances && tolerances->isChecked());
+        auto* canvas = w.part->canvas;
+        QWidget* view = imported ? static_cast<QWidget*>(section) : canvas;
+        const auto drawingPosition = [&]
+        {
+            QApplication::processEvents();
+            view->grab();
+            const auto project = [&](double z, double radius)
+            {
+                return view->mapTo(&w, imported ? section->projectPoint(z, radius) : canvas->projectPoint(z, radius));
+            };
+            return QLineF(project(0, 0), project(-32, 16));
+        };
+        const auto initial = drawingPosition();
+        for (const auto& grade : (imported ? QStringList{"h6", "js16"} : QStringList{"IT6", "IT16"}))
+        {
+            chooseStandard(pane, grade);
+            QVERIFY(pane->standards->currentItem());
+            QCOMPARE(pane->standards->currentItem()->text(), grade);
+            QCOMPARE(drawingPosition(), initial);
+        }
+        pane->focusField(pane->upper);
+        pane->upper->selectAll();
+        QTest::keyClicks(pane->upper, "0,1234");
+        const auto upper = imported ? pf::profileOf(w.parameters()).land("od3")->diameter.upper
+                                    : w.parameters().n("flangeWidthUpperDeviation");
+        QCOMPARE(upper, .1234);
+        QCOMPARE(drawingPosition(), initial);
+        for (bool visible : {false, true})
+        {
+            tolerances->setChecked(visible);
+            QCOMPARE(drawingPosition(), initial);
+        }
+        const auto originalSize = w.size();
+        w.resize(originalSize + QSize(40, 20));
+        QVERIFY(drawingPosition() != initial);
+        w.resize(originalSize);
+        QCOMPARE(drawingPosition(), initial);
+    }
+    void compactProfileDrawingTargets()
+    {
+        pf::TurningProfile profile;
+        for (int i = 0; i < 8; ++i)
+            profile.outer.append({QString("od%1").arg(i + 1), {30. + 2 * (i % 3)}, {18.}});
+        pf::ui::ProfileSection section;
+        section.resize(410, 325);
+        section.showProfile(profile);
+        section.ensurePolished();
+        section.grab();
+        QSignalSpy edit(&section, &pf::ui::ProfileSection::dimensionRequested);
+        for (const auto& land : profile.outer)
+            for (bool diameter : {false, true})
+            {
+                const auto box = section.dimensionBounds(land.id, diameter);
+                QVERIFY(!box.isEmpty() && section.rect().contains(box.toAlignedRect()));
+                QTest::mouseClick(&section, Qt::LeftButton, Qt::NoModifier, box.center().toPoint());
+                QCOMPARE(edit.count(), 1);
+                QCOMPARE(edit.takeFirst(), QVariantList({land.id, diameter}));
+            }
+        profile.outer.first().diameter = {3., -.016, 0.};
+        profile.firstEndLeft = true;
+        section.showProfile(profile);
+        section.grab();
+        const auto id = profile.outer.first().id;
+        const auto shortLine = section.dimensionLine(id, true);
+        const auto outside = section.dimensionBounds(id, true);
+        QVERIFY(outside.right() < shortLine.x1() && outside.top() > shortLine.y2());
+        QVERIFY(section.rect().contains(outside.toAlignedRect()));
+        for (const auto point : {outside.center(), QPointF(shortLine.x1(), outside.center().y())})
+        {
+            QTest::mouseClick(&section, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+            QCOMPARE(edit.count(), 1);
+            QCOMPARE(edit.takeFirst(), QVariantList({id, true}));
+        }
+    }
+    void steppedBoreDrawingFitsSheet()
+    {
+        pf::ui::ProfileSection section;
+        section.setContentsMargins(0, 50, 0, 0); // Space occupied by the drawing toolbar.
+        const QSize normal(1016, 690), compact(540, 390), transitions(457, 660);
+        for (double endLength : {20., 54.})
+        {
+            pf::TurningProfile profile;
+            profile.outer = {{"od1", {82.}, {26.}}, {"od2", {94.}, {13.}}, {"od3", {78.}, {23.}},
+                             {"od4", {68.}, {endLength}}};
+            profile.inner = {{"id1", {66.}, {16.}}, {"id2", {52.}, {46.}}, {"id3", {58.}, {endLength}}};
+            section.showProfile(profile);
+            double normalHeight = 0;
+            for (const QSize size : {normal, QSize(1125, 1280), QSize(870, 1280), compact, transitions, QSize(252, 470), normal})
+            {
+                section.setSelection({});
+                section.resize(size);
+                QVERIFY(!section.grab().isNull());
+                const auto sheet = pf::ui::dimensionSheetArea(size, 1, section.fontMetrics(), 1, section.contentsMargins().top());
+                verifySheetCenter(section);
+                const double height = section.projectPoint(-32.5, -47).y() - section.projectPoint(-32.5, 47).y();
+                if (size == normal)
+                {
+                    const auto extent = QString("L=%1, contour %2 of %3").arg(profile.total()).arg(height).arg(sheet.height());
+                    QVERIFY2(height >= sheet.height() * .6, qPrintable(extent));
+                    if (normalHeight > 0)
+                        QCOMPARE(height, normalHeight);
+                    normalHeight = height;
+                }
+                else if (size.width() < normal.width() && size.height() < normal.height())
+                    QVERIFY(height > 0 && height < normalHeight);
+
+                const auto checkDimension = [&](const QString& id, bool diameter)
+                {
+                    auto label = section.dimensionBounds(id, diameter);
+                    const QRectF page(section.contentsRect());
+                    if (!sheet.contains(label))
+                    {
+                        section.setSelection({id}, id, diameter);
+                        section.grab();
+                        label = section.dimensionBounds(id, diameter);
+                    }
+                    const auto line = section.dimensionLine(id, diameter);
+                    const auto drawn = diameter ? pf::ui::fullDiameterLine(line, label) : line;
+                    const auto context = QString("L=%1, %2x%3, %4 %5")
+                                             .arg(profile.total()).arg(size.width()).arg(size.height())
+                                             .arg(id, diameter ? "diameter" : "length");
+                    QVERIFY2(!label.isEmpty() && page.contains(label), qPrintable(context));
+                    const auto nominal = diameter ? profile.land(id)->diameter.nominal :
+                                         id == "total" ? profile.total() : profile.land(id)->length.nominal;
+                    const auto uiLabel = pf::ui::measureDimensionLabel(section.fontMetrics(), nominal, 0, 0, diameter, true);
+                    QCOMPARE(label.size(), uiLabel.bounds.size());
+                    QVERIFY2(!line.isNull(), qPrintable(context));
+                    if (size.width() >= normal.width())
+                        QVERIFY2(page.contains(drawn.p1()) && page.contains(drawn.p2()), qPrintable(context));
+                };
+                for (const auto* chain : {&profile.outer, &profile.inner})
+                    for (const auto& land : *chain)
+                    {
+                        checkDimension(land.id, true);
+                        if (!profile.derivedBoreLength(land.id))
+                            checkDimension(land.id, false);
+                    }
+                checkDimension("total", false);
+            }
+        }
+        const auto adapter = qEnvironmentVariable("PARAMFORGE_NAV_PART");
+        if (!output.isEmpty() && !adapter.isEmpty())
+        {
+            pf::ui::Window window;
+            QVERIFY(showActive(window));
+            QVERIFY(window.openProject(adapter));
+            window.resize(1280, 1360);
+            showDimensions(window);
+            auto* pane = profileEditor(window, "od1/diameter");
+            QVERIFY(pane && pane->isVisible());
+            screenshot(window, "readable-half-screen-section");
+        }
+    }
+    void drawingPanAndSelection()
+    {
+        pf::TurningProfile profile;
+        for (int i = 0; i < 10; ++i)
+            profile.outer.append({QString("step%1").arg(i), {60. + i}, {12.}});
+        profile.inner = {{"through", {25.}, {120.}}};
+        pf::ui::ProfileSection section;
+        section.resize(270, 520);
+        section.showProfile(profile);
+        section.grab();
+        const auto page = pf::ui::dimensionSheetArea(section.size(), 1, section.fontMetrics());
+        QString outside;
+        for (const auto& land : profile.outer)
+            if (!page.contains(section.dimensionBounds(land.id, true)))
+                outside = land.id;
+        QVERIFY(!outside.isEmpty());
+        const auto before = section.projectPoint(0, 0);
+        section.setSelection({outside}, outside, true);
+        section.grab();
+        const auto label = section.dimensionBounds(outside, true);
+        QVERIFY(page.contains(label));
+        QSignalSpy opened(&section, &pf::ui::ProfileSection::dimensionRequested);
+        QTest::mouseClick(&section, Qt::LeftButton, Qt::NoModifier, label.center().toPoint());
+        QCOMPARE(opened.count(), 1);
+        QCOMPARE(opened.takeFirst(), QVariantList({outside, true}));
+        const auto shift = before - section.projectPoint(0, 0);
+        QVERIFY(std::abs(shift.x()) > 1);
+        const auto start = section.rect().center();
+        QTest::mousePress(&section, Qt::MiddleButton, Qt::NoModifier, start);
+        const auto end = start + QPoint(shift.x() > 0 ? 20 : -20, 0);
+        QMouseEvent move(QEvent::MouseMove, QPointF(end), section.mapToGlobal(QPointF(end)),
+                         Qt::NoButton, Qt::MiddleButton, Qt::NoModifier);
+        QApplication::sendEvent(&section, &move);
+        QTest::mouseRelease(&section, Qt::MiddleButton, Qt::NoModifier, end);
+        section.grab();
+        QCOMPARE(section.dimensionBounds(outside, true).left() - label.left(), double(end.x() - start.x()));
+        QCOMPARE(opened.count(), 0);
+    }
+    void sleeveCentersWithRoomAboveAndBelow()
+    {
+        pf::Parameters sleeve;
+        sleeve.set("length", 220.);
+        pf::ui::PartCanvas drawing;
+        drawing.setContentsMargins(0, 48, 0, 0);
+        drawing.setParameters(sleeve);
+        for (const auto size : {QSize(457, 660), QSize(900, 820)})
+        {
+            drawing.resize(size);
+            QVERIFY(!drawing.grab().isNull());
+            verifySheetCenter(drawing);
+            for (const auto& dimension : pf::dimensions())
+                QVERIFY(QRectF(drawing.contentsRect()).contains(drawing.dimensionBounds(dimension.nominal)));
+        }
+    }
+    void editSeveralSurfaces()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        const QDir root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        w.resize(1290, 900);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* rows = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* table = tech->findChild<QTableWidget*>("cutPreviewPass");
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        auto* finish = tech->findChild<QDoubleSpinBox*>("profileFinishFeed");
+        auto* speed = tech->findChild<QDoubleSpinBox*>("profileSpeed");
+        auto* rpm = tech->findChild<QDoubleSpinBox*>("profileFixedRpm");
+        auto* reset = tech->findChild<QPushButton*>("profileAutoRpm");
+        auto* picker = tech->findChild<QComboBox*>("profileCutTool");
+        QVERIFY(rows && feed && table && rpm && speed && finish && reset && picker);
+        QTRY_VERIFY(w.isReady() && rows->isVisible() && rows->count() == 6);
+        const auto initial = pf::profileOf(w.parameters());
+        const auto click = [&](int row, Qt::KeyboardModifiers keys = Qt::NoModifier, int x = 56)
+        {
+            rows->scrollToItem(rows->item(row));
+            const auto rect = rows->visualItemRect(rows->item(row));
+            const auto p = QPoint(x > 0 ? x : rect.width() + x, rect.center().y());
+            QCOMPARE(rows->itemAt(p), rows->item(row));
+            QTest::mouseClick(rows->viewport(), Qt::LeftButton, keys, p);
+        };
+        const auto picked = [&]
+        {
+            QSet<QString> result;
+            for (auto* item : rows->selectedItems())
+                result.insert(item->data(Qt::UserRole).toString());
+            return result;
+        };
+        const auto id = [&](int index) { return rows->item(index)->data(Qt::UserRole).toString(); };
+        const QSet<QString> adjacent{id(1), id(2), id(3)};
+        const QSet<QString> separate{id(1), id(3), id(4)};
+        const auto front = id(1), other = id(3);
+        click(1);
+        click(3, Qt::ShiftModifier);
+        QCOMPARE(picked(), adjacent);
+        QVERIFY(!picker->isVisible());
+        const auto joined = rows->viewport()->grab().toImage();
+        const auto factor = joined.devicePixelRatio();
+        const int boundary = qRound(rows->visualItemRect(rows->item(2)).top() * factor);
+        int stripe = -1;
+        for (int x = 0; x < qRound(12 * factor); ++x)
+            if (joined.pixelColor(x, boundary) == pf::ui::accentColor())
+                stripe = x;
+        QVERIFY(stripe >= 0);
+        for (int y = boundary - 4; y <= boundary + 4; ++y)
+            QCOMPARE(joined.pixelColor(stripe, y), pf::ui::accentColor());
+        click(2, Qt::ControlModifier);
+        click(4, Qt::ControlModifier);
+        QCOMPARE(picked(), separate);
+        QVERIFY(rows->viewport()->grab().toImage().pixelColor(stripe, boundary) != pf::ui::accentColor());
+        click(1, Qt::NoModifier, -76);
+        QTRY_VERIFY(feed->hasFocus());
+        const auto beforeBatch = w.parameters();
+        QTest::keyClicks(feed, "0.237");
+        QTest::keyClick(feed, Qt::Key_Return);
+        QCOMPARE(picked(), separate);
+        QTRY_VERIFY(w.isReady());
+        const auto batch = w.parameters();
+        QVERIFY(batch != beforeBatch);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(w.parameters(), beforeBatch);
+        QCOMPARE(picked(), separate);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Y, Qt::ControlModifier);
+        QCOMPARE(w.parameters(), batch);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(picked(), separate);
+        click(3, Qt::NoModifier, -126);
+        QTRY_VERIFY(rpm->hasFocus());
+        QTest::keyClicks(rpm, "357");
+        QTest::keyClick(rpm, Qt::Key_Return);
+        QTRY_VERIFY(w.isReady() && reset->isVisible() && !speed->isEnabled());
+        const auto updated = pf::profileOf(w.parameters());
+        for (int i = 0; i < initial.cuts.size(); ++i)
+        {
+            const auto& a = initial.cuts[i];
+            const auto& b = updated.cuts[i];
+            QCOMPARE(a.surface, b.surface);
+            QCOMPARE(b.feed, separate.contains(b.surface) ? .237 : a.feed);
+            QCOMPARE(b.fixedRpm, separate.contains(b.surface) ? 357 : 0);
+            QCOMPARE(b.finishFeed, a.finishFeed);
+            QCOMPARE(b.speed, a.speed);
+            QCOMPARE(b.tool, a.tool);
+            QCOMPARE(b.depth, a.depth);
+        }
+        QCOMPARE(picked(), separate);
+        QSet<QString> seen;
+        QTRY_VERIFY(table->rowCount() > 2);
+        for (int i = 1; i < table->rowCount(); ++i)
+        {
+            seen.insert(table->item(i, 0)->data(Qt::UserRole + 2).toString());
+            QCOMPARE(table->item(i, 3)->text(), QString("357"));
+        }
+        QCOMPARE(seen, (QSet<QString>{front, other}));
+        auto font = table->horizontalHeader()->font();
+        font.setBold(true);
+        QVERIFY(table->columnWidth(3) >= QFontMetrics(font).horizontalAdvance("об/мин") + 16);
+        const auto beforeSort = w.parameters();
+        for (const auto& action : {"surfaceToolOrder", "surfaceOperationOrder", "surfaceProgramOrder"})
+        {
+            auto* order = tech->findChild<QAbstractButton*>(action);
+            QVERIFY(order && order->isVisible());
+            QTest::mouseClick(order, Qt::LeftButton);
+            QCOMPARE(picked(), separate);
+            QCOMPARE(w.parameters(), beforeSort);
+            if (order->objectName() == "surfaceToolOrder")
+                QCOMPARE(id(3), initial.cuts[4].surface);
+            if (order->objectName() == "surfaceOperationOrder")
+                QCOMPARE(id(1), QString("back"));
+        }
+        QCOMPARE(id(1), front);
+        QCOMPARE(id(3), other);
+        QVERIFY(rows->item(1)->toolTip().contains("357 об/мин"));
+        QTest::mouseClick(reset, Qt::LeftButton);
+        QTRY_VERIFY(w.isReady() && speed->isEnabled() && !reset->isVisible());
+        QVERIFY(rows->item(1)->toolTip().contains("м/мин"));
+        for (const auto& c : pf::profileOf(w.parameters()).cuts)
+            QCOMPARE(c.fixedRpm, 0);
+        click(1);
+        click(2, Qt::ShiftModifier);
+        QCOMPARE(feed->text(), QString("Разные"));
+        QVERIFY(picker->isVisible());
+        feed->setFocus();
+        feed->selectAll();
+        QTest::keyClicks(feed, "0,237");
+        QTest::keyClick(feed, Qt::Key_Return);
+        QCOMPARE(pf::profileOf(w.parameters()).cuts[2].feed, .237);
+        QCOMPARE(rows->selectedItems().size(), 2);
+        QTest::mouseClick(tech->findChild<QToolButton*>("profileNoFinish"), Qt::LeftButton);
+        QVERIFY(!finish->isVisible());
+        const auto after = pf::profileOf(w.parameters());
+        for (int i = 0; i < initial.cuts.size(); ++i)
+            QCOMPARE(after.cuts[i].finishPass, i == 1 || i == 2 ? false : initial.cuts[i].finishPass);
+        click(1);
+        QCOMPARE(rows->selectedItems().size(), 1);
+        QTRY_VERIFY(w.isReady());
+        w.resize(1290, 1530);
+        click(0);
+        click(rows->count() - 1, Qt::ShiftModifier);
+        QTRY_VERIFY(table->rowCount() > 9);
+        if (w.height() >= 1400)
+            QTRY_COMPARE(table->verticalScrollBar()->maximum(), 0);
+        click(1);
+        auto* splitter = tech->findChild<QSplitter*>();
+        QVERIFY(splitter);
+        w.resize(w.minimumSize());
+        QTRY_VERIFY(rows->verticalScrollBar()->maximum() > 0);
+        splitter->setSizes({1, 2000});
+        const auto roomForRows = [&] {
+            for (int i = 0; i < rows->count(); ++i)
+                if (rows->visualItemRect(rows->item(i)).height() < rows->sizeHintForRow(i))
+                    return false;
+            return true;
+        };
+        QTRY_VERIFY(roomForRows());
+        const int right = rows->viewport()->width();
+        const auto* toolHeader = tech->findChild<QAbstractButton*>("surfaceToolOrder");
+        QVERIFY(toolHeader && toolHeader->isVisible());
+        const int afterTool = toolHeader->mapTo(tech, QPoint(toolHeader->width(), 0)).x() -
+                              rows->viewport()->mapTo(tech, QPoint()).x();
+        const auto fm = rows->fontMetrics();
+        QVERIFY(right - afterTool >= fm.horizontalAdvance("Обороты") + fm.horizontalAdvance("Подача, мм/об"));
+        // Click inside the rpm range at the splitter's left stop.
+        click(1, Qt::NoModifier, afterTool + fm.horizontalAdvance("Обороты") / 2);
+        QTRY_VERIFY(rpm->hasFocus());
+        QVERIFY(table->columnWidth(0) >= QFontMetrics(font).horizontalAdvance("Проход") + 12);
+        click(0);
+        click(3, Qt::ShiftModifier);
+        QTRY_VERIFY(w.isReady() && table->rowCount() > 2);
+        const auto wrapped = [&]
+        {
+            for (int i = 1; i < table->rowCount(); ++i)
+                if (table->item(i, 0)->text().contains('\n'))
+                    return i;
+            return 0;
+        };
+        QTRY_VERIFY(wrapped() > 0);
+        const int row = wrapped();
+        QVERIFY(table->rowHeight(row) >= static_cast<QAbstractItemView*>(table)->sizeHintForRow(row));
+        const auto frames = table->item(row, 4)->text();
+        w.resize(1290, 900);
+        splitter->setSizes({620, 480});
+        QTRY_COMPARE(wrapped(), 0);
+        QCOMPARE(table->item(row, 4)->text(), frames);
+    }
+    void mixedToolAndDrillSelection()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
+        auto source = pf::profileOf(p);
+        p.set("autoStockBore", false);
+        p.set("stockBore", 0.);
+        source.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
+        source.tools.append({"spare", "Наружный резец", false, 3, 1, 0, 0, .4});
+        source.drilling = {"axial", .12, 340};
+        source.cuts[1].tool = "spare";
+        source.cuts[1].finishPass = false;
+        source.cuts[1].speed = 95;
+        source.cuts[2].fixedRpm = 380;
+        p.set("turning", source.json());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(p);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* list = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* bit = tech->findChild<QDoubleSpinBox*>("profileDrillRpm");
+        auto* speed = tech->findChild<QDoubleSpinBox*>("profileSpeed");
+        auto* finish = tech->findChild<QDoubleSpinBox*>("profileFinishFeed");
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        auto* rpm = tech->findChild<QDoubleSpinBox*>("profileFixedRpm");
+        auto* tool = tech->findChild<QComboBox*>("profileCutTool");
+        auto* reset = tech->findChild<QPushButton*>("profileAutoRpm");
+        auto* on = tech->findChild<QToolButton*>("profileFinishPass");
+        auto* off = tech->findChild<QToolButton*>("profileNoFinish");
+        QVERIFY(tech && list && bit && speed && finish && feed && rpm && tool && reset && on && off);
+        QTRY_VERIFY(list->isVisible() && list->count() == 7);
+        list->setCurrentRow(1);
+        list->setFocus();
+        QTest::keyClick(list, Qt::Key_Down, Qt::ShiftModifier);
+        QCOMPARE(list->selectedItems().size(), 2);
+        QCOMPARE(tool->currentIndex(), -1);
+        QCOMPARE(rpm->text(), QString("Разные"));
+        QVERIFY(!speed->isEnabled() && !finish->isVisible() && !on->isChecked() && !off->isChecked());
+        QTest::mouseClick(reset, Qt::LeftButton);
+        QVERIFY(speed->isEnabled() && speed->text() == "Разные");
+        const auto automatic = pf::profileOf(w.parameters());
+        QCOMPARE(automatic.cuts[1].speed, 95.);
+        QCOMPARE(automatic.cuts[2].speed, source.cuts[2].speed);
+        QCOMPARE(automatic.cuts[2].fixedRpm, 0);
+        QTest::mouseClick(on, Qt::LeftButton);
+        QVERIFY(finish->isVisible());
+        tool->setCurrentIndex(tool->findData("spare"));
+        finish->setValue(.117);
+        speed->setValue(97.);
+        const auto both = pf::profileOf(w.parameters());
+        for (const int index : {1, 2})
+        {
+            QCOMPARE(both.cuts[index].tool, "spare");
+            QCOMPARE(both.cuts[index].speed, 97.);
+            QCOMPARE(both.cuts[index].finishFeed, .117);
+            QVERIFY(both.cuts[index].finishPass);
+        }
+        QCOMPARE(both.cuts.front().tool, source.cuts.front().tool);
+        QTRY_VERIFY(w.isReady());
+        QListWidgetItem* drill = nullptr;
+        for (int i = 0; i < list->count(); ++i)
+            if (list->item(i)->data(Qt::UserRole).toString() == "drill")
+                drill = list->item(i);
+        QVERIFY(drill);
+        list->scrollToItem(drill);
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::ControlModifier,
+                          QPoint(55, list->visualItemRect(drill).center().y()));
+        QCOMPARE(list->selectedItems().size(), 3);
+        QVERIFY(!tool->isVisible() && !speed->isVisible() && !finish->isVisible() && bit->isVisible());
+        QCOMPARE(feed->text(), QString("Разные"));
+        QCOMPARE(bit->text(), QString("Разные"));
+        feed->setValue(.156);
+        bit->setValue(423);
+        QTRY_VERIFY(w.isReady());
+        auto mixed = pf::profileOf(w.parameters());
+        QCOMPARE(mixed.drilling.rpm, 423);
+        QCOMPARE(mixed.drilling.feed, .156);
+        for (const int index : {1, 2})
+        {
+            QCOMPARE(mixed.cuts[index].feed, .156);
+            QCOMPARE(mixed.cuts[index].fixedRpm, 423);
+            QCOMPARE(mixed.cuts[index].finishFeed, .117);
+        }
+        QCOMPARE(mixed.cuts[0].feed, source.cuts[0].feed);
+        QCOMPARE(mixed.cuts[0].fixedRpm, 0);
+        auto* passes = tech->findChild<QTableWidget*>("cutPreviewPass");
+        QTRY_VERIFY(passes && passes->rowCount() > 2);
+        int target = 0;
+        for (int i = 1; i < passes->rowCount(); ++i)
+            if (passes->item(i, 0)->data(Qt::UserRole + 2).toString() == "drill")
+                target = i;
+        QVERIFY(target > 0);
+        QSignalSpy opened(tech, &pf::ui::ProfileView::programRequested);
+        auto* link = passes->item(target, 4);
+        const auto line = link->data(Qt::UserRole).toInt();
+        passes->scrollToItem(link);
+        QTest::mouseClick(passes->viewport(), Qt::LeftButton, Qt::NoModifier, passes->visualItemRect(link).center());
+        QCOMPARE(opened.size(), 1);
+        QCOMPARE(opened.front().at(1).toString(), "drill");
+        QCOMPARE(opened.front().at(2).toInt(), line);
+        QTRY_VERIFY(w.inspection->isVisible());
+    }
+    void profileRouteListFitsAvailableHeight()
+    {
+        pf::Parameters parameters;
+        pf::TurningProfile profile;
+        for (int i = 0; i < 12; ++i)
+            profile.outer.append({QString("od%1").arg(i + 1), {86. - i * 2}, {26.}});
+        pf::proposeRoute(profile, parameters);
+        parameters.set("turning", profile.json());
+        pf::ui::ProfileView tech(true);
+        tech.setParameters(pf::resolveProfile(parameters));
+        tech.setSection(2);
+        auto* list = tech.findChild<QListWidget*>("profileSurfaces");
+        QVERIFY(list && list->count() == profile.cuts.size());
+        auto* form = list->parentWidget()->findChild<QScrollArea*>();
+        QVERIFY(form);
+        const auto margins = list->parentWidget()->layout()->contentsMargins();
+        QCOMPARE(margins.left(), pf::ui::ContentSideInset);
+        QCOMPARE(margins.right(), pf::ui::ContentSideInset);
+        QCOMPARE(form->widget()->layout()->contentsMargins().left(), 0);
+        for (const int height : {1500, 380, 1500})
+        {
+            tech.resize(1100, height);
+            tech.grab();
+            QVERIFY(form->height() >= height * .4);
+            if (height == 380)
+                QVERIFY(list->verticalScrollBar()->maximum() > 0);
+            else
+            {
+                QCOMPARE(list->verticalScrollBar()->maximum(), 0);
+                QVERIFY(list->viewport()->rect().contains(list->visualItemRect(list->item(list->count() - 1))));
+            }
+        }
+        profile.outer[2].name = "Посадка под подшипник";
+        profile.outer[2].length.nominal = 24.5;
+        parameters.set("turning", profile.json());
+        tech.setParameters(parameters);
+        QListWidgetItem* edited = nullptr;
+        for (int i = 0; i < list->count(); ++i)
+        {
+            auto* row = list->item(i);
+            const auto id = row->data(Qt::UserRole).toString();
+            if (id == "od3")
+                edited = row;
+            if (id == "front" || id == "back")
+                QVERIFY(!row->text().contains("Ø"));
+        }
+        QVERIFY(edited);
+        for (const auto& text : {edited->text(), edited->toolTip(), edited->data(Qt::AccessibleTextRole).toString()})
+        {
+            QVERIFY(text.contains("Посадка под подшипник"));
+            QVERIFY(text.contains("Ø82 × 24,5 мм"));
+        }
+        const int row = list->row(edited);
+        list->setFixedWidth(156);
+        tech.grab();
+        QCOMPARE(list->horizontalScrollBarPolicy(), Qt::ScrollBarAlwaysOff);
+        QVERIFY(list->sizeHintForRow(row) > 2 * list->fontMetrics().height());
+        QCOMPARE(list->visualItemRect(edited).width(), list->viewport()->width());
+    }
+    void splitBoreSetupCaption()
+    {
+        pf::Parameters p;
+        p.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"seat", {75.}, {138.}}};
+        profile.inner = {{"bore", {52.}, {138.}}};
+        pf::proposeRoute(profile, p);
+        pf::ui::ProfileView tech(true);
+        auto* label = tech.findChild<QLabel*>("assignedOperation");
+        auto* list = tech.findChild<QListWidget*>("profileSurfaces");
+        QVERIFY(label && list);
+        for (const double length : {138., 55., 138.})
+        {
+            profile.outer.first().length.nominal = length;
+            p.set("turning", profile.json());
+            tech.setParameters(pf::resolveProfile(p));
+            tech.selectCut("bore");
+            const bool split = length == 138.;
+            QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), "bore");
+            QCOMPARE(list->currentItem()->text().contains("010 + 020"), split);
+            QCOMPARE(label->text().contains("020"), split);
+            QCOMPARE(label->text(), split ? QStringLiteral("Операция 010 — 69,8 мм\nОперация 020 — 69,8 мм")
+                                          : QStringLiteral("Операция 010"));
+            QVERIFY(label->wordWrap());
+            if (split)
+            {
+                tech.setSection(1);
+                auto* tools = tech.findChild<QTableWidget*>("profileToolLibrary");
+                tools->setCurrentCell(toolRow(tools, "boring"), 0);
+                auto* fit = tech.findChild<QDoubleSpinBox*>("profileReach");
+                QVERIFY(fit && fit->toolTip().contains("69,8") && !fit->toolTip().contains("138"));
+                QVERIFY(fit->toolTip().contains("010") && fit->toolTip().contains("020"));
+                tech.selectCut("bore");
+            }
+        }
+        if (!output.isEmpty())
+        {
+            tech.resize(970, 690);
+            tech.show();
+            screenshot(tech, "transition-split-depths");
+        }
+    }
+    void cutEditorsFromProgram()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
+        auto profile = pf::profileOf(p);
+        p.set("autoStockBore", false);
+        p.set("stockBore", 0.);
+        profile.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
+        profile.drilling = {"axial", .12, 340};
+        p.set("turning", profile.json());
+        pf::ui::Window w;
+        w.resize(960, 480);
+        QVERIFY(showActive(w));
+        w.setParameters(p);
+        w.selectMachiningSection(0);
+        QTRY_VERIFY(w.isReady());
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* tree = w.inspection->manager;
+        auto* list = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* summary = tech->findChild<QLabel*>("cutPreviewSummary");
+        auto* pass = tech->findChild<QTableWidget*>("cutPreviewPass");
+        auto* open = w.findChild<QToolButton*>("returnToSection");
+        auto* finish = tech->findChild<QDoubleSpinBox*>("profileFinishFeed");
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        auto* rpm = tech->findChild<QDoubleSpinBox*>("profileDrillRpm");
+        auto* speed = tech->findChild<QDoubleSpinBox*>("profileSpeed");
+        QVERIFY(tree && list && summary && pass && open && finish && feed && rpm && speed);
+        const auto program = w.currentProject()->programs.first();
+        const auto& steps = program.transitions;
+        int rough = -1, fine = -1, drill = -1;
+        for (int i = 0; i < steps.size(); ++i)
+        {
+            if (steps[i].kind == "drill")
+                drill = i;
+            else if (!steps[i].finishing && steps[i].strokes.size() >= 2)
+                rough = i;
+        }
+        QVERIFY(rough >= 0 && drill >= 0);
+        for (int i = 0; i < steps.size(); ++i)
+            if (steps[i].surface == steps[rough].surface && steps[i].finishing)
+                fine = i;
+        QVERIFY(fine >= 0);
+        const auto click = [&](int row, int field)
+        {
+            auto* step = tree->topLevelItem(0)->child(row);
+            step->setExpanded(true);
+            auto* node = step->child(field);
+            tree->scrollToItem(node);
+            const auto rect = tree->visualItemRect(node);
+            const QPoint position(rect.right() - 24, rect.center().y());
+            QCOMPARE(tree->itemAt(position), node);
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, position);
+        };
+        click(fine, 1);
+        QTRY_VERIFY(finish->hasFocus() && finish->visibleRegion().boundingRect().contains(finish->rect()));
+        QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), steps[fine].surface);
+        QCOMPARE(finish->value(), steps[fine].feed);
+        QCOMPARE(feed->value(), steps[rough].feed);
+        QVERIFY(pass->currentRow() > 0 && pass->item(pass->currentRow(), 0)->text().contains("Чистовой"));
+        QVERIFY(summary->text().contains(pf::localized(steps[fine].rpm) + " об/мин"));
+        const auto row = list->visualItemRect(list->currentItem());
+        const int half = std::max(list->fontMetrics().horizontalAdvance("0,001") + 12,
+                                   list->fontMetrics().horizontalAdvance("Чист.") + 16);
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          {row.right() - 8 - 3 * half / 2, row.center().y()});
+        QTRY_VERIFY(feed->hasFocus());
+        QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          {row.right() - 8 - half / 2, row.center().y()});
+        QTRY_VERIFY(finish->hasFocus());
+        const double changed = finish->value() + .01;
+        finish->setValue(changed);
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(pass->currentRow() > 0 && pass->item(pass->currentRow(), 0)->text().contains("Чистовой"));
+        QVERIFY(list->currentItem()->toolTip().contains(pf::localized(changed)));
+        QVERIFY(open->isVisible() && open->text().contains("УП"));
+        open->click();
+        QCOMPARE(w.inspection->selectedTransitions(), QSet<QString>{steps[fine].id});
+        QCOMPARE(w.currentProject()->programs.first().transitions[fine].feed, changed);
+        QCOMPARE(w.currentProject()->programs.first().transitions[rough].feed, steps[rough].feed);
+        click(rough, 2);
+        QTRY_VERIFY(speed->hasFocus());
+        QVERIFY(!rpm->isVisible());
+        pass->setCurrentCell(2, 0);
+        const auto caption = pass->currentItem()->text();
+        auto* path = tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath");
+        Q_EMIT path->blockClicked(steps[rough].blocks[steps[rough].strokes.first().moveCount], Qt::NoModifier);
+        QCOMPARE(w.inspection->selectedTransitions(), QSet<QString>{steps[rough].id});
+        QTest::keyClick(tree, Qt::Key_F2);
+        QTRY_VERIFY(feed->hasFocus());
+        QCOMPARE(pass->currentItem()->text(), caption);
+        QTest::keyClick(&w, Qt::Key_Left, Qt::AltModifier);
+        QTRY_VERIFY(w.inspection->isVisible());
+        click(drill, 2);
+        QTRY_VERIFY(rpm->hasFocus() && !speed->isVisible());
+        QCOMPARE(rpm->value(), 340.);
+        QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), "drill");
+        QVERIFY(summary->text().contains("340 об/мин"));
+    }
+    void independentFinishToolAndPendingPreview()
+    {
+        QTemporaryDir tmp;
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto file = tmp.filePath("two-tools.pfpart");
+        pf::ui::Window w;
+        w.resize(1190, 850);
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        prepareImported(w, file);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        const auto surface = pf::profileOf(w.parameters()).outer.first().id;
+        tech->selectCut(surface);
+        auto* rough = tech->findChild<QComboBox*>("profileCutTool");
+        auto* fine = tech->findChild<QComboBox*>("profileFinishTool");
+        auto* together = tech->findChild<QToolButton*>("profileFinishPass");
+        auto* single = tech->findChild<QToolButton*>("profileNoFinish");
+        auto* pass = tech->findChild<QTableWidget*>("cutPreviewPass");
+        auto* path = tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath");
+        auto* catalog = tech->findChild<QTableWidget*>("standardToolLibrary");
+        auto* add = tech->findChild<QPushButton*>("addStandardTool");
+        QVERIFY(rough && fine && together && single && pass && path && catalog && add);
+        QTRY_VERIFY(fine->isVisible() && path->isVisible());
+        const auto original = rough->currentData().toString();
+        QVERIFY(!original.isEmpty() && fine->currentData().toString().isEmpty());
+        QTest::mouseClick(fine, Qt::LeftButton);
+        auto* menu = fine->findChild<QMenu*>("finishToolMenu");
+        QVERIFY(menu);
+        QTRY_VERIFY(menu->isVisible());
+        auto* action = menu->findChild<QAction*>("catalogForFinish");
+        QVERIFY(action);
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
+        QTRY_VERIFY(catalog->isVisible());
+        int choice = -1;
+        for (int i = 0; i < catalog->rowCount(); ++i)
+            if (!catalog->isRowHidden(i) && catalog->item(i, 0) && catalog->item(i, 0)->text().contains("чистовой"))
+            {
+                choice = i;
+                break;
+            }
+        QVERIFY(choice >= 0);
+        catalog->setCurrentCell(choice, 0);
+        QTest::mouseClick(add, Qt::LeftButton);
+        QTRY_VERIFY(w.isReady() && fine->isVisible() && path->isVisible());
+        const auto separate = fine->currentData().toString();
+        QVERIFY(!separate.isEmpty() && original != separate);
+        QCOMPARE(rough->currentData().toString(), original);
+        const auto profile = pf::profileOf(w.parameters());
+        const auto* tool = profile.tool(separate);
+        QVERIFY(tool && profile.tool(original));
+        const auto number = QString::number(tool->number);
+        const auto initial = path->geometry();
+        QTest::mouseClick(single, Qt::LeftButton);
+        QVERIFY(!w.isReady() && path->isVisible() && !fine->isVisible());
+        QVERIFY(path->testAttribute(Qt::WA_TransparentForMouseEvents));
+        Q_EMIT path->blockClicked(0, Qt::NoModifier);
+        QVERIFY(!w.inspection->isVisible());
+        QTRY_VERIFY(w.isReady() && !path->testAttribute(Qt::WA_TransparentForMouseEvents));
+        QCOMPARE(path->geometry(), initial);
+        for (int i = 1; i < pass->rowCount(); ++i)
+            QCOMPARE(pass->item(i, 1)->text(), QString::number(profile.tool(original)->number));
+        QTest::mouseClick(together, Qt::LeftButton);
+        QVERIFY(path->isVisible() && fine->isVisible());
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(path->geometry(), initial);
+        QCOMPARE(fine->currentData().toString(), separate);
+        w.selectMachiningSection(2);
+        auto* library = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* drawing = tech->findChild<pf::ui::ProfileSection*>();
+        QVERIFY(library && drawing && drawing->isVisible());
+        const auto selectedTool = [&] {
+            auto* item = library->item(library->currentRow(), 0);
+            return item ? item->data(Qt::UserRole).toString() : QString{};
+        };
+        QCOMPARE(selectedTool(), separate);
+        Q_EMIT drawing->surfacePicked(surface);
+        QCOMPARE(selectedTool(), separate);
+        QVERIFY(w.saveProject(file) && w.openProject(file));
+        w.selectMachiningSection(3);
+        tech->selectCut(surface);
+        QTRY_VERIFY(w.isReady() && pass->isVisible() && pass->rowCount() > 2);
+        QCOMPARE(rough->currentData().toString(), original);
+        QCOMPARE(fine->currentData().toString(), separate);
+        QCOMPARE(pass->item(1, 1)->text(), QString::number(profile.tool(original)->number));
+        const int last = pass->rowCount() - 1;
+        QCOMPARE(pass->item(last, 1)->text(), number);
+        auto* link = pass->item(last, 4);
+        const auto first = link->text().section(QChar(0x2013), 0, 0);
+        QVERIFY(first.startsWith('N'));
+        pass->scrollToItem(link);
+        QTest::mouseClick(pass->viewport(), Qt::LeftButton, Qt::NoModifier, pass->visualItemRect(link).center());
+        QTRY_VERIFY(w.inspection->isVisible());
+        QVERIFY(w.inspection->code->textCursor().block().text().startsWith(first + " "));
+    }
+
+    void transitionPreviewTracksGeneratedProgram()
+    {
+        pf::ui::Window w;
+        w.resize(1080, 750);
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        const auto shape = pf::profileOf(w.parameters());
+        const auto surface = shape.outer.first().id;
+        tech->selectCut(surface);
+        QVERIFY(!tech->findChild<QToolButton*>("viewPasses"));
+        auto* pass = tech->findChild<QTableWidget*>("cutPreviewPass");
+        auto* toolbar = tech->findChild<pf::ui::DrawingToolbar*>();
+        auto* path = tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath");
+        auto* summary = tech->findChild<QLabel*>("cutPreviewSummary");
+        auto* notice = tech->findChild<QLabel*>("cutPreviewNotice");
+        auto* rough = tech->findChild<QToolButton*>("cutPreviewRoughing");
+        auto* fine = tech->findChild<QToolButton*>("cutPreviewFinishing");
+        QVERIFY(!tech->findChild<QToolButton*>("cutPreviewNext"));
+        QVERIFY(!tech->findChild<QToolButton*>("cutPreviewPrevious"));
+        QVERIFY(!tech->findChild<QPushButton*>("cutPreviewOpen"));
+        auto* depth = tech->findChild<QDoubleSpinBox*>("profileDepth");
+        QVERIFY(toolbar && !toolbar->isVisible() && pass && path && summary && notice && rough && fine && depth);
+        QTRY_VERIFY(w.isReady() && path->isVisible());
+        auto* rapid = tech->findChild<QToolButton*>("cutPreviewRapids");
+        QVERIFY(rapid && rapid->isVisible() && rapid->isChecked());
+        const auto rapidPath = path->grab().toImage();
+        QTest::mouseClick(rapid, Qt::LeftButton);
+        QVERIFY(!rapid->isChecked() && path->grab().toImage() != rapidPath);
+        QTest::mouseClick(rapid, Qt::LeftButton);
+        const auto original = summary->text();
+        const auto firstImage = path->grab().toImage();
+        depth->setValue(120.);
+        QVERIFY(!w.isReady() && notice->isVisible() && !path->isVisible() && !pass->isVisible());
+        QVERIFY(notice->text().contains("глубину"));
+        depth->setValue(.75);
+        QVERIFY(!path->isVisible());
+        QTRY_VERIFY(w.isReady() && path->isVisible());
+        QVERIFY(original != summary->text() && path->grab().toImage() != firstImage);
+        QSet<QString> ids;
+        int passes = 0;
+        double deepest = 0, time = 0;
+        for (const auto& step : w.currentProject()->programs.first().transitions)
+            if (step.surface == surface)
+            {
+                ids.insert(step.id);
+                passes += step.passCount();
+                deepest = std::max(deepest, step.actualMaximumDepth());
+                time += step.cutMinutes;
+            }
+        QVERIFY(passes > 1 && pass->currentRow() == 0 && pass->currentItem()->text() == QString("Все проходы (%1)").arg(passes));
+        QCOMPARE(pass->rowCount(), passes + 1);
+        QVERIFY(summary->text().contains(pf::localized(deepest) + " мм"));
+        QVERIFY(summary->text().contains(pf::localized(time, 3) + " мин"));
+        screenshot(w, "transition-preview");
+        auto* focus = tech->findChild<QToolButton*>("cutPreviewFitSelection");
+        auto* reset = tech->findChild<QToolButton*>("cutPreviewFitTrajectory");
+        QVERIFY(focus && focus->isVisible() && reset && reset->isVisible());
+        QVERIFY(pass->item(1, 4)->text().contains('N') && pass->item(1, 2)->text().contains('X'));
+        const auto location = [tech](QWidget* item) { return item->mapTo(tech, QPoint()); };
+        const auto top = location(path).y();
+        QVERIFY(location(pass).x() + pass->width() <= location(path).x());
+        for (auto* control : QList<QWidget*>{focus, reset, rough, fine, rapid})
+            QVERIFY(location(control).y() + control->height() <= top);
+        QVERIFY(location(focus).x() < location(reset).x() && location(reset).x() < location(rapid).x());
+        auto* details = tech->findChild<QPushButton*>("cutToolDetails");
+        auto* heading = tech->findChild<QLabel*>("toolHeading");
+        auto* nose = tech->findChild<QDoubleSpinBox*>("profileNose");
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        QVERIFY(!details && heading && nose && tools && !tools->isVisible());
+        QVERIFY(rough->isVisible() && fine->isVisible() && pass->isVisible());
+        const auto all = path->grab().toImage();
+        rough->click();
+        QVERIFY(!rough->isChecked() && path->grab().toImage() != all);
+        const auto choosePass = [pass](int row)
+        {
+            pass->scrollToItem(pass->item(row, 0));
+            QTest::mouseClick(pass->viewport(), Qt::LeftButton, Qt::NoModifier, pass->visualItemRect(pass->item(row, 0)).center());
+            QCOMPARE(pass->currentRow(), row);
+        };
+        choosePass(1);
+        QVERIFY(rough->isChecked());
+        QTest::keyClick(pass, Qt::Key_Up);
+        QCOMPARE(pass->currentRow(), 0);
+        QCOMPARE(path->grab().toImage(), all);
+        choosePass(passes);
+        QVERIFY(pass->currentItem()->text().contains("Чистовой"));
+        fine->click();
+        QCOMPARE(pass->currentRow(), 0);
+        fine->click();
+        w.selectMachiningSection(2);
+        w.resize(1260, 1300);
+        QTRY_VERIFY(nose->isVisible() && heading->isVisible() && tools->isVisible());
+        QApplication::processEvents();
+        QVERIFY(location(heading).y() - location(tools).y() - tools->height() < 24);
+        QTRY_VERIFY(location(nose).y() - location(heading).y() - heading->height() < 24);
+        w.selectMachiningSection(3);
+        tech->selectCut(surface);
+        w.resize(1080, 750);
+        QApplication::processEvents();
+        const auto scale = [&] { return path->projectPoint(1, 0).x() - path->projectPoint(0, 0).x(); };
+        const double fullScale = scale();
+        focus->click();
+        QVERIFY(scale() > fullScale);
+        reset->click();
+        QCOMPARE(scale(), fullScale);
+        Q_EMIT path->blockClicked(0, Qt::NoModifier);
+        QVERIFY(w.inspection->isVisible());
+        QCOMPARE(w.inspection->selectedTransitions(), ids);
+        QVERIFY(!w.inspection->code->extraSelections().isEmpty());
+        w.selectMachiningSection(3);
+        QVERIFY(path->isVisible());
+        path->grab();
+        const auto& program = w.currentProject()->programs.first();
+        const auto& moves = program.verification.moves;
+        const auto selected = w.inspection->code->extraSelections().first();
+        QCOMPARE(w.inspection->code->textCursor().blockNumber(), selected.cursor.blockNumber());
+        QSignalSpy hit(path, &pf::ui::TrajectoryCanvas::blockClicked);
+        for (qsizetype i = 1; i < moves.size(); ++i)
+        {
+            const auto& a = moves[i - 1];
+            const auto& b = moves[i];
+            if (b.mode != "G1" || a.tool != b.tool || std::abs(a.z - b.z) < 5 ||
+                !std::any_of(program.transitions.cbegin(), program.transitions.cend(),
+                    [&](const pf::Transition& step) { return step.surface == surface && step.blocks.contains(b.line); }))
+                continue;
+            const auto point = path->projectPoint((a.z + b.z) / 2., (a.x + b.x) / 4.).toPoint();
+            QTest::mouseClick(path, Qt::LeftButton, Qt::NoModifier, point);
+            break;
+        }
+        QCOMPARE(hit.size(), 1);
+        QVERIFY(w.inspection->isVisible());
+        const auto clickedLine = hit.first().first().toInt();
+        const auto clicked = std::find_if(moves.cbegin(), moves.cend(), [clickedLine](const pf::ParsedMove& move)
+            { return move.line == clickedLine; });
+        QVERIFY(clicked != moves.cend());
+        QCOMPARE(w.inspection->code->textCursor().blockNumber(), clicked->physicalLine - 1);
+        auto* back = w.findChild<QToolButton*>("returnToSection");
+        QVERIFY(back && back->isVisible());
+        back->click();
+        QVERIFY(path->isVisible() && !back->isVisible());
+        tech->selectCut("back");
+        QVERIFY(summary->isVisible() && summary->toolTip().contains("020"));
+        Q_EMIT path->blockClicked(0, Qt::NoModifier);
+        QCOMPARE(w.inspection->setupIds()[w.inspection->setupIndex()], QString("020"));
+        w.selectMachiningSection(2);
+        QVERIFY(toolbar->isVisible() && !path->isVisible() && tech->findChild<pf::ui::ProfileSection*>()->isVisible());
+    }
+    void boringEntryDepthAndPasses()
+    {
+        pf::Parameters p;
+        p.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"body", {40.}, {40.}}};
+        profile.inner = {{"bore", {24.}, {40.}}};
+        pf::proposeRoute(profile, p);
+        for (auto& step : profile.cuts)
+            if (step.surface == "bore")
+            {
+                step.finishPass = false;
+                step.feed = .2;
+                step.depth = 1.;
+            }
+        for (auto& tool : profile.tools)
+            if (tool.id == "boring")
+            {
+                tool.name = "Оправка 16";
+                tool.minBore = 16.;
+                tool.reach = 45.;
+            }
+        p.set("turning", profile.json());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(p);
+        w.selectMachiningSection(2);
+        QCOMPARE(w.parameters().n("stockBore"), 22.);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        auto* minimum = tech->findChild<QDoubleSpinBox*>("profileMinBore");
+        QVERIFY(minimum->toolTip().contains("Ø18 мм") && minimum->toolTip().contains("Запас 2 мм"));
+        const auto depthLine = minimum->toolTip().section('\n', 1, 1);
+        QVERIFY(depthLine.contains("Запас"));
+        minimum->setValue(20);
+        QVERIFY(minimum->toolTip().contains("Не хватает 2 мм"));
+        QCOMPARE(minimum->toolTip().section('\n', 1, 1), depthLine);
+        minimum->setValue(16);
+        w.selectMachiningSection(3);
+        tech->selectCut("bore");
+        auto* summary = tech->findChild<QLabel*>("cutPreviewSummary");
+        auto* pass = tech->findChild<QTableWidget*>("cutPreviewPass");
+        auto* path = tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath");
+        QTRY_VERIFY(w.isReady() && summary->isVisible());
+        QVERIFY(pass->rowCount() == 2 && pass->isVisible() && pass->isRowHidden(0) && pass->currentRow() == 1);
+        tech->findChild<QDoubleSpinBox*>("profileDepth")->setValue(.5);
+        QTRY_VERIFY(w.isReady() && pass->isVisible());
+        QCOMPARE(pass->rowCount(), 3);
+        QVERIFY(!pass->isRowHidden(0) && pass->item(0, 0)->text().contains("(2)"));
+        const auto displayedMinutes = [summary] {
+            return summary->text().section("<b>", -1).section(' ', 0, 0).replace(',', '.').toDouble();
+        };
+        const auto initialTime = displayedMinutes();
+        QVERIFY(initialTime > 0);
+        const auto before = path->grab().toImage();
+        tech->findChild<QDoubleSpinBox*>("profileFeed")->setValue(.1);
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(qAbs(displayedMinutes() - 2 * initialTime) <= .0015);
+        QCOMPARE(path->grab().toImage(), before);
+        const auto position = path->projectPoint(0, 0);
+        pass->setCurrentCell(1, 0);
+        QVERIFY(pass->item(1, 2)->text().contains("X 23") && summary->text().contains("23 мм"));
+        const auto first = path->grab().toImage();
+        QVERIFY(first != before);
+        QCOMPARE(path->projectPoint(0, 0), position);
+        pass->setCurrentCell(2, 0);
+        QVERIFY(pass->item(2, 2)->text().contains("X 24") && summary->text().contains("24 мм"));
+        QVERIFY(path->grab().toImage() != first);
+        QCOMPARE(path->projectPoint(0, 0), position);
+        screenshot(w, "boring-second-pass");
+        const auto& steps = w.currentProject()->programs.first().transitions;
+        const auto boreStep = std::find_if(steps.cbegin(), steps.cend(), [](const auto& t) { return t.surface == "bore"; });
+        QVERIFY(boreStep != steps.cend() && boreStep->strokes.size() >= 2);
+        Q_EMIT path->blockClicked(boreStep->blocks[boreStep->strokes.first().moveCount], Qt::NoModifier);
+        const auto& job = w.currentProject()->programs[w.inspection->setupIndex()];
+        const auto line = w.inspection->code->textCursor().blockNumber() + 1;
+        const auto selected = std::find_if(job.verification.moves.cbegin(), job.verification.moves.cend(),
+            [line](const auto& move) { return move.physicalLine == line; });
+        QVERIFY(selected != job.verification.moves.cend());
+        QCOMPARE(selected->x, 24.);
+
+        profile.outer.first().length.nominal = 52.;
+        profile.resolveSizes();
+        p.set("turning", profile.json());
+        w.setParameters(p);
+        w.selectMachiningSection(2);
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        QVERIFY(minimum->toolTip().contains("Запас 2 мм"));
+        // A single pass no longer reaches through. Check the actual two-sided plan first.
+        QVERIFY(minimum->toolTip().contains("010 — ") && minimum->toolTip().contains("020 — "));
+        QVERIFY(minimum->toolTip().section('\n', 1, 1) != depthLine);
+        QVERIFY(minimum->toolTip().section('\n', 1, 1).contains("Запас"));
+        tech->findChild<QDoubleSpinBox*>("profileReach")->setValue(20);
+        QVERIFY(minimum->toolTip().section('\n', 1, 1).contains("Не хватает"));
+        QVERIFY(!minimum->toolTip().contains("020 — ") || !minimum->toolTip().contains("010 — "));
+    }
+    void catalogRechecksBoreDepth()
+    {
+        pf::Parameters p;
+        p.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"seat", {75.}, {110.}}};
+        profile.inner = {{"bore", {52.}, {110.}}};
+        pf::proposeRoute(profile, p);
+        p.set("turning", profile.json());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(pf::resolveProfile(p));
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        tech->selectCut("bore");
+        auto* picker = tech->findChild<QComboBox*>("profileCutTool");
+        auto* search = tech->findChild<QLineEdit*>("standardToolSearch");
+        auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+        auto* apply = tech->findChild<QPushButton*>("addStandardTool");
+        auto* summary = tech->findChild<QLabel*>("assignedOperation");
+        QVERIFY(picker && search && uses && apply && summary);
+        const auto choose = [&] {
+            pickForSurface(w, picker->currentData().toString(), "bore");
+            QTRY_VERIFY(search->isVisible() && apply->isVisible());
+        };
+        QTRY_VERIFY(w.isReady());
+        const auto original = w.parameters();
+        QCOMPARE(summary->text(), "Операция 010");
+        choose();
+        search->setText("Ø20 100");
+        QCOMPARE(w.parameters().json(), original.json());
+        auto* selection = tech->findChild<QLabel*>("catalogSelectionInfo");
+        QVERIFY(!uses->isVisible() && selection && selection->isVisible());
+        screenshot(w, "catalog-two-setups");
+        QVERIFY(selection->text().contains("010 — 55,8 мм · 020 — 55,8 мм"));
+        QVERIFY(apply->isEnabled());
+        QTest::mouseClick(apply, Qt::LeftButton);
+        w.selectMachiningSection(3);
+        tech->selectCut("bore");
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(summary->text(), "Операция 010 — 55,8 мм\nОперация 020 — 55,8 мм");
+        choose();
+        search->setText("A32T");
+        QVERIFY(selection->text().contains("010 — 112 мм"));
+        QVERIFY(!selection->text().contains("020"));
+        QVERIFY(apply->isEnabled());
+        QTest::mouseClick(apply, Qt::LeftButton);
+        w.selectMachiningSection(3);
+        tech->selectCut("bore");
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(summary->text(), "Операция 010");
+    }
+    void splitBorePreviewSelectsBothSetups()
+    {
+        pf::Parameters p;
+        p.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"seat", {75.}, {138.}}};
+        profile.inner = {{"bore", {52.}, {138.}}};
+        pf::proposeRoute(profile, p);
+        p.set("turning", profile.json());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(p);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        tech->selectCut("bore");
+        QTRY_VERIFY(w.isReady());
+        auto* setups = tech->findChild<pf::ui::SetupSelector*>("cutPreviewSetups");
+        auto* summary = tech->findChild<QLabel*>("cutPreviewSummary");
+        QVERIFY(setups && setups->isVisible() && summary->toolTip().contains("010"));
+        setups->button(1)->click();
+        QVERIFY(summary->toolTip().contains("020"));
+        Q_EMIT tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath")->blockClicked(0, Qt::NoModifier);
+        QCOMPARE(w.inspection->setupIds()[w.inspection->setupIndex()], QString("020"));
+        QVERIFY(!w.inspection->selectedTransitions().isEmpty());
+        for (const auto& step : w.currentProject()->programs.last().transitions)
+            QCOMPARE(w.inspection->selectedTransitions().contains(step.id), step.surface == "bore");
+    }
+    void profileRouteDiameterCaptions()
+    {
+        pf::TurningProfile profile;
+        profile.outer = {{"od1", {82.}, {26.}}, {"od2", {94.}, {13.}}, {"od3", {78.}, {23.}}, {"od4", {68.}, {20.}}};
+        profile.inner = {{"id1", {66.}, {16.}}, {"id2", {52.}, {46.}}, {"id3", {58.}, {20.}}};
+        profile.outer[2].name = "Посадка";
+        pf::ui::ProfileSection sheet;
+        sheet.showProfile(profile);
+        for (const auto size : {QSize(1016, 690), QSize(510, 400)})
+            for (const QString& selected : {QString{}, QString("od3")})
+            {
+                sheet.resize(size);
+                sheet.setSelection(selected.isEmpty() ? QStringList{} : QStringList{selected});
+                sheet.grab();
+                const auto fm = sheet.fontMetrics();
+                const auto axial = sheet.dimensionBounds("od1", false);
+                const double scale = axial.height() / pf::ui::measureDimensionLabel(fm, 26, 0, 0, false, true).bounds.height();
+                const double minimumGap = 5.9 * scale;
+                QVERIFY(sheet.dimensionLine("od1", false).y1() - axial.bottom() >= minimumGap);
+                QPainterPath contour;
+                const auto outline = pf::profileOutline(profile);
+                for (int sign : {-1, 1})
+                    for (qsizetype i = 0; i < outline.points.size(); ++i)
+                    {
+                        const auto a = outline.points[i], b = outline.points[(i + 1) % outline.points.size()];
+                        contour.moveTo(sheet.projectPoint(a.x(), sign * a.y()));
+                        contour.lineTo(sheet.projectPoint(b.x(), sign * b.y()));
+                    }
+                for (const auto& edge : pf::sectionProjectionEdges(profile))
+                {
+                    contour.moveTo(sheet.projectPoint(edge.x1(), edge.y1()));
+                    contour.lineTo(sheet.projectPoint(edge.x2(), edge.y2()));
+                }
+                QPainterPathStroker clearance;
+                clearance.setWidth(2 * minimumGap);
+                const auto edgesWithMargin = clearance.createStroke(contour);
+                for (const auto* chain : {&profile.outer, &profile.inner})
+                    for (const auto& land : *chain)
+                    {
+                        const auto box = sheet.dimensionBounds(land.id, true);
+                        const auto expected = pf::ui::measureDimensionLabel(fm, land.diameter.nominal, 0, 0, true, true);
+                        QCOMPARE(expected.nominal, "Ø" + pf::localized(land.diameter.nominal));
+                        const auto line = sheet.dimensionLine(land.id, true);
+                        const bool leader = std::abs(line.dx()) > .01;
+                        if (leader)
+                        {
+                            const double radius = land.diameter.nominal / 2;
+                            const auto tip = line.p2();
+                            QCOMPARE(tip.y(), sheet.projectPoint(0, chain == &profile.inner ? radius : -radius).y());
+                            QVERIFY(!box.contains(tip));
+                        }
+                        else
+                            QVERIFY2(std::abs(box.height() - expected.bounds.height() * scale) < .01, qPrintable(land.id));
+                        QVERIFY(QRectF(sheet.rect()).contains(box));
+                        QVERIFY2(!edgesWithMargin.intersects(box), qPrintable(land.id));
+                        if (!leader)
+                            QVERIFY2(line.x1() - box.right() >= minimumGap, qPrintable(land.id));
+                    }
+                // The Ø66 counterbore opens at the first face, including when its label needs an extension.
+                const double middle = sheet.projectPoint(-profile.total() / 2, 0).x();
+                const double opening = sheet.projectPoint(0, 0).x();
+                QVERIFY((sheet.dimensionLine("id1", true).center().x() - middle) * (opening - middle) > 0);
+            }
+    }
+    void profileErrorPanelAcrossPages()
+    {
+        pf::Parameters params;
+        params.set("partName", "Фланцевый переходник");
+        params.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"od1", {82.}, {26.}}, {"od2", {94.}, {13.}}, {"od3", {84.}, {23.}}, {"od4", {75.}, {20.}}};
+        profile.inner = {{"id1", {67.}, {16.}}, {"id2", {42.}, {46.}}, {"id3", {58.}, {20.}}};
+        pf::proposeRoute(profile, params);
+        profile.tools.append({"narrow", "Малая оправка", true, 5, 1, 16., 90., .4, 0.});
+        params.set("turning", profile.json());
+
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        w.setParameters(params, false);
+        showDimensions(w);
+        auto* details = w.findChild<QFrame*>("statusDetails");
+        auto* toggle = w.findChild<QToolButton*>("statusDetailsToggle");
+        auto* table = w.findChild<QTableWidget*>("statusDetailsTable");
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* process = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        QVERIFY(details && toggle && table && part && process);
+        const auto issues = pf::validateProfile(params);
+        QCOMPARE(issues.size(), 1);
+        const auto issue = issues.first().message;
+        for (const auto& fragment : {"T2", "Ø40", "Ø44", "Отверстие 1", "Отверстие 2", "Отверстие 3"})
+            QVERIFY2(issue.contains(fragment), qPrintable(issue));
+        if (!output.isEmpty())
+            QVERIFY(w.saveProject(QDir(output).filePath("Переходник — подбор оправки.pfpart")));
+        QTRY_VERIFY(toggle->isVisible());
+        QTest::mouseClick(toggle, Qt::LeftButton);
+        const auto bounds = [&w](QWidget* item) { return QRect(item->mapTo(&w, QPoint()), item->size()); };
+        const auto previous = QSettings().value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&] { pf::ui::applyTheme(previous); });
+        for (const auto* theme : {"dark", "light"})
+        {
+            pf::ui::applyTheme(theme);
+            showDimensions(w);
+            QTRY_VERIFY(details->isVisible() && table->rowCount() > 0);
+            QCOMPARE(table->rowCount(), pf::validateProfile(params).size());
+            auto* footer = w.findChild<QWidget*>("statusRow");
+            QVERIFY(footer && footer->isVisible());
+            QTRY_COMPARE(bounds(details).bottom() + 1, bounds(footer).top());
+            QCOMPARE(bounds(footer).bottom(), bounds(w.centralWidget()).bottom());
+            QVERIFY(!table->isColumnHidden(2));
+            QCOMPARE(table->item(0, 2)->text(), QString("Выбрать оправку…"));
+            const auto last = table->model()->index(table->rowCount() - 1, 1);
+            QTRY_VERIFY(table->viewport()->rect().contains(table->visualRect(last)));
+            QTRY_VERIFY(bounds(part->dimensionPanel()).bottom() < bounds(details).top());
+            QVERIFY(bounds(part).bottom() < bounds(details).top());
+            const auto dock = bounds(details);
+            screenshot(w, QString("profile-errors-dimensions-") + theme);
+            for (int row = 0; row < table->rowCount(); ++row)
+            {
+                const auto cell = table->visualRect(table->model()->index(row, pf::ui::dark() ? 2 : 1));
+                QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, cell.center());
+                QTRY_VERIFY(w.findChild<QDialog*>("boringToolPicker"));
+                auto* picker = w.findChild<QDialog*>("boringToolPicker");
+                QVERIFY(picker->isVisible());
+                auto* candidates = picker->findChild<QComboBox*>("boringToolCandidates");
+                QVERIFY(candidates && candidates->count() == 1 && candidates->currentData() == "narrow");
+                QVERIFY(candidates->currentText().contains(" D"));
+                const auto* fit = picker->findChild<QLabel*>("replacementFit");
+                QVERIFY(fit && fit->isVisible() && fit->text().contains("Глубина до"));
+                screenshot(*picker, QString("profile-replacement-") + theme);
+                auto* change = picker->findChild<QPushButton*>("replacementCatalog");
+                auto* catalog = picker->findChild<QTableWidget*>("standardToolLibrary");
+                QVERIFY(change && change->isVisible() && catalog && !catalog->isVisible());
+                QTest::mouseClick(change, Qt::LeftButton);
+                QTRY_VERIFY(catalog->isVisible() && !candidates->isVisible());
+                QTest::mouseClick(change, Qt::LeftButton);
+                QTRY_VERIFY(candidates->isVisible() && !catalog->isVisible());
+                QCOMPARE(candidates->currentData().toString(), "narrow");
+                picker->reject();
+                QTRY_VERIFY(!w.findChild<QDialog*>("boringToolPicker"));
+                QTRY_COMPARE(bounds(details), dock);
+            }
+        }
+        w.selectMachiningSection(3);
+        process->selectCut(issues.first().affectedBores.first());
+        auto* assigned = process->findChild<QComboBox*>("profileCutTool");
+        auto* library = process->findChild<QTableWidget*>("profileToolLibrary");
+        auto* detailsButton = process->findChild<QPushButton*>("cutToolDetails");
+        auto* uses = process->findChild<QTableWidget*>("toolSurfaces");
+        QVERIFY(assigned && library && !detailsButton && uses);
+        QVERIFY(assigned->isVisible() && !library->isVisible());
+        const auto oldId = assigned->currentData();
+        w.selectMachiningSection(2);
+        library->setCurrentCell(toolRow(library, oldId.toString()), 0);
+        QCOMPARE(uses->rowCount(), 3);
+        screenshot(w, "boring-tool-uses");
+        auto* surface = uses->item(2, 1);
+        QVERIFY(surface->text().contains("Отверстие"));
+        QTest::mouseClick(uses->viewport(), Qt::LeftButton, {}, uses->visualItemRect(surface).center());
+        QTRY_VERIFY(uses->currentRow() == 2 && atNavigationSection(w, 1, 1));
+        w.selectMachiningSection(3);
+        QTRY_VERIFY(assigned->isVisible() && assigned->currentData() == oldId);
+        auto* replacement = process->findChild<QPushButton*>("replaceBoringTool");
+        QVERIFY(replacement && replacement->isVisible());
+        QTest::mouseClick(replacement, Qt::LeftButton);
+        QVERIFY(atNavigationSection(w, 1, 1));
+        auto* apply = w.findChild<QPushButton*>("applyReplacementHolder");
+        QVERIFY(apply && apply->isVisible() && apply->text().contains("3"));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(!replacement->isVisible());
+        const auto repaired = pf::profileOf(w.parameters());
+        for (const auto& before : profile.cuts)
+        {
+            const auto after = std::find_if(repaired.cuts.cbegin(), repaired.cuts.cend(), [&](const auto& c) { return c.surface == before.surface; });
+            QVERIFY(after != repaired.cuts.cend());
+            QCOMPARE(after->tool, before.tool == "boring" ? QString("narrow") : before.tool);
+            QCOMPARE(after->feed, before.feed);
+            QCOMPARE(after->finishPass, before.finishPass);
+        }
+        w.selectMachiningSection(2);
+        library->setCurrentCell(toolRow(library, "narrow"), 0);
+        auto* number = process->findChild<QDoubleSpinBox*>("profileToolNo");
+        QVERIFY(number && number->isVisible());
+        number->setValue(2.);
+        QTRY_COMPARE(table->rowCount(), 1);
+        QVERIFY(!toggle->isChecked());
+        toggle->click();
+        const auto duplicate = table->item(0, 1)->text();
+        QVERIFY2(duplicate.contains("T2") && duplicate.contains("уже занят") && duplicate.contains("Малая оправка"), qPrintable(duplicate));
+        w.selectPage(0);
+        QTest::mouseClick(table->viewport(), Qt::LeftButton, {}, table->visualItemRect(table->item(0, 1)).center());
+        QTRY_VERIFY(number->hasFocus());
+        QCOMPARE(selectedToolId(library), QString("narrow"));
+        number->setValue(5.);
+        QTRY_VERIFY(w.isReady());
+        QTemporaryDir tmp;
+        QVERIFY(w.exportTo(tmp.path()));
+    }
+    void chooseHolderForImportedPulley()
+    {
+        QSettings settings;
+        settings.beginGroup("tools/templates");
+        const auto initial = settings.childKeys();
+        const auto clean = qScopeGuard([&] {
+            for (const auto& key : settings.childKeys())
+                if (!initial.contains(key))
+                    settings.remove(key);
+        });
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(w.openProject(root.filePath("Модели/Шкив 90 с двумя канавками.step")));
+        // The user enlarged the smaller finished bore from the sample's Ø30 to Ø32.
+        auto edited = w.parameters();
+        QCOMPARE(edited.n("stockBore"), 28.);
+        auto geometry = pf::profileOf(edited);
+        auto smallBore = std::min_element(geometry.inner.begin(), geometry.inner.end(), [](const auto& a, const auto& b) {
+            return a.diameter.nominal < b.diameter.nominal;
+        });
+        QVERIFY(smallBore != geometry.inner.end());
+        smallBore->diameter.nominal = 32.;
+        edited.set("turning", geometry.json());
+        w.setParameters(edited, true);
+        const auto original = w.parameters();
+        QCOMPARE(original.n("stockBore"), 30.);
+        const auto before = pf::profileOf(original);
+        auto* table = w.findChild<QTableWidget*>("statusDetailsTable");
+        auto* toggle = w.findChild<QToolButton*>("statusDetailsToggle");
+        QVERIFY(table && toggle);
+        QTRY_COMPARE(table->rowCount(), 1);
+        for (const auto& fragment : {"Ø30", "Ø44", "Ø26"})
+            QVERIFY2(table->item(0, 1)->text().contains(fragment), qPrintable(table->item(0, 1)->text()));
+        if (!table->isVisible())
+            toggle->click();
+        QTRY_VERIFY(table->isVisible());
+        const auto open = [&] {
+            QTest::mouseClick(table->viewport(), Qt::LeftButton, {}, table->visualItemRect(table->item(0, 1)).center());
+            return w.findChild<QDialog*>("boringToolPicker");
+        };
+        for (const bool cancel : {true, false})
+        {
+            auto* picker = open();
+            QVERIFY(picker && picker->isVisible());
+            Q_EMIT table->cellActivated(0, 1);
+            QCOMPARE(w.findChildren<QDialog*>("boringToolPicker").size(), 1);
+            auto* apply = picker->findChild<QPushButton*>("applyReplacementHolder");
+            auto* candidates = picker->findChild<QComboBox*>("boringToolCandidates");
+            auto* catalog = picker->findChild<QTableWidget*>("standardToolLibrary");
+            auto* search = picker->findChild<QLineEdit*>("standardToolSearch");
+            auto* number = picker->findChild<QSpinBox*>("replacementNumber");
+            auto* offset = picker->findChild<QSpinBox*>("replacementCorrector");
+            auto* problem = picker->findChild<QLabel*>("replacementProblem");
+            auto* create = picker->findChild<QPushButton*>("newCatalogTool");
+            QVERIFY(apply && candidates && !candidates->isVisible() && catalog && catalog->isVisible());
+            QVERIFY(search && number && offset && problem && create);
+            QCOMPARE(apply->text(), QString("Назначить на оба отверстия"));
+            QVERIFY(QTest::qWaitForWindowExposed(picker));
+            const auto save = [&](QPushButton* action, double depth)
+            {
+                bool accepted = false;
+                QTimer::singleShot(0, picker, [&] {
+                    auto* editor = picker->findChild<QDialog*>("catalogEditor");
+                    if (!editor)
+                        return;
+                    const auto close = qScopeGuard([editor] { if (editor->isVisible()) editor->reject(); });
+                    auto* name = editor->findChild<QLineEdit*>("catalogName");
+                    auto* min = editor->findChild<QDoubleSpinBox*>("catalogOpening");
+                    auto* reach = editor->findChild<QDoubleSpinBox*>("catalogReach");
+                    auto* submit = editor->findChild<QPushButton*>("saveCatalogTool");
+                    QVERIFY(name && min && reach && submit && min->isVisible());
+                    name->setText("Оправка для шкива");
+                    min->setValue(24.);
+                    reach->setValue(depth);
+                    QVERIFY(submit->isEnabled());
+                    QTest::mouseClick(submit, Qt::LeftButton);
+                    accepted = editor->result() == QDialog::Accepted;
+                });
+                QTest::mouseClick(action, Qt::LeftButton);
+                QVERIFY(accepted);
+            };
+            if (cancel)
+            {
+                screenshot(*picker, "pulley-holder-selection");
+                search->setText("A40T");
+                QVERIFY(!apply->isEnabled());
+                QVERIFY2(problem->isVisible() && problem->text().contains("24 мм"), qPrintable(problem->text()));
+                search->setText("Ø24 120");
+                QTRY_VERIFY(apply->isEnabled());
+                QCOMPARE(catalog->item(catalog->currentRow(), 1)->text(), "24");
+                QCOMPARE(catalog->item(catalog->currentRow(), 3)->text(), "0,4");
+                QCOMPARE(catalog->item(catalog->currentRow(), 2)->text(), "120");
+                const auto station = number->value();
+                number->setValue(before.tool("boring")->number);
+                QVERIFY(!apply->isEnabled() && problem->text().contains("занят"));
+                number->setValue(station);
+                QVERIFY(apply->isEnabled());
+                save(create, 2.);
+                QVERIFY(!apply->isEnabled() && problem->isVisible() && problem->text().contains("52,4 мм"));
+                QVERIFY(problem->toolTip().contains("020"));
+                QTRY_VERIFY(problem->height() >= problem->heightForWidth(problem->width()));
+                screenshot(*picker, "pulley-holder-too-short");
+                // Leave room for the title and task bar on a 540-dp desktop.
+                picker->resize(picker->width(), 480);
+                QTRY_VERIFY(picker->height() <= 480);
+                QTRY_VERIFY(problem->height() >= problem->heightForWidth(problem->width()));
+                QVERIFY(catalog->viewport()->height() >= 32);
+                QVERIFY(picker->rect().contains(apply->mapTo(picker, apply->rect().bottomRight())));
+                QCOMPARE(create->text(), "Изменить…");
+            }
+            else
+                QVERIFY(catalog->findItems("Оправка для шкива", Qt::MatchStartsWith).isEmpty());
+            save(create, 125.);
+            QCOMPARE(settings.childKeys(), initial);
+            QVERIFY(catalog->currentRow() >= 0);
+            QVERIFY(catalog->item(catalog->currentRow(), 0)->text().startsWith("Оправка для шкива"));
+            QCOMPARE(catalog->item(catalog->currentRow(), 2)->text(), "125");
+            offset->setValue(2);
+            QCOMPARE(w.parameters().json(), original.json());
+            const auto* fit = picker->findChild<QLabel*>("replacementFit");
+            QVERIFY(fit && fit->isVisible());
+            QVERIFY(fit->text().contains("Вход с отводом Ø26 мм. Запас 2 мм") && fit->text().contains("Глубина до 54,4 мм"));
+            QTRY_VERIFY(fit->height() >= fit->heightForWidth(fit->width()));
+            if (cancel)
+                screenshot(*picker, "pulley-holder-checked");
+            QVERIFY(apply->isEnabled());
+            if (cancel)
+                picker->reject();
+            else
+                apply->click();
+            QTRY_VERIFY(!w.findChild<QDialog*>("boringToolPicker"));
+            if (cancel)
+                QCOMPARE(w.parameters().json(), original.json());
+        }
+        QTRY_VERIFY(w.isReady());
+        const auto after = pf::profileOf(w.parameters());
+        QCOMPARE(after.tools.size(), before.tools.size() + 1);
+        QCOMPARE(after.tool("boring")->minBore, 40.);
+        QCOMPARE(after.boresUsing(after.tools.last().id).size(), 2);
+        QCOMPARE(after.tools.last().corrector, 2);
+        QCOMPARE(after.tools.last().reach, 125.);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        w.selectMachiningSection(2);
+        tech->findChild<QAbstractButton*>("standardTools")->click();
+        auto* shared = tech->findChild<QTableWidget*>("standardToolLibrary");
+        QVERIFY(!shared->findItems("Оправка для шкива", Qt::MatchStartsWith).isEmpty());
+        QCOMPARE(w.parameters().n("stockBore"), 30.);
+        QTemporaryDir tmp;
+        const auto path = QDir(tmp.path()).filePath("Шкив.pfpart");
+        QVERIFY(w.saveProject(path) && w.openProject(path));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).json(), after.json());
+    }
+
+    void editedProfileDimensionHighlight()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/grooved-roller.step")));
+        showDimensions(w);
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* sheet = part->findChild<pf::ui::ProfileSection*>();
+        auto* panel = part->dimensionPanel();
+        const auto profile = pf::profileOf(w.parameters());
+        const auto& first = profile.outer.first();
+        const auto& last = profile.outer.last();
+        QCOMPARE(first.diameter.nominal, last.diameter.nominal);
+        const auto labelPixels = [&](const QString& id, bool diameter)
+        {
+            const auto image = sheet->grab().toImage();
+            // Neutral ClearType digits in the dark theme can have blue subpixels close to the accent.
+            return markedPixelsIn(image, sheet->dimensionBounds(id, diameter), 0);
+        };
+        const auto surfacePixels = [&](double z, double r)
+        {
+            const auto accent = pf::ui::accentColor();
+            const auto point = sheet->projectPoint(z, r).toPoint();
+            // A thin antialiased contour may cover only part of each device pixel.
+            const auto pixels = sheet->grab(QRect(point - QPoint(2, 2), QSize(5, 5))).toImage();
+            int colorPixels = 0;
+            for (int y = 0; y < pixels.height(); ++y)
+                for (int x = 0; x < pixels.width(); ++x)
+                {
+                    const auto c = pixels.pixelColor(x, y);
+                    colorPixels += hasAccentTint(c, accent);
+                }
+            return colorPixels;
+        };
+        const auto previous = QSettings().value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&] { pf::ui::applyTheme(previous); });
+        for (const auto* theme : {"light", "dark"})
+        {
+            pf::ui::applyTheme(theme);
+            panel->row(first.id + "/diameter")->dimensionValue->click();
+            QVERIFY(labelPixels(first.id, true) > 0);
+            // Both lands use the same callout, but only the edited land lights up.
+            QCOMPARE(sheet->dimensionBounds(first.id, true), sheet->dimensionBounds(last.id, true));
+            const double r = first.diameter.nominal / 2;
+            QVERIFY(surfacePixels(-first.length.nominal * .3, r) > 0);
+            QCOMPARE(surfacePixels(-profile.total() + last.length.nominal * .3, r), 0);
+            auto* pane = panel->editor();
+            QVERIFY(pane);
+            pane->focusField(pane->upper);
+            QTest::keyClick(pane->upper, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(pane->upper, "0.02");
+            QCOMPARE(pf::profileOf(w.parameters()).outer.first().diameter.upper, .02);
+            QCOMPARE(pf::profileOf(w.parameters()).outer.last().diameter.upper, 0.);
+            QVERIFY(labelPixels(first.id, true) > 0);
+            QVERIFY(sheet->dimensionBounds(first.id, true) != sheet->dimensionBounds(last.id, true));
+            QCOMPARE(labelPixels(last.id, true), 0);
+            screenshot(w, QString("dimension-roller-") + theme);
+            QTest::keyClick(pane->upper, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(pane->upper, "0");
+            QCOMPARE(pf::profileOf(w.parameters()).outer.first().diameter.upper, 0.);
+            QVERIFY(labelPixels(first.id, true) > 0);
+            QCOMPARE(sheet->dimensionBounds(first.id, true), sheet->dimensionBounds(last.id, true));
+            panel->row(first.id + "/length")->dimensionValue->click();
+            QVERIFY(labelPixels(first.id, false) > 0);
+            QCOMPARE(labelPixels(first.id, true), 0);
+            panel->row("total")->dimensionValue->click();
+            QVERIFY(labelPixels("total", false) > 0);
+            QVERIFY(surfacePixels(0, r * .6) > 0);
+            QVERIFY(surfacePixels(-profile.total(), r * .6) > 0);
+            part->findChild<QToolButton*>("profileview3D")->click();
+            auto* model = part->findChild<pf::ui::Part3D*>();
+            QTRY_VERIFY(model->isValid());
+            const auto rotation = model->viewRotation();
+            QVERIFY(highlightedSurfacePixels(model) > 10);
+            // Read a visible cylinder, never a hidden surface behind the model.
+            QPoint point(0, model->height() / 2);
+            const pf::Land* visible = nullptr;
+            for (; point.x() < model->width(); point.rx() += 10)
+                if ((visible = profile.land(model->surfaceAt(point))))
+                    break;
+            QVERIFY(visible);
+            QHelpEvent help(QEvent::ToolTip, point, model->mapToGlobal(point));
+            QCoreApplication::sendEvent(model, &help);
+            QVERIFY(QToolTip::text().contains("Ø" + pf::localized(visible->diameter.nominal) + " мм"));
+            QVERIFY(QToolTip::text().contains(" " + pf::localized(visible->length.nominal) + " мм"));
+            QToolTip::hideText();
+            panel->closeEditor();
+            QCOMPARE(highlightedSurfacePixels(model), 0);
+            QCOMPARE(model->viewRotation(), rotation);
+            part->findChild<QToolButton*>("profileview2D")->click();
+            QCOMPARE(labelPixels("total", false), 0);
+        }
+        panel->row(first.id + "/diameter")->dimensionValue->click();
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        QVERIFY(!panel->editingRow());
+        QCOMPARE(labelPixels(pf::profileOf(w.parameters()).outer.first().id, true), 0);
+        showDimensions(w);
+        const auto bore = pf::profileOf(w.parameters()).inner.front().id;
+        panel->row(bore + "/diameter")->dimensionValue->click();
+        QVERIFY(labelPixels(bore, true) > 0);
+        part->findChild<QToolButton*>("profileview3D")->click();
+        part->findChild<QAction*>("profilemodelSection")->setChecked(true);
+        auto* model = part->findChild<pf::ui::Part3D*>();
+        QTRY_VERIFY(model->isValid());
+        QVERIFY(highlightedSurfacePixels(model) > 10);
+        screenshot(w, "dimension-stepped-bore-3d");
+    }
+    void selectedDimensionKeepsSharedWitness()
+    {
+        using namespace pf::ui;
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto profile = pf::profileOf(pf::importStep(root.filePath("Модели/Шкив 90 с двумя канавками.step")));
+        const auto prior = QSettings().value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&] { applyTheme(prior); });
+        const auto colouredAt = [](const QImage& image, QPointF position)
+        {
+            const auto pt = position * image.devicePixelRatio();
+            const int y = int(std::floor(pt.y()));
+            for (int x = int(std::floor(pt.x())) - 1; x <= int(std::ceil(pt.x())); ++x)
+                if (image.valid(x, y) && hasAccentTint(image.pixelColor(x, y), accentColor()))
+                    return true;
+            return false;
+        };
+        for (const auto* theme : {"light", "dark"})
+        {
+            applyTheme(theme);
+            ProfileSection sheet;
+            sheet.resize(1120, 800);
+            sheet.showProfile(profile);
+            const auto neutral = sheet.grab().toImage();
+            const double top = sheet.projectPoint(0, 45).y();
+            int checked = 0;
+            for (int i = 1; i < profile.outer.size(); ++i)
+            {
+                const auto& a = profile.outer[i - 1];
+                const auto& b = profile.outer[i];
+                const auto la = sheet.dimensionLine(a.id, false), lb = sheet.dimensionLine(b.id, false);
+                const double x = std::min(la.x1(), la.x2());
+                QVERIFY(qAbs(x - std::max(lb.x1(), lb.x2())) < .5);
+                const QPointF witness(x, (std::max(la.y1(), lb.y1()) + top) / 2);
+                QVERIFY(!colouredAt(neutral, witness));
+                for (const auto& id : {a.id, b.id})
+                {
+                    sheet.setSelection({id}, id, false);
+                    QVERIFY2(colouredAt(sheet.grab().toImage(), witness), qPrintable(id));
+                }
+                ++checked;
+            }
+            QCOMPARE(checked, 5);
+            const auto& land = profile.outer.last();
+            const auto bevelId = land.id + "/backChamfer";
+            const auto bevel = sheet.dimensionLine(bevelId, false), axial = sheet.dimensionLine(land.id, false);
+            QVERIFY(!bevel.isNull() && !axial.isNull());
+            const QPointF crossing(std::min(axial.x1(), axial.x2()), bevel.y1());
+            for (const auto& id : {land.id, bevelId})
+            {
+                sheet.setSelection({id}, id, false);
+                QVERIFY2(colouredAt(sheet.grab().toImage(), crossing), qPrintable(id));
+            }
+            screenshot(sheet, QString("pulley-chamfer-crossing-") + theme);
+            sheet.setSelection({});
+            QVERIFY(!colouredAt(sheet.grab().toImage(), crossing));
+            const auto caption = sheet.dimensionBounds(bevelId, false).center();
+            QMouseEvent move(QEvent::MouseMove, caption, sheet.mapToGlobal(caption),
+                             Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(&sheet, &move);
+            QVERIFY(colouredAt(sheet.grab().toImage(), crossing));
+            QEvent leave(QEvent::Leave);
+            QApplication::sendEvent(&sheet, &leave);
+            QVERIFY(!colouredAt(sheet.grab().toImage(), crossing));
+
+            PartCanvas sleeve;
+            pf::Parameters p;
+            sleeve.resize(1080, 780);
+            sleeve.setParameters(p);
+            sleeve.grab();
+            const auto face = sleeve.projectPoint(0, -p.n("flangeDiameter") / 2);
+            const QPointF shared(face.x(), (face.y() + sleeve.dimensionBounds("counterboreDepth").bottom()) / 2);
+            for (const auto& id : {"length", "counterboreDepth"})
+            {
+                sleeve.setSelection(id, {});
+                QVERIFY2(colouredAt(sleeve.grab().toImage(), shared), id);
+            }
+        }
+    }
+
+    void editedSleeveDimensionHighlight()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        showDimensions(w);
+        auto* canvas = w.part->canvas;
+        const auto labelPixels = [&](const QString& key)
+        {
+            const auto image = canvas->grab().toImage();
+            return markedPixelsIn(image, canvas->dimensionBounds(key));
+        };
+        w.part->openDimension("counterboreDepth");
+        screenshot(w, "dimension-legacy-counterbore");
+        QVERIFY(w.part->dimensionPanel()->editingRow());
+        QCOMPARE(w.part->dimensionPanel()->editingRow()->key, QString("counterboreDepth"));
+        QVERIFY(labelPixels("counterboreDepth") > 0);
+        QCOMPARE(labelPixels("counterboreDiameter"), 0);
+        const auto p = w.parameters();
+        const auto point = canvas->projectPoint(-p.n("counterboreDepth") * .4, p.n("counterboreDiameter") / 2).toPoint();
+        QVERIFY(markedPixelsIn(canvas->grab().toImage(), QRect(point - QPoint(2, 2), QSize(5, 5))) > 0);
+        w.part->views->setCurrentIndex(1);
+        auto* model = w.part->model;
+        QTRY_VERIFY(model->isValid());
+        w.part->findChild<QAction*>("modelSection")->setChecked(true);
+        QVERIFY(highlightedSurfacePixels(model) > 10);
+        screenshot(w, "dimension-legacy-counterbore-3d");
+        w.part->closeDimension();
+        QCOMPARE(highlightedSurfacePixels(model), 0);
+        w.part->views->setCurrentIndex(0);
+        QCOMPARE(labelPixels("counterboreDepth"), 0);
+    }
+    void profileRouteSurfaceSelection()
+    {
+        QTemporaryDir directory;
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        withSpareTool(w);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* list = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* sheet = tech->findChild<pf::ui::ProfileSection*>();
+        auto* path = tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath");
+        QVERIFY(list && sheet && list->isVisible() && path && !sheet->isVisible());
+        const auto profile = pf::profileOf(w.parameters());
+        QMap<QString, QLineF> surfaces;
+        for (const auto* chain : {&profile.outer, &profile.inner})
+        {
+            double z = 0;
+            for (const auto& land : *chain)
+            {
+                const auto r = land.diameter.nominal / 2;
+                surfaces.insert(land.id, {z, r, z - land.length.nominal, r});
+                z -= land.length.nominal;
+            }
+        }
+        surfaces.insert("front", {0, profile.inner.first().diameter.nominal / 2,
+                                  0, profile.outer.first().diameter.nominal / 2});
+        surfaces.insert("back", {-profile.total(), profile.inner.last().diameter.nominal / 2,
+                                 -profile.total(), profile.outer.last().diameter.nominal / 2});
+        QCOMPARE(list->count(), int(surfaces.size()));
+        const auto project = [&](QPointF pt)
+        {
+            const auto id = list->currentItem()->data(Qt::UserRole).toString();
+            const auto& job = w.currentProject()->programs.last();
+            const bool flipped = std::any_of(job.transitions.cbegin(), job.transitions.cend(),
+                                             [&](const auto& step) { return step.surface == id; });
+            return path->projectPoint(flipped ? -profile.total() - pt.x() : pt.x(), -pt.y());
+        };
+        const auto tinted = [&](const QImage& image, QPointF modelPoint)
+        {
+            const auto center = (project(modelPoint) * image.devicePixelRatio()).toPoint();
+            const auto accent = pf::ui::accentColor();
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                {
+                    const auto sample = image.pixelColor(center + QPoint(dx, dy));
+                    if (std::abs(sample.red() - accent.red()) + std::abs(sample.green() - accent.green()) +
+                            std::abs(sample.blue() - accent.blue()) < 45)
+                        return true;
+                }
+            return false;
+        };
+        for (bool saved : {false, true})
+        {
+            if (saved)
+            {
+                const auto savedPath = directory.filePath("route.pfpart");
+                QVERIFY(w.saveProject(savedPath));
+                QVERIFY(w.openProject(savedPath));
+                w.selectMachiningSection(3);
+            }
+            QTRY_VERIFY(w.isReady() && path->isVisible());
+            list->scrollToTop();
+            QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, list->visualItemRect(list->item(0)).center());
+            for (int row = 0; row < list->count(); ++row)
+            {
+                if (row)
+                    QTest::keyClick(list, Qt::Key_Down);
+                QCOMPARE(list->currentRow(), row);
+                const auto id = list->currentItem()->data(Qt::UserRole).toString();
+                // The lower half has no superimposed tool moves.
+                const auto image = path->grab().toImage();
+                for (auto it = surfaces.cbegin(); it != surfaces.cend(); ++it)
+                {
+                    int hits = 0;
+                    for (double fraction : {.22, .39, .63, .81})
+                        hits += tinted(image, it.value().pointAt(fraction));
+                    QVERIFY2(it.key() == id ? hits >= 2 : hits == 0, qPrintable(id + " / " + it.key()));
+                }
+                QVERIFY(!tinted(image, {0, profile.inner.first().diameter.nominal / 4}));
+            }
+            for (auto it = surfaces.cbegin(); it != surfaces.cend(); ++it)
+            {
+                const auto point = it.value().pointAt(.39);
+                path->grab();
+                QTest::mouseClick(path, Qt::LeftButton, Qt::NoModifier, project(point).toPoint());
+                QCOMPARE(list->currentItem()->data(Qt::UserRole).toString(), it.key());
+            }
+            QCOMPARE(pf::profileOf(w.parameters()).json(), profile.json());
+        }
+        w.selectMachiningSection(2);
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        QVERIFY(tools && tools->isVisible());
+        tech->findChild<QToolButton*>("processProfileview3D")->click();
+        auto* model = tech->findChild<pf::ui::Part3D*>();
+        QTRY_VERIFY(model && model->isValid());
+        auto* sectionMode = tech->findChild<QAction*>("processProfilemodelSection");
+        // The new initial XZ view shows an end as an edge. Orbit to expose
+        // the front face before exercising the mesh picker on its interior.
+        const auto center = model->rect().center();
+        const auto oblique = center - QPoint(model->width() / 6, model->height() / 12);
+        QTest::mousePress(model, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseMove(model, oblique);
+        QTest::mouseRelease(model, Qt::LeftButton, Qt::NoModifier, oblique);
+        for (bool sectioned : {false, true})
+        {
+            sectionMode->setChecked(sectioned);
+            const QStringList ids = sectioned ? QStringList{profile.outer.first().id, profile.inner.first().id}
+                                              : QStringList{profile.outer.first().id, "front"};
+            for (const auto& id : ids)
+            {
+                // An unassigned tool would preview a proposed assignment instead.
+                tools->setCurrentCell(toolRow(tools, "boring"), 0);
+                sheet->surfacePicked(id);
+                const auto cut = std::find_if(profile.cuts.cbegin(), profile.cuts.cend(),
+                                              [&](const auto& step) { return step.surface == id; });
+                QVERIFY(cut != profile.cuts.cend());
+                const auto expectedTool = cut->tool;
+                QCOMPARE(selectedToolId(tools), expectedTool);
+                const auto frame = model->grabFramebuffer();
+                const auto accent = pf::ui::accentColor();
+                const auto surfacePixel = [&](int x, int y)
+                {
+                    const auto rgb = frame.pixelColor(x, y);
+                    return hasAccentTint(rgb, accent);
+                };
+                QPoint target(-1, -1);
+                for (int y = 4; y < frame.height() - 4 && target.x() < 0; y += 3)
+                    for (int x = 4; x < frame.width() - 4; x += 3)
+                        if (surfacePixel(x, y) && surfacePixel(x - 3, y) && surfacePixel(x + 3, y) &&
+                            surfacePixel(x, y - 3) && surfacePixel(x, y + 3))
+                        {
+                            target = QPointF(double(x) * model->width() / frame.width(),
+                                             double(y) * model->height() / frame.height()).toPoint();
+                            break;
+                        }
+                QVERIFY2(target.x() >= 0, qPrintable(id));
+                QSignalSpy picked(model, &pf::ui::Part3D::surfacePicked);
+                QTest::mouseClick(model, Qt::LeftButton, {}, target);
+                QCOMPARE(picked.size(), 1);
+                QCOMPARE(picked.first().first().toString(), id);
+                QCOMPARE(selectedToolId(tools), expectedTool);
+                QTest::mouseClick(model, Qt::LeftButton, {}, {2, 2});
+                QCOMPARE(selectedToolId(tools), expectedTool);
+            }
+        }
+        screenshot(w, "selected-bore-in-3d");
+        // The highlight follows the selected tool rather than the previous cut.
+        tools->setCurrentCell(toolRow(tools, "finish"), 0);
+        QCOMPARE(selectedToolId(tools), QString("finish"));
+        QCOMPARE(highlightedSurfacePixels(model), 0);
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        QVERIFY(highlightedSurfacePixels(model) > 0);
+        tech->findChild<QToolButton*>("processProfileview2D")->click();
+        sheet->grab();
+        for (const auto& step : profile.cuts)
+        {
+            const auto pt = surfaces[step.surface].pointAt(.39);
+            QTest::mouseClick(sheet, Qt::LeftButton, {}, sheet->projectPoint(pt.x(), pt.y()).toPoint());
+            QVERIFY(tools->isVisible() && !list->isVisible());
+            QCOMPARE(selectedToolId(tools), step.tool);
+        }
+        QCOMPARE(pf::profileOf(w.parameters()).json(), profile.json());
+    }
+    void shaftDiameterInside_data()
+    {
+        QTest::addColumn<QString>("model");
+        QTest::newRow("shaft") << QString("data/step/three-land-shaft.step");
+        QTest::newRow("collar") << QString("data/step/flanged-shaft.step");
+    }
+    void shaftDiameterInside()
+    {
+        QFETCH(QString, model);
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA(qPrintable(model))));
+        prepareImported(w, tmp.filePath("Вал.pfpart"));
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        const auto pr = pf::profileOf(w.parameters());
+        auto* displayTolerances = part->findChild<QAction*>("profiledrawingTolerances");
+        QVERIFY(displayTolerances);
+        if (qstrcmp(QTest::currentDataTag(), "collar") == 0)
+            w.resize(w.minimumSize());
+        for (const auto& edge : {pr.outer.first(), pr.outer.last()})
+        {
+            auto* editor = profileEditor(w, edge.id + "/diameter");
+            QVERIFY(editor);
+            chooseStandard(editor, edge.id == pr.outer.first().id ? "h6" : "js6");
+            QTest::keyClick(editor->standards, Qt::Key_Escape);
+        }
+        for (const auto& theme : {"light", "dark"})
+        {
+            pf::ui::applyTheme(theme);
+            for (const auto& edge : {pr.outer.first(), pr.outer.last()})
+            {
+                QApplication::processEvents();
+                // Grabbing the widget can complete a pending resize. Read the label positions from this same paint.
+                const auto drawing = section->grab().toImage();
+                QVERIFY(!section->dimensionBounds(pr.outer[1].id, true).isEmpty());
+                const auto line = section->dimensionLine(edge.id, true);
+                QVERIFY(!line.isNull());
+                QCOMPARE(line.x1(), line.x2());
+                const auto radius = edge.diameter.nominal / 2;
+                QCOMPARE(line.y1(), section->projectPoint(0, radius).y());
+                QCOMPARE(line.y2(), section->projectPoint(0, -radius).y());
+                const auto label = section->dimensionBounds(edge.id, true);
+                QVERIFY(label.right() < line.x1());
+                const auto metrics = section->fontMetrics();
+                const auto textWidth = metrics.horizontalAdvance("Ø" + pf::localized(edge.diameter.nominal));
+                const double annotationScale = section->annotationScale();
+                QVERIFY(label.height() >= textWidth * annotationScale && label.width() >= metrics.height() * annotationScale);
+                const bool onExtension = label.top() > line.y2() || label.bottom() < line.y1();
+                if (onExtension)
+                {
+                    const double arrowClearance = 2 * (std::min(10., line.length() * .325) + 2);
+                    QVERIFY(line.length() < label.height() + arrowClearance);
+                    QVERIFY(section->rect().contains(label.toAlignedRect()));
+                    const auto extension = pf::ui::fullDiameterLine(line, label);
+                    QVERIFY(extension.y1() <= label.top() && extension.y2() >= label.bottom());
+                }
+                else
+                {
+                    QVERIFY(label.center().y() >= line.y1() && label.center().y() <= line.y2());
+                    QVERIFY(label.top() > line.y1() && label.bottom() < line.y2());
+                }
+                const auto margin = QPointF(label.left() + 1, label.center().y());
+                QCOMPARE(drawing.pixelColor((margin * drawing.devicePixelRatio()).toPoint()), pf::ui::paper());
+                screenshot(w, QString(QTest::currentDataTag()) + "-" + edge.id + "-" + theme);
+                displayTolerances->setChecked(false);
+                QTRY_VERIFY(section->dimensionBounds(edge.id, true).height() < label.height());
+                displayTolerances->setChecked(true);
+                QTRY_COMPARE(section->dimensionBounds(edge.id, true), label);
+                const auto click = section->mapTo(&w, QPointF(label.center().x(), label.top() + 6).toPoint());
+                QCOMPARE(w.childAt(click), section);
+                QSignalSpy picked(section, &pf::ui::ProfileSection::dimensionRequested);
+                QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, click);
+                QCOMPARE(picked.count(), 1);
+                QCOMPARE(picked.takeFirst(), QVariantList({edge.id, true}));
+                auto* panel = part->dimensionPanel();
+                QTRY_VERIFY(panel->editor() && panel->editor()->isVisible());
+                QCOMPARE(panel->editingRow()->key, edge.id + "/diameter");
+                const auto* sourceRow = panel->editingRow();
+                const auto* pane = panel->editor();
+                const auto* card = part->dimensionPanel()->findChild<QFrame*>("dimensionEditorCard");
+                QVERIFY(card->isAncestorOf(pane));
+                const auto* list = panel->findChild<QWidget*>("partParameters");
+                QVERIFY(list && list->isVisible());
+                QCOMPARE(list->geometry().left(), 0);
+                QCOMPARE(panel->width(), list->width());
+                QVERIFY(sourceRow->isVisible() && sourceRow->isAncestorOf(card));
+                QVERIFY(pane->nominal->visibleRegion().contains(pane->nominal->rect().center()));
+                section->repaint();
+                const auto resizedLabel = section->dimensionBounds(edge.id, true);
+                QCOMPARE(part->childAt(section->mapTo(part, resizedLabel.center().toPoint())), section);
+                if (qstrcmp(QTest::currentDataTag(), "collar") == 0 && edge.id == pr.outer.last().id)
+                    screenshot(w, QString("diameter-editor-") + theme);
+                QTest::keyClick(panel->editor()->nominal, Qt::Key_Escape);
+                section->repaint();
+                const auto onLine = section->dimensionLine(edge.id, true).pointAt(.35);
+                QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, onLine.toPoint());
+                QTRY_VERIFY(panel->editor());
+                QCOMPARE(panel->editingRow()->key, edge.id + "/diameter");
+                QTest::keyClick(panel->editor()->nominal, Qt::Key_Escape);
+                QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, QPoint(7, 7));
+                section->repaint();
+                for (const auto& l : pr.outer)
+                {
+                    const auto caption = section->dimensionBounds(l.id, true);
+                    QVERIFY(!caption.isEmpty());
+                    const auto measured = section->dimensionLine(l.id, true);
+                    QVERIFY(caption.right() < measured.x1());
+                    QVERIFY(section->rect().contains(caption.toAlignedRect()));
+                    if (caption.top() <= measured.y2() && caption.bottom() >= measured.y1())
+                        QVERIFY(caption.top() >= measured.y1() && caption.bottom() <= measured.y2());
+                    else
+                    {
+                        const auto extension = pf::ui::fullDiameterLine(measured, caption);
+                        QVERIFY(extension.y1() <= caption.top() && extension.y2() >= caption.bottom());
+                        QSignalSpy selected(section, &pf::ui::ProfileSection::dimensionRequested);
+                        QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier,
+                                          QPoint(qRound(extension.x2()), qRound(caption.center().y())));
+                        QCOMPARE(selected.count(), 1);
+                        QCOMPARE(selected.takeFirst(), QVariantList({l.id, true}));
+                        QTest::keyClick(panel->editor()->nominal, Qt::Key_Escape);
+                        section->repaint();
+                    }
+                    for (const auto& other : pr.outer)
+                        if (other.id != l.id)
+                            // Opening and closing an editor can relayout the drawing; compare the same frame.
+                            QVERIFY(!section->dimensionBounds(l.id, true).intersects(section->dimensionBounds(other.id, true)));
+                }
+            }
+        }
+        pf::ui::applyTheme("light");
+    }
+    void stockEndPickedOnFixture()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* sheet = tech->findChild<pf::ui::ProfileSection*>();
+        auto* preview = tech->findChild<pf::ui::SetupSelector*>("fixturePreview");
+        auto* left = tech->findChild<QToolButton*>("firstEndLeft");
+        auto* right = tech->findChild<QToolButton*>("firstEndRight");
+        auto* deficit = tech->findChild<QPushButton*>("gripProblem");
+        QVERIFY(sheet && preview && left && right && deficit);
+        QVERIFY(left->toolTip().contains("20/25") && right->isChecked());
+        QVERIFY(left->mapTo(tech, left->rect().topRight()).x() < sheet->mapTo(tech, QPoint()).x());
+        QCOMPARE(left->geometry().center().y(), right->geometry().center().y());
+        screenshot(w, "stock-first-end-and-preview");
+        auto shape = pf::profileOf(w.parameters());
+        const auto initial = shape.json();
+        preview->button(1)->click();
+        QCOMPARE(pf::profileOf(w.parameters()).json(), initial);
+        const auto pick = [&](bool back, int setupIndex)
+        {
+            QApplication::processEvents();
+            sheet->repaint();
+            const auto p = w.parameters();
+            const auto pr = pf::profileOf(p);
+            const auto c = pf::calculate(p);
+            auto fixture = setupIndex ? pf::secondSetupFixture(p, c) : pf::firstSetupFixture(p, c);
+            if (setupIndex)
+            {
+                fixture.gripDiameter = c.softJawPocketDiameter;
+                fixture.gripLength = c.secondClampEnd - c.secondClampStart;
+            }
+            const auto map = pf::ui::fitSetup(sheet->contentsRect().adjusted(8, 8, -8, -8), p, fixture, pf::ui::SetupView::Fixture, true);
+            const auto& band = back ? pr.outer.last() : pr.outer.first();
+            const double inner = pr.inner.isEmpty() ? 0. : (back ? pr.inner.last() : pr.inner.first()).diameter.aim();
+            const double z = (back != bool(setupIndex)) ? -c.targetLength : 0.;
+            const auto pos = map.map(z, (band.diameter.aim() + inner) / 4.).toPoint();
+            QVERIFY(sheet->rect().contains(pos));
+            QSignalSpy picked(sheet, &pf::ui::ProfileSection::firstEndPicked);
+            QTest::mouseMove(sheet, pos);
+            QTest::mouseClick(sheet, Qt::LeftButton, Qt::NoModifier, pos);
+            QVERIFY2(picked.count() == 1, qPrintable(QString("No face at %1, %2 on %3 × %4 (setup %5)")
+                         .arg(pos.x()).arg(pos.y()).arg(sheet->width()).arg(sheet->height()).arg(setupIndex)));
+            QCOMPARE(picked.first().first().toBool(), pr.firstEndLeft != back);
+        };
+        pick(true, 1);
+        QVERIFY(pf::profileOf(w.parameters()).firstEndLeft);
+        QCOMPARE(preview->currentIndex(), 0);
+        QVERIFY(deficit->isVisible());
+        deficit->click();
+        QCOMPARE(preview->currentIndex(), 1);
+        QVERIFY(pf::profileOf(w.parameters()).firstEndLeft);
+        pick(true, 1);
+        QVERIFY(!pf::profileOf(w.parameters()).firstEndLeft);
+        QCOMPARE(preview->currentIndex(), 0);
+        QVERIFY(right->isChecked() && !deficit->isVisible());
+        for (auto* end : {left, right, right, left, right})
+        {
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, end->mapTo(&w, end->rect().center()));
+            QCOMPARE(pf::profileOf(w.parameters()).firstEndLeft, end == left);
+            for (auto* button : {left, right})
+            {
+                QCOMPARE(button->isChecked(), button == end);
+                const auto pixels = button->grab().toImage();
+                QCOMPARE(pixels.pixelColor(pixels.width() / 2, 0),
+                         button == end ? pf::ui::accentColor() : pf::ui::inactiveStripeColor());
+            }
+        }
+    }
+    void machiningNumbersFitWhenEditing()
+    {
+        pf::ui::Window w;
+        w.resize(980, 720);
+        QVERIFY(showActive(w));
+        w.selectMachiningSection(1);
+        auto* legacy = w.process->findChild<QLineEdit*>("parameter_stockBore");
+        QVERIFY(legacy && legacy->isVisible());
+        QVERIFY(legacy->width() >= legacy->fontMetrics().horizontalAdvance("9999,9999") + 12);
+
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        const QList<QPair<int, QString>> fields{{1, "profile_blankLength"}, {2, "profileNose"}, {3, "profileSpeed"}};
+        for (const auto& [page, name] : fields)
+        {
+            w.selectMachiningSection(page);
+            auto* spin = w.findChild<QDoubleSpinBox*>(name);
+            QVERIFY2(spin && spin->isVisible(), qPrintable(name));
+            auto* input = spin->findChild<QLineEdit*>();
+            QVERIFY(input);
+            const auto digits = spin->locale().toString(spin->maximum() - .001, 'f', spin->decimals());
+            const int needed = input->fontMetrics().horizontalAdvance(digits) + 5;
+            QVERIFY2(input->width() >= needed, qPrintable(name));
+            // Repeat at the smallest size accepted by the form's layout.
+            spin->setFixedWidth(spin->minimumSizeHint().width());
+            QApplication::processEvents();
+            QVERIFY2(input->width() >= needed, qPrintable(name));
+        }
+    }
+
+    void projectHistoryAcrossSections()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* stock = tech->findChild<QDoubleSpinBox*>("profile_stockDiameter");
+        auto* controller = w.findChild<QComboBox*>("controller");
+        QVERIFY(stock && stock->isVisible() && controller);
+        const auto start = w.parameters();
+        stock->setValue(stock->value() + 2.);
+        const auto manual = w.parameters();
+        QCOMPARE(manual.n("stockDiameter"), start.n("stockDiameter") + 2.);
+        controller->setCurrentIndex(1 - controller->currentIndex());
+        const auto switched = w.parameters();
+        QVERIFY(switched.s("controller") != manual.s("controller"));
+        w.selectDocumentationSection(2);
+        w.process->focusField("partName");
+        auto* name = w.findChild<pf::ui::NumericEdit*>("parameter_partName");
+        QTRY_VERIFY(name && name->hasFocus());
+        name->selectAll();
+        QTest::keyClicks(name, "Test sleeve");
+        QTest::keyClick(name, Qt::Key_Return);
+        QCOMPARE(w.parameters().s("partName"), "Test sleeve");
+        w.selectMachiningSection(3);
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        QVERIFY(feed && feed->isVisible());
+        const auto named = w.parameters();
+        auto enter = [&](const char* value)
+        {
+            feed->setFocus();
+            feed->selectAll();
+            QTest::keyClicks(feed, value);
+            QTest::keyClick(feed, Qt::Key_Return);
+        };
+        auto undo = [&] { QTest::keyClick(w.windowHandle(), Qt::Key_Z, Qt::ControlModifier); };
+        auto redo = [&] { QTest::keyClick(w.windowHandle(), Qt::Key_Y, Qt::ControlModifier); };
+        enter("0,211");
+        const auto first = w.parameters();
+        enter("0.213");
+        QCOMPARE(feed->value(), .213);
+        undo();
+        QCOMPARE(w.parameters(), first);
+        undo();
+        QCOMPARE(w.parameters(), named);
+        undo();
+        QCOMPARE(w.parameters(), switched);
+        undo();
+        QCOMPARE(w.parameters(), manual);
+        QCOMPARE(controller->currentData().toString(), manual.s("controller"));
+        undo();
+        QCOMPARE(w.parameters(), start);
+        redo();
+        QCOMPARE(w.parameters(), manual);
+        enter("0,222");
+        const auto branch = w.parameters();
+        QVERIFY(branch != manual);
+        redo();
+        QCOMPARE(w.parameters(), branch);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.currentProject()->parameters, w.parameters());
+    }
+
+    void independentStockOverridesAndLegacyLoad()
+    {
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        const auto spin = [&](const QString& key) { return tech->findChild<QDoubleSpinBox*>("profile_" + key); };
+        const auto mode = [&](const QString& key) { return tech->findChild<QCheckBox*>("profile_" + pf::stockAutoFlag(key)); };
+        const auto initial = w.parameters();
+        for (const QString key : {"stockDiameter", "stockBore", "blankLength", "blankOverhang"})
+        {
+            QVERIFY(mode(key) && mode(key)->isChecked() && spin(key) && spin(key)->isEnabled());
+            spin(key)->setFocus();
+            spin(key)->selectAll();
+            QTest::keyClicks(spin(key), "100");
+            QTest::keyClick(spin(key), Qt::Key_Escape);
+            QCOMPARE(spin(key)->value(), initial.n(key));
+            QVERIFY(mode(key)->isChecked());
+            spin(key)->setValue(initial.n(key) + 1);
+            QVERIFY(!mode(key)->isChecked());
+            for (const QString other : {"stockDiameter", "stockBore", "blankLength", "blankOverhang"})
+                if (other != key) QVERIFY(mode(other)->isChecked());
+            mode(key)->click();
+            QCOMPARE(spin(key)->value(), initial.n(key));
+        }
+        spin("stockDiameter")->setValue(initial.n("stockDiameter") + 2);
+        const auto path = tmp.filePath("Пруток.pfpart");
+        QVERIFY(w.saveProject(path));
+        QVERIFY(w.openProject(path));
+        QVERIFY(!w.parameters().b("autoStockDiameter") && w.parameters().b("autoStockBore"));
+        QCOMPARE(w.parameters().n("stockDiameter"), initial.n("stockDiameter") + 2);
+        for (const bool automatic : {true, false})
+        {
+            auto values = initial.json();
+            values.remove("autoStockDiameter");
+            values.remove("autoStockBore");
+            values.insert("autoStock", automatic);
+            const pf::Parameters old(values);
+            QCOMPARE(old.b("autoStockDiameter"), automatic);
+            QCOMPARE(old.b("autoStockBore"), automatic);
+        }
+    }
+    void stockIndicatorsUseRawBoundaries()
+    {
+        for (const auto& p : {pf::Parameters(), pf::importStep(QFINDTESTDATA("data/step/flanged-shaft.step"))})
+        {
+            const auto c = pf::calculate(p);
+            const auto setup = pf::firstSetupFixture(p, c);
+            const auto front = p.n("frontFacingAllowance");
+            for (const QString key : {"stockDiameter", "stockBore", "blankLength", "blankOverhang", "frontFacingAllowance", "trimAllowance"})
+            {
+                if (key == "stockBore" && p.n(key) == 0) continue;
+                QImage image(960, 580, QImage::Format_RGB32);
+                QPainter painter(&image);
+                const auto m = pf::ui::drawSetup(painter, image.rect(), p, setup, key);
+                QCOMPARE(m.extensionLines.size(), 2);
+                const auto a = m.extensionLines.first().p1(), b = m.extensionLines.last().p1();
+                if (key == "stockDiameter" || key == "stockBore")
+                {
+                    QCOMPARE(a, m.map(front, p.n(key) / 2));
+                    QCOMPARE(b, m.map(front, -p.n(key) / 2));
+                }
+                else
+                {
+                    const double begin = key == "blankLength" ? -c.stockLength : key == "blankOverhang" ? c.jawsFrontZ :
+                                         key == "trimAllowance" ? -c.targetLength : 0.;
+                    const double end = key == "trimAllowance" ? -c.cutLength : front;
+                    QCOMPARE(a.x(), m.map(begin, 0).x());
+                    QCOMPARE(b.x(), m.map(end, 0).x());
+                }
+            }
+        }
+    }
+    void stockHoverHints()
+    {
+        pf::ui::Window w;
+        // The test window is deliberately shown without taking the user's desktop focus.
+        w.setAttribute(Qt::WA_AlwaysShowToolTips);
+        QVERIFY(showActive(w));
+        showDimensions(w);
+        auto* value = w.part->rows().first()->dimensionValue;
+        auto plain = w.parameters();
+        const auto key = w.part->rows().first()->key;
+        for (const auto& dimension : pf::dimensions())
+            if (dimension.nominal == key)
+            {
+                plain.set(dimension.lower, 0.);
+                plain.set(dimension.upper, 0.);
+                plain.set(dimension.designation, QString());
+            }
+        w.setParameters(plain, false);
+        showDimensions(w);
+        const auto middle = value->rect().center();
+        QHelpEvent hover(QEvent::ToolTip, middle, value->mapToGlobal(middle));
+        QToolTip::hideText();
+        QTRY_VERIFY(QToolTip::text().isEmpty());
+        QVERIFY(value->toolTip().isEmpty());
+        QApplication::sendEvent(value, &hover);
+        QVERIFY(hover.isAccepted() && QToolTip::text().isEmpty());
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        QVERIFY(tech);
+        for (const auto* flagName : {"profile_autoStockDiameter", "profile_autoBlankLength"})
+        {
+            auto* flag = tech->findChild<QCheckBox*>(flagName);
+            QTRY_VERIFY(flag && flag->isVisible() && !flag->toolTip().isEmpty());
+            QCOMPARE(flag->style()->styleHint(QStyle::SH_ToolTip_WakeUpDelay, nullptr, flag), 350);
+            QCOMPARE(flag->style()->styleHint(QStyle::SH_ToolTip_FallAsleepDelay, nullptr, flag), 0);
+            const QPoint pos(12, flag->height() / 2);
+            QTest::mouseMove(w.windowHandle(), flag->mapTo(&w, pos));
+            QTRY_COMPARE_WITH_TIMEOUT(QToolTip::text(), flag->toolTip(), 800);
+            QTest::qWait(150);
+            QCOMPARE(QToolTip::text(), flag->toolTip());
+        }
+        QToolTip::hideText();
+    }
+    void collarFromStep()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto out = output.isEmpty() ? tmp.path() : QDir(output).filePath("collar");
+        QVERIFY(QDir().mkpath(out));
+        const auto base = QDir(out).filePath("Вал 65.pfpart");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto step = QFINDTESTDATA("data/step/flanged-shaft.step");
+        QVERIFY(w.openProject(step));
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* datum = tech->findChild<QToolButton*>("firstEndLeft");
+        auto* rightDatum = tech->findChild<QToolButton*>("firstEndRight");
+        QVERIFY(datum && rightDatum);
+        auto* preview = tech->findChild<pf::ui::SetupSelector*>("fixturePreview");
+        QVERIFY(!w.findChild<QWidget*>("partPreparation"));
+        QVERIFY(atNavigationSection(w, 0, 0));
+        QVERIFY(datum && !datum->isVisible());
+        w.selectPage(1);
+        QVERIFY(w.inspection->isVisible());
+        w.selectMachiningSection(1);
+        auto* theme = w.findChild<QMenu*>("themeMenu");
+        const auto initialTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(initialTheme); });
+        theme->actions().last()->trigger();
+        QCOMPARE(QSettings().value("appearance/theme").toString(), "dark");
+        QVERIFY(datum->isVisible());
+        w.selectPage(0);
+        section->repaint();
+        const auto initial = pf::profileOf(w.parameters());
+        QVERIFY(!initial.firstEndLeft);
+        QCOMPARE(initial.outer.first().diameter.nominal, 32.);
+        QVERIFY(section->projectPoint(0, 0).x() > section->projectPoint(-initial.total(), 0).x());
+        const auto& collar = initial.outer[1];
+        auto* tolerances = part->findChild<QAction*>("profiledrawingTolerances");
+        QVERIFY(tolerances);
+        const auto& length = collar.length;
+        const auto unscaled = pf::ui::measureDimensionLabel(section->fontMetrics(), length.nominal, length.lower,
+                                                            length.upper, false, tolerances->isChecked());
+        const auto caption = section->dimensionBounds(collar.id, false);
+        QVERIFY(unscaled.bounds.height() > 0 && !caption.isEmpty());
+        QVERIFY(section->rect().contains(caption.toAlignedRect()));
+        const auto sheetScale = caption.height() / unscaled.bounds.height();
+        QVERIFY(sheetScale > 0 && sheetScale <= 1);
+        const auto gap =
+            section->projectPoint(0, collar.diameter.nominal / 2).y() - section->dimensionLine(collar.id, false).y1();
+        const auto contourHeight = section->projectPoint(0, -collar.diameter.nominal / 2).y() -
+                                   section->projectPoint(0, collar.diameter.nominal / 2).y();
+        // A short viewport uses a proportional clearance until the normal gap fits.
+        QCOMPARE(gap / sheetScale, std::clamp(.13 * contourHeight / sheetScale, 16., pf::ui::DimensionContourGap));
+        screenshot(w, "collar-profile");
+        w.selectMachiningSection(1);
+        QVERIFY(datum->isVisible());
+        QVERIFY(rightDatum->isChecked());
+        screenshot(w, "collar-clamping");
+        auto* lengthMode = tech->findChild<QCheckBox*>("profile_autoBlankLength");
+        auto* overhangMode = tech->findChild<QCheckBox*>("profile_autoBlankOverhang");
+        auto* overhang = tech->findChild<QDoubleSpinBox*>("profile_blankOverhang");
+        auto* stockLength = tech->findChild<QDoubleSpinBox*>("profile_blankLength");
+        for (const auto& key : {QString("autoStockDiameter"), QString("autoBlankLength"), QString("autoBlankOverhang")})
+        {
+            auto* flag = tech->findChild<QCheckBox*>("profile_" + key);
+            QVERIFY(flag && flag->isVisible());
+            QVERIFY(!tech->findChild<QToolButton*>("explain_" + key));
+            const auto result = key == "autoStockDiameter" ? "52 мм" : key == "autoBlankLength" ? "107 мм" : "82 мм";
+            QVERIFY(flag->toolTip().contains(result));
+            const auto position = QPoint(8, flag->height() / 2);
+            QHelpEvent hover(QEvent::ToolTip, position, flag->mapToGlobal(position));
+            QApplication::sendEvent(flag, &hover);
+            QTRY_COMPARE(QToolTip::text(), flag->toolTip());
+            QToolTip::hideText();
+            if (key == "autoBlankLength")
+            {
+                overhangMode->click();
+                overhang->setValue(84);
+                QCOMPARE(stockLength->value(), 109.);
+                QVERIFY(flag->toolTip().contains("109 мм"));
+                lengthMode->click();
+                stockLength->setValue(112);
+                QVERIFY(flag->toolTip().contains("Вручную задано 112 мм"));
+                overhangMode->click();
+                lengthMode->click();
+            }
+        }
+        const auto* gripAdvice = tech->findChild<QPushButton*>("gripProblem");
+        QVERIFY(gripAdvice && !gripAdvice->isVisible());
+        QVERIFY(!tech->findChild<QLabel*>("fixtureSummary"));
+        QVERIFY(preview->button(0)->toolTip().contains("правый торец чертежа Ø32"));
+        QVERIFY(!datum->text().contains('\n') && !rightDatum->text().contains('\n'));
+        QCOMPARE(datum->y(), rightDatum->y());
+        QVERIFY(datum->toolTip().contains("Пояс 20/25 мм"));
+        QVERIFY(rightDatum->toolTip().contains("/25 мм"));
+        QTest::mouseClick(preview->button(1), Qt::LeftButton);
+        QVERIFY(rightDatum->isChecked());
+        QVERIFY(!gripAdvice->isVisible());
+        QVERIFY(preview->button(1)->toolTip().contains("левый торец чертежа Ø24"));
+        QVERIFY(preview->button(1)->toolTip().contains("Зажим Ø32 × 25 мм"));
+        datum->click();
+        auto pr = pf::profileOf(w.parameters());
+        QCOMPARE(pr.outer.first().diameter.nominal, 24.);
+        const auto blocked = pf::generate(w.parameters());
+        QVERIFY(!blocked.ok());
+        QVERIFY(gripAdvice->isVisible());
+        const auto note = gripAdvice->text();
+        QVERIFY(datum->isChecked());
+        QVERIFY(note.contains("Не хватает 5 мм"));
+        QVERIFY(rightDatum->isVisible() && rightDatum->text().contains("Ø32"));
+        QVERIFY(gripAdvice->toolTip().contains("не хватает 5 мм"));
+        auto* errorToggle = w.findChild<QToolButton*>("statusDetailsToggle");
+        auto* messages = w.findChild<QTableWidget*>("statusDetailsTable");
+        QVERIFY(errorToggle && messages);
+        QTRY_VERIFY(errorToggle->isVisible());
+        if (!errorToggle->isChecked())
+            errorToggle->click();
+        QTRY_VERIFY(messages->isVisible() && messages->rowCount() > 0);
+        QVERIFY(messages->item(0, 1)->text().contains("не хватает 5 мм"));
+        QTest::mouseClick(messages->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          messages->visualItemRect(messages->item(0, 1)).center());
+        QCOMPARE(preview->currentIndex(), 1);
+        QVERIFY(preview->button(1)->toolTip().contains("Недостаточный зажим"));
+        QVERIFY(preview->button(1)->toolTip().contains("20 из 25 мм"));
+        QCOMPARE(pr.json(), pf::profileOf(w.parameters()).json());
+        screenshot(w, "collar-short-fixture");
+        rightDatum->click();
+        QCOMPARE(preview->currentIndex(), 0);
+        QVERIFY(rightDatum->isChecked());
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(!gripAdvice->isVisible());
+        datum->click();
+        w.selectMachiningSection(3);
+        screenshot(w, "collar-short-route");
+        w.selectMachiningSection(1);
+        QVERIFY(datum->isChecked());
+        w.selectMachiningSection(3);
+        const auto leftFile = tmp.filePath("Короткий торец.pfpart");
+        QVERIFY(w.saveProject(leftFile));
+        QVERIFY(w.openProject(leftFile));
+        QVERIFY(pf::profileOf(w.parameters()).firstEndLeft);
+        QVERIFY(!w.exportTo(tmp.filePath("Недоступный комплект")));
+        w.selectMachiningSection(1);
+        rightDatum->click();
+        QCOMPARE(preview->currentIndex(), 0);
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().diameter.nominal, 32.);
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(w.openProject(step));
+        QVERIFY(rightDatum->isChecked());
+        prepareImported(w, base);
+        QVERIFY(w.findChild<QWidget*>("navigationSidebar")->isVisible());
+        QCOMPARE(w.currentProject()->calculations.softJawPocketDiameter, 32.);
+        QCOMPARE(w.currentProject()->programs.size(), 2);
+        QCOMPARE(w.currentProject()->programs[1].setup.gripDiameter, 32.);
+        QVERIFY(w.currentProject()->programs[0].text.contains("RIGHT DRAWING END D32"));
+        QVERIFY(w.currentProject()->programs[1].text.contains("LEFT DRAWING END D24"));
+        QVERIFY(w.currentProject()->operations[1].description.contains("правый торец чертежа Ø32"));
+        section->repaint();
+        for (const auto& l : pr.outer)
+        {
+            QVERIFY(!section->dimensionBounds(l.id, true).isEmpty());
+            QVERIFY(!section->dimensionBounds(l.id, false).isEmpty());
+        }
+        auto total = section->dimensionBounds("total", false);
+        QVERIFY(!total.isEmpty());
+        QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, total.center().toPoint());
+        auto* number = part->dimensionPanel()->findChild<QLineEdit*>("newTotalLength");
+        auto* apply = w.findChild<QPushButton*>("applyTotalLength");
+        QVERIFY(number && number->isVisible() && apply && !apply->isEnabled());
+        auto* sizes = part->dimensionPanel();
+        auto* lengthForm = part->dimensionPanel()->findChild<QWidget*>("totalLengthEditor");
+        QVERIFY(part->dimensionPanel()->findChild<QFrame*>("dimensionEditorCard")->isAncestorOf(lengthForm));
+        QCOMPARE(sizes->editingRow(), sizes->row("total"));
+        const auto* totalRow = sizes->editingRow();
+        QVERIFY(totalRow->isVisible());
+        QVERIFY(totalRow->isAncestorOf(lengthForm));
+        QTRY_VERIFY(lengthForm->mapTo(&w, lengthForm->rect().topRight()).x() < section->mapTo(&w, QPoint()).x());
+        auto* segment = w.findChild<QComboBox*>("lengthLand");
+        QVERIFY(segment);
+        QTest::keyClick(number, Qt::Key_Down, Qt::AltModifier);
+        QTRY_VERIFY(segment->view()->isVisible());
+        QTest::keyClick(segment->view()->window()->windowHandle(), Qt::Key_Escape);
+        QTRY_VERIFY(!segment->view()->isVisible());
+        QVERIFY(lengthForm->isVisible());
+        QTest::keyClick(number, Qt::Key_Escape);
+        QVERIFY(!lengthForm->isVisible());
+        QTest::keyClick(sizes->row("total")->dimensionValue, Qt::Key_7);
+        QCOMPARE(number->text(), QString("7"));
+        QTest::keyClicks(number, "0");
+        QApplication::processEvents();
+        section->repaint();
+        const auto middle = section->projectPoint(-39, 12).toPoint();
+        QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, middle);
+        QVERIFY(apply->isEnabled());
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 65.);
+        screenshot(w, "collar-length-preview");
+        apply->click();
+        pr = pf::profileOf(w.parameters());
+        QCOMPARE(pr.outer[0].length.nominal, 33.);
+        QCOMPARE(pr.outer[1].length.nominal, 17.);
+        QCOMPARE(pr.outer[2].length.nominal, 20.);
+        QCOMPARE(pr.total(), 70.);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.currentProject()->calculations.targetLength, 70.);
+        QVERIFY(w.currentProject()->programs[0].text.contains("L 70 MM"));
+        QVERIFY(w.currentProject()->operations[3].description.contains("70 мм"));
+        QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, QPoint(7, 7));
+        section->repaint();
+        for (const auto& l : pr.outer)
+            QVERIFY(!section->dimensionBounds(l.id, true).isEmpty());
+        screenshot(w, "collar-all-70");
+        part->findChild<QToolButton*>("profileview3D")->click();
+        QApplication::processEvents();
+        QVERIFY(!part->findChild<pf::ui::Part3D*>()->grabFramebuffer().isNull());
+        screenshot(w, "collar-3d-70");
+        QVERIFY(w.exportTo(QDir(out).filePath("Комплект 70")));
+        const auto variant = QDir(out).filePath("Вал 70.pfpart");
+        QVERIFY(w.saveProject(variant));
+        QVERIFY(w.openProject(variant));
+        QCOMPARE(pf::profileOf(w.parameters()).outer[1].length.nominal, 17.);
+        QVERIFY(w.openProject(base));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 65.);
+        QVERIFY(!pf::profileOf(w.parameters()).firstEndLeft);
+        QVERIFY(w.exportTo(QDir(out).filePath("Комплект 65")));
+    }
+    void recentPartsMenu()
+    {
+        QTemporaryDir folder;
+        QVERIFY(folder.isValid());
+        QSettings settings;
+        const auto old = settings.value("files/recentParts");
+        struct RestoreHistory
+        {
+            QSettings& settings;
+            QVariant old;
+            ~RestoreHistory()
+            {
+                if (old.isValid())
+                    settings.setValue("files/recentParts", old);
+                else
+                    settings.remove("files/recentParts");
+            }
+        } restore{settings, old};
+        settings.remove("files/recentParts");
+        pf::ui::Window w;
+        QVERIFY(!w.openInitialPart());
+        QVERIFY(showActive(w, false));
+        QVERIFY(w.findChild<QWidget*>("startPage")->isVisible());
+        QVERIFY(!w.exportButton->isEnabled());
+        QVERIFY(!w.exportTo(folder.path()));
+        w.setParameters(pf::Parameters{}, false);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.controller->currentData().toString(), QString("sinumerik840dsl"));
+        w.setController("axioma");
+        for (int i = 1; i <= 12; ++i)
+            QVERIFY(w.saveProject(folder.filePath(QString::number(i) + ".pfpart")));
+        auto* menu = w.findChild<QMenu*>("recentParts");
+        QVERIFY(menu);
+        QVERIFY(QMetaObject::invokeMethod(menu, "aboutToShow"));
+        QCOMPARE(menu->actions().size(), 12); // Ten files, separator and full history.
+        QCOMPARE(menu->actions().first()->text(), QString("12.pfpart"));
+        QCOMPARE(menu->actions()[9]->text(), QString("3.pfpart"));
+        int historyCount = -1;
+        QTimer::singleShot(0, &w,
+                           [&]
+                           {
+                               if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget()))
+                               {
+                                   if (auto* list = dialog->findChild<QListWidget*>())
+                                       historyCount = list->count();
+                                   dialog->reject();
+                               }
+                           });
+        menu->actions().last()->trigger();
+        QCOMPARE(historyCount, 12);
+        menu->actions().at(4)->trigger();
+        QVERIFY(QMetaObject::invokeMethod(menu, "aboutToShow"));
+        QCOMPARE(menu->actions().first()->text(), QString("8.pfpart"));
+        QCOMPARE(settings.value("files/recentParts").toStringList().size(), 12);
+
+        pf::ui::Window reopened;
+        QVERIFY(reopened.openInitialPart());
+        QCOMPARE(reopened.controller->currentData().toString(), QString("axioma"));
+        QCOMPARE(QFileInfo(reopened.windowFilePath()), QFileInfo(folder.filePath("8.pfpart")));
+        QVERIFY(reopened.windowTitle().contains("8"));
+        const auto other = folder.filePath("4.pfpart");
+        pf::ui::Window requested;
+        QVERIFY(requested.openInitialPart(other));
+        QCOMPARE(QFileInfo(requested.windowFilePath()), QFileInfo(other));
+        QVERIFY(QFile::rename(other, folder.filePath("moved.pfpart")));
+        pf::ui::Window missing;
+        QVERIFY(!missing.openInitialPart());
+        QVERIFY(showActive(missing, false));
+        QVERIFY(missing.findChild<QWidget*>("startPage")->isVisible());
+        QVERIFY(!missing.exportButton->isEnabled());
+        QVERIFY(!missing.saveProject(folder.filePath("empty.pfpart")));
+        QCOMPARE(QFileInfo(settings.value("files/recentParts").toStringList().first()), QFileInfo(other));
+        QFile bad(other);
+        QVERIFY(bad.open(QIODevice::WriteOnly));
+        bad.write("invalid");
+        bad.close();
+        QVERIFY(!missing.openInitialPart());
+        QVERIFY(missing.findChild<QWidget*>("startPage")->isVisible());
+        QVERIFY(!missing.isReady());
+    }
+    void focusedProfileDetailsAndDatumSave()
+    {
+        QTemporaryDir dir;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        const auto file = dir.filePath("Деталь.pfpart");
+        prepareImported(w, file);
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        w.selectDocumentationSection(2);
+        for (const auto& item : pf::schema()["cardFields"].toArray())
+        {
+            const auto field = item.toObject();
+            auto* edit = w.findChild<QLineEdit*>("profileCard_" + field["key"].toString());
+            QVERIFY(edit);
+            QCOMPARE(edit->maxLength(), field["maximum"].toInt());
+        }
+        auto* author = w.findChild<QLineEdit*>("profileCard_developer");
+        author->setFocus();
+        author->selectAll();
+        QTest::keyClicks(author, "A-01");
+        QTest::keyClick(author, Qt::Key_S, Qt::ControlModifier);
+        QTRY_COMPARE(pf::readPartFile(file).parameters.s("developer"), QString("A-01"));
+        QTest::keyClicks(author, "-new");
+        QVERIFY(w.exportTo(dir.filePath("Выпуск")));
+        QCOMPARE(w.currentProject()->parameters.s("developer"), QString("A-01-new"));
+        w.selectMachiningSection(1);
+        auto* datum = tech->findChild<QToolButton*>("firstEndLeft");
+        auto* rightDatum = tech->findChild<QToolButton*>("firstEndRight");
+        QVERIFY(datum && rightDatum);
+        const bool oldEnd = pf::profileOf(w.parameters()).firstEndLeft;
+        (oldEnd ? rightDatum : datum)->click();
+        QCOMPARE(pf::profileOf(w.parameters()).firstEndLeft, !oldEnd);
+        QTimer::singleShot(0, &w, [&w]
+        {
+            if (auto* dialog = w.findChild<QFileDialog*>())
+                dialog->reject();
+        });
+        QTest::keyClick(datum, Qt::Key_S, Qt::ControlModifier);
+        QTRY_COMPARE(pf::profileOf(pf::readPartFile(file).parameters).firstEndLeft, !oldEnd);
+    }
+    void asynchronousStepKeepsCurrentPart()
+    {
+        QTemporaryDir dir;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto file = dir.filePath("Исходная.pfpart");
+        QVERIFY(w.saveProject(file));
+        w.editValue("feedFinish", "0,09");
+        const auto before = w.parameters().json();
+        const auto history = QSettings().value("files/recentParts");
+        QVERIFY(w.openInitialPart(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        auto* progress = w.findChild<QProgressDialog*>("stepImportProgress");
+        QVERIFY(progress && progress->isVisible());
+        QCOMPARE(w.parameters().json(), before);
+        progress->findChild<QPushButton*>()->click();
+        QVERIFY(!progress->isVisible());
+        QCOMPARE(w.windowFilePath(), file);
+        QVERIFY(w.openInitialPart(QFINDTESTDATA("data/step/cross-drilled-shaft.step")));
+        bool eventProcessed = false;
+        QTimer::singleShot(0, &w, [&eventProcessed] { eventProcessed = true; });
+        QTRY_VERIFY(w.findChild<QPushButton*>("backFromStepError") &&
+                    w.findChild<QPushButton*>("backFromStepError")->isVisible());
+        QVERIFY(eventProcessed);
+        QCOMPARE(w.parameters().json(), before);
+        QCOMPARE(w.windowFilePath(), file);
+        QCOMPARE(QSettings().value("files/recentParts"), history);
+        QTimer::singleShot(0, &w, [&w]
+        {
+            if (auto* dialog = w.findChild<QMessageBox*>())
+                for (auto* button : dialog->buttons())
+                    if (dialog->buttonRole(button) == QMessageBox::AcceptRole)
+                    {
+                        button->click();
+                        break;
+                    }
+        });
+        QVERIFY(w.close());
+        QCOMPARE(pf::readPartFile(file).parameters.n("feedFinish"), .09);
+    }
+    void dropStepFromExplorer()
+    {
+        QTemporaryDir dir;
+        const auto step = dir.filePath("Вал с буртиком.STP");
+        QVERIFY(QFile::copy(QFINDTESTDATA("data/step/flanged-shaft.step"), step));
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        QVERIFY(w.acceptDrops());
+        auto* area = w.findChild<QFrame*>("stepDropArea");
+        auto* filename = w.findChild<QLabel*>("stepDropFile");
+        auto* title = w.findChild<QLabel*>("stepDropTitle");
+        QVERIFY(area && filename && title);
+        const auto initialTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(initialTheme); });
+        pf::ui::applyTheme("light");
+
+        QMimeData mime;
+        QPoint target = w.rect().center();
+        auto enter = [&]
+        {
+            QDragEnterEvent e(QPointF(target), Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(w.windowHandle(), &e);
+            return e.isAccepted();
+        };
+        auto drop = [&]
+        {
+            QDropEvent e(target, Qt::CopyAction, &mime, Qt::LeftButton, Qt::NoModifier);
+            QCoreApplication::sendEvent(w.windowHandle(), &e);
+            return e.isAccepted() && e.dropAction() == Qt::CopyAction;
+        };
+        const auto url = QUrl::fromLocalFile(step);
+        mime.setUrls({QUrl::fromLocalFile(dir.path())});
+        QVERIFY(!enter());
+        mime.setUrls({url, url});
+        QVERIFY(!enter());
+        mime.setUrls({QUrl("https://example.org/shaft.step")});
+        QVERIFY(!enter());
+        QVERIFY(!area->isVisible());
+
+        mime.setUrls({url});
+        QVERIFY(enter());
+        QVERIFY(area->isVisible());
+        QCOMPARE(title->text(), "Отпустите, чтобы создать деталь из STEP");
+        const auto* pages = w.part->parentWidget();
+        const auto* toolbar = w.findChild<QWidget*>("navigationSidebar");
+        QTRY_COMPARE(area->geometry(), pages->geometry());
+        QVERIFY(toolbar && area->geometry().left() > toolbar->geometry().right());
+        QCOMPARE(filename->text(), QFileInfo(step).fileName());
+        screenshot(w, "step-drop");
+        QDragLeaveEvent leave;
+        QCoreApplication::sendEvent(w.windowHandle(), &leave);
+        QVERIFY(!area->isVisible());
+        QVERIFY(!pf::hasProfile(w.parameters()));
+
+        const auto savedPart = dir.filePath("Сохранённая втулка.PFPART");
+        pf::Parameters saved;
+        saved.set("feedFinish", .11);
+        pf::writePartFile(savedPart, {saved, {}});
+        mime.setUrls({QUrl::fromLocalFile(savedPart)});
+        QVERIFY(enter());
+        QVERIFY(area->isVisible());
+        QCOMPARE(title->text(), "Отпустите, чтобы открыть деталь");
+        QCOMPARE(filename->text(), QFileInfo(savedPart).fileName());
+        screenshot(w, "pfpart-drop-start");
+        QVERIFY(drop());
+        QTRY_COMPARE(QFileInfo(w.windowFilePath()), QFileInfo(savedPart));
+        QCOMPARE(w.parameters().n("feedFinish"), .11);
+        QVERIFY(!area->isVisible());
+
+        QFile broken(dir.filePath("Повреждённая деталь.pfpart"));
+        QVERIFY(broken.open(QIODevice::WriteOnly));
+        broken.write("damaged");
+        broken.close();
+        mime.setUrls({QUrl::fromLocalFile(broken.fileName())});
+        QVERIFY(enter());
+        QVERIFY(drop());
+        bool reported = false;
+        QTimer::singleShot(0, &w, [&]
+        {
+            if (auto* message = w.findChild<QMessageBox*>())
+            {
+                reported = message->windowTitle() == "Файл не открыт";
+                message->accept();
+            }
+        });
+        QTRY_VERIFY(reported);
+        QCOMPARE(QFileInfo(w.windowFilePath()), QFileInfo(savedPart));
+        QCOMPARE(w.parameters().n("feedFinish"), .11);
+
+        mime.setUrls({url});
+        QVERIFY(enter());
+        QVERIFY(drop());
+        QTRY_VERIFY(w.isReady() && pf::hasProfile(w.parameters()));
+        QCOMPARE(QFileInfo(w.windowFilePath()), QFileInfo(step));
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 65.);
+        QVERIFY(!area->isVisible());
+        pf::ui::applyTheme("dark");
+        QVERIFY(enter());
+        QVERIFY(area->isVisible());
+        QTRY_COMPARE(area->geometry(), pages->geometry());
+        QVERIFY(area->geometry().left() > toolbar->geometry().right());
+        screenshot(w, "step-drop-drawing-dark");
+        QCoreApplication::sendEvent(w.windowHandle(), &leave);
+        QVERIFY(!area->isVisible());
+
+        w.setParameters(pf::Parameters{}, false);
+        w.editValue("feedFinish", "0,09");
+        w.selectMachiningSection(1);
+        w.process->focusField("feedFinish");
+        auto* field = w.process->findChild<QLineEdit*>("parameter_feedFinish");
+        QVERIFY(field && field->isVisible());
+        target = field->mapTo(&w, field->rect().center());
+        bool answered = false;
+        auto answer = [&](QMessageBox::ButtonRole role)
+        {
+            answered = false;
+            QTimer::singleShot(0, &w, [&, role]
+            {
+                if (auto* dialog = w.findChild<QMessageBox*>())
+                    for (auto* button : dialog->buttons())
+                        if (dialog->buttonRole(button) == role)
+                        {
+                            answered = true;
+                            button->click();
+                            return;
+                        }
+            });
+        };
+        mime.setUrls({QUrl::fromLocalFile(savedPart)});
+        QVERIFY(enter());
+        QCOMPARE(title->text(), "Отпустите, чтобы открыть деталь");
+        screenshot(w, "pfpart-drop-existing");
+        QVERIFY(drop());
+        answer(QMessageBox::RejectRole);
+        QTRY_VERIFY(answered);
+        QVERIFY(!pf::hasProfile(w.parameters()));
+        QCOMPARE(w.parameters().n("feedFinish"), .09);
+        QVERIFY(enter());
+        QVERIFY(drop());
+        answer(QMessageBox::DestructiveRole);
+        QTRY_COMPARE(QFileInfo(w.windowFilePath()), QFileInfo(savedPart));
+        QTRY_VERIFY(answered);
+        QCOMPARE(w.parameters().n("feedFinish"), .11);
+        mime.setUrls({url});
+        QVERIFY(enter());
+        QVERIFY(drop());
+        QTRY_VERIFY(w.isReady() && pf::hasProfile(w.parameters()));
+        const auto second = QFINDTESTDATA("data/step/three-land-shaft.step");
+        mime.setUrls({QUrl::fromLocalFile(second)});
+        QVERIFY(enter());
+        QVERIFY(drop());
+        answer(QMessageBox::RejectRole);
+        QTRY_VERIFY(answered);
+        QCOMPARE(QFileInfo(w.windowFilePath()), QFileInfo(step));
+        QVERIFY(enter());
+        QVERIFY(drop());
+        answer(QMessageBox::DestructiveRole);
+        QTRY_VERIFY(answered);
+        QTRY_COMPARE(QFileInfo(w.windowFilePath()), QFileInfo(second));
+        QCOMPARE(pf::profileOf(w.parameters()).total(), 107.);
+        QVERIFY(QFileInfo::exists(step));
+    }
+    void createPartFromStart()
+    {
+        QTemporaryDir folder;
+        const auto history = QSettings().value("files/recentParts");
+        const auto exportDirectory = QSettings().value("files/exportDirectory");
+        const bool noNative = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restore = qScopeGuard(
+            [&]
+            {
+                QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, noNative);
+                if (history.isValid())
+                    QSettings().setValue("files/recentParts", history);
+                else
+                    QSettings().remove("files/recentParts");
+                if (exportDirectory.isValid())
+                    QSettings().setValue("files/exportDirectory", exportDirectory);
+                else
+                    QSettings().remove("files/exportDirectory");
+            });
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        QSettings().remove("files/recentParts");
+        const auto step = folder.filePath("Вал с буртиком.step");
+        QFile source(QFINDTESTDATA("data/step/flanged-shaft.step"));
+        QVERIFY(source.copy(step));
+        QVERIFY(source.open(QIODevice::ReadOnly));
+        const auto original = source.readAll();
+        source.close();
+        const auto base = folder.filePath("Новый вал.pfpart");
+        {
+            pf::ui::Window w;
+            QVERIFY(showActive(w, false));
+            auto* start = w.findChild<QWidget*>("startPage");
+            auto* create = qobject_cast<QPushButton*>(start->focusProxy());
+            QVERIFY(create);
+            const auto actions = start->findChildren<QPushButton*>();
+            QCOMPARE(actions.size(), 2);
+            const auto group = actions[0]->geometry().united(actions[1]->geometry());
+            QVERIFY((group.center() - start->rect().center()).manhattanLength() <= 2);
+            for (auto* label : start->findChildren<QLabel*>())
+                QVERIFY(!label->isVisible());
+            screenshot(w, "start-step");
+            bool stepPicker = false;
+            auto selectModel = [&]
+            {
+                QTimer::singleShot(0, &w,
+                                   [&]
+                                   {
+                                       if (auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget()))
+                                       {
+                                           stepPicker = dialog->selectedNameFilter().contains("*.step") &&
+                                                        !dialog->selectedNameFilter().contains("*.pfpart");
+                                           dialog->selectFile(step);
+                                           QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+                                       }
+                                   });
+                create->click();
+            };
+            selectModel();
+            QVERIFY(stepPicker);
+            QTRY_VERIFY(w.isReady());
+            QCOMPARE(QFileInfo(w.windowFilePath()), QFileInfo(step));
+            QVERIFY(atNavigationSection(w, 0, 0));
+            QVERIFY(!w.findChild<QAction*>("newSleeve"));
+            QVERIFY(!w.saveProject(step));
+            QFile preserved(step);
+            QVERIFY(preserved.open(QIODevice::ReadOnly));
+            QCOMPARE(preserved.readAll(), original);
+            preserved.close();
+            QTimer::singleShot(0, &w, [&]
+            {
+                if (auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget()))
+                {
+                    dialog->selectFile(folder.filePath("Новый вал"));
+                    QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+                }
+            });
+            w.findChild<QAction*>("saveProject")->trigger();
+            QCOMPARE(QFileInfo(w.windowFilePath()), QFileInfo(base));
+            QCOMPARE(pf::readPartFile(base).sourceStep, original);
+            QCOMPARE(pf::profileOf(w.parameters()).total(), 65.);
+            QVERIFY(w.close());
+        }
+        pf::ui::Window resumed;
+        QVERIFY(resumed.openInitialPart());
+        QVERIFY(showActive(resumed, false));
+        QVERIFY(!resumed.findChild<QWidget*>("partPreparation"));
+        QTRY_VERIFY(resumed.isReady());
+        QCOMPARE(pf::profileOf(resumed.parameters()).total(), 65.);
+        QCOMPARE(QFileInfo(resumed.windowFilePath()), QFileInfo(base));
+        QSettings().setValue("files/exportDirectory", folder.path());
+        int exportedCount = 0;
+        QTimer::singleShot(0, &resumed, [&]
+        {
+            if (auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget()))
+            {
+                if (auto* files = dialog->findChild<QListWidget*>("exportedFiles"))
+                    exportedCount = files->count();
+                dialog->accept();
+            }
+        });
+        resumed.exportButton->click();
+        QCOMPARE(exportedCount, 4);
+        const QDir kit(folder.filePath("Комплект 1"));
+        QCOMPARE(kit.entryList({"*.MPF"}, QDir::Files).size(), 2);
+        QVERIFY(kit.exists("Маршрутная карта.docx") && kit.exists("Операционная карта.docx"));
+        resumed.setController("axioma");
+        QVERIFY(resumed.openProject(step));
+        QCOMPARE(resumed.parameters().s("controller"), QString("sinumerik840dsl"));
+        QTimer::singleShot(0, &resumed,
+                           [&]
+                           {
+                               if (auto* prompt = resumed.findChild<QMessageBox*>())
+                                   for (auto* button : prompt->buttons())
+                                       if (prompt->buttonRole(button) == QMessageBox::DestructiveRole)
+                                       {
+                                           button->click();
+                                           break;
+                                       }
+                           });
+        QVERIFY(resumed.close());
+        pf::ui::Window raw;
+        QVERIFY(showActive(raw, false));
+        QVERIFY(raw.openInitialPart());
+        QTRY_VERIFY(raw.isReady());
+        QCOMPARE(QFileInfo(raw.windowFilePath()), QFileInfo(step));
+    }
     void initTestCase()
     {
         QCoreApplication::setOrganizationName("ParamForgeTests");
@@ -154,7 +4478,7 @@ class UiTests final : public QObject
         output = qEnvironmentVariable("PARAMFORGE_QA_DIR");
         if (!output.isEmpty())
             QSettings::setPath(QSettings::IniFormat, QSettings::UserScope, QDir(output).filePath("settings"));
-        qApp->setStyle(QStyleFactory::create("Fusion"));
+        pf::ui::initializeWidgetStyle();
         pf::ui::applyTheme("light");
         qApp->installNativeEventFilter(&mouseIsolation);
     }
@@ -163,10 +4487,15 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY_WITH_TIMEOUT(w.isReady(), 5000);
-        QCOMPARE(w.pageButtons.size(), 3);
+        QCOMPARE(w.pageButtons.size(), 4);
+        QCOMPARE(w.pageButtons[1]->text(), QString("Технология"));
+        QCOMPARE(w.pageButtons[2]->text(), QString("Код и траектория"));
+        QVERIFY(w.pageButtons[2]->toolTip().isEmpty());
+        QCOMPARE(w.pageButtons[2]->accessibleName(), QString("Управляющая программа"));
         auto input = nominalEditor(w);
+        const auto initialLength = w.parameters().n("length");
         QTest::mouseClick(input, Qt::LeftButton);
-        QVERIFY(!input->hasSelectedText());
+        QCOMPARE(input->selectedText(), input->text());
         input->setCursorPosition(1);
         QTest::keyClick(input, Qt::Key_A, Qt::ControlModifier);
         QCOMPARE(input->selectedText(), input->text());
@@ -175,47 +4504,9 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().n("length"), 110.);
         QTest::keyClick(input, Qt::Key_Escape);
         QTRY_VERIFY(w.isReady());
-        QCOMPARE(w.parameters().n("length"), 110.);
-        QVERIFY(!w.part->dimensionPane);
+        QCOMPARE(w.parameters().n("length"), initialLength);
+        QVERIFY(!w.part->dimensionPane());
         screenshot(w, "01-part-light");
-    }
-    void hierarchicalNavigation()
-    {
-        pf::ui::Window w;
-        QVERIFY(showActive(w));
-        QTRY_VERIFY(w.isReady());
-        QTest::mouseClick(w.pageButtons[1], Qt::LeftButton);
-        QCOMPARE(QApplication::focusWidget(), w.pageButtons[1]);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), w.process->sections);
-        QCOMPARE(w.process->sections->currentRow(), pf::ui::ProcessView::Preparation);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Right);
-        QCOMPARE(QApplication::focusWidget(), w.findChild<pf::ui::NumericEdit*>("parameter_stockDiameter"));
-        for (int i = 0; i < 2; ++i)
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        auto row = w.findChild<pf::ui::ParameterRow*>("row_blankLength");
-        auto next = w.findChild<pf::ui::ParameterRow*>("row_blankOverhang");
-        QVERIFY(row);
-        QCOMPARE(QApplication::focusWidget(), row->input);
-        QVERIFY(row->input->replacementArmed());
-        QTest::keyClicks(row->input, "180");
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), next->input);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Up);
-        QCOMPARE(QApplication::focusWidget(), row->input);
-        QTest::keyClick(row->input, Qt::Key_Return);
-        QCOMPARE(QApplication::focusWidget(), row->input);
-        QVERIFY(row->input->replacementArmed());
-        QTRY_VERIFY(w.isReady());
-        QCOMPARE(w.parameters().n("blankLength"), 180.);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QTRY_COMPARE(QApplication::focusWidget(), w.process->sections);
-        const auto item = w.process->sections->item(0);
-        QTest::mouseClick(w.process->sections->viewport(), Qt::LeftButton, Qt::NoModifier,
-                          w.process->sections->visualItemRect(item).center());
-        QCOMPARE(w.process->sections->currentRow(), 0);
-        QCOMPARE(QApplication::focusWidget(), w.findChild<pf::ui::NumericEdit*>("parameter_stockDiameter"));
-        screenshot(w, "02-fixture-light");
     }
     void longStatusMessages()
     {
@@ -226,51 +4517,106 @@ class UiTests final : public QObject
         auto toggle = w.findChild<QToolButton*>("statusDetailsToggle");
         auto details = w.findChild<QFrame*>("statusDetails");
         auto table = w.findChild<QTableWidget*>("statusDetailsTable");
-        QVERIFY(status && toggle && details && table);
-        QVERIFY(!toggle->isVisible());
+        auto* statusRow = w.findChild<QWidget*>("statusRow");
+        auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+        auto* dimensions = w.findChild<QStackedWidget*>("dimensionHost");
+        auto* pages = w.part->parentWidget();
+        const auto bounds = [&w](QWidget* item) { return QRect(item->mapTo(w.centralWidget(), QPoint()), item->size()); };
+        QVERIFY(status && toggle && details && table && statusRow && statusRow->isVisible() && sidebar && dimensions);
+        QVERIFY(toggle->isVisible() && !toggle->isChecked() && toggle->text() == "0");
         QVERIFY(!details->isVisible());
         for (const auto& theme : {QString("light"), QString("dark")})
         {
             pf::ui::applyTheme(theme);
-            w.resize(std::min(940, w.screen()->availableGeometry().width() - 30), w.height());
+            w.resize(w.minimumSize());
+            QApplication::processEvents();
+            const auto controller = bounds(w.controller);
+            const auto release = bounds(w.exportButton);
+            const auto messages = bounds(statusRow);
+            QVERIFY(messages.contains(controller) && messages.contains(release));
+            QVERIFY(controller.right() < release.left());
+            QVERIFY(std::abs(controller.center().y() - release.center().y()) <= 1);
             w.editValue("length", "240");
             QVERIFY(!w.isReady());
             QVERIFY(status->text().contains("растачивается"));
             QTRY_VERIFY(toggle->isVisible());
             QCOMPARE(toggle->text(), QString("1"));
             QVERIFY(!toggle->icon().isNull());
-            QVERIFY(!status->isVisible());
+            QVERIFY(status->isVisible());
+            QVERIFY(bounds(status).right() < controller.left());
+            QCOMPARE(bounds(w.controller), controller);
+            QCOMPARE(bounds(w.exportButton), release);
+            QCOMPARE(bounds(statusRow), messages);
             const auto size = w.size();
-            QTest::mouseClick(toggle, Qt::LeftButton);
+            const auto originalHeight = pages->height();
+            QTest::mouseClick(status, Qt::LeftButton);
             QVERIFY(details->isVisible());
             QCOMPARE(w.size(), size);
             QCOMPARE(table->rowCount(), 1);
             QCOMPARE(table->item(0, 0)->text(), QString("1"));
             QVERIFY(table->item(0, 1)->text().contains(status->text()));
             QCOMPARE(table->editTriggers(), QAbstractItemView::NoEditTriggers);
+            QVERIFY(table->wordWrap() && table->textElideMode() == Qt::ElideNone);
+            const auto fm = table->fontMetrics();
+            const auto& text = table->item(0, 1)->text();
+            const auto lineWidth = table->columnWidth(1) - 6;
+            QVERIFY(fm.horizontalAdvance(text) > lineWidth);
+            const auto wrapped = fm.boundingRect(QRect(0, 0, lineWidth, 10000), Qt::TextWordWrap, text).height();
+            QTRY_VERIFY(table->rowHeight(0) >= wrapped + 3);
             QTRY_COMPARE(table->verticalScrollBar()->maximum(), 0);
-            QVERIFY(w.centralWidget()->rect().contains(details->geometry()));
+            showDimensions(w);
+            QTRY_VERIFY(dimensions->isVisible() && bounds(dimensions).bottom() < bounds(details).top());
+            QTRY_VERIFY(bounds(pages).bottom() < bounds(details).top());
+            const auto panel = bounds(details);
+            QCOMPARE(panel.left(), bounds(sidebar).right() + 1);
+            QCOMPARE(panel.right(), w.centralWidget()->rect().right());
+            QCOMPARE(panel.bottom() + 1, messages.top());
             QVERIFY(toggle->isChecked());
             screenshot(w, "status-expanded-" + theme);
+            w.selectMachiningSection(1);
+            QTRY_COMPARE(bounds(details), panel);
+            QVERIFY(bounds(pages).bottom() < panel.top());
+            w.selectPage(1);
+            QTRY_COMPARE(bounds(details), panel);
+            w.selectDocumentationSection(2);
+            QTRY_COMPARE(bounds(details), panel);
+            w.selectPage(0);
+            QTRY_COMPARE(bounds(details), panel);
             table->setFocus();
             QTest::keyClick(table, Qt::Key_Escape);
             QVERIFY(!details->isVisible());
+            QTRY_COMPARE(pages->height(), originalHeight);
             QTest::mouseClick(toggle, Qt::LeftButton);
+            QTRY_COMPARE(bounds(details), panel);
             w.showFullScreen();
             QApplication::processEvents();
             QVERIFY(details->isVisible());
-            QVERIFY(w.centralWidget()->rect().contains(details->geometry()));
+            QTRY_COMPARE(bounds(details).bottomRight() + QPoint(0, 1), bounds(statusRow).topRight());
+            QVERIFY(bounds(pages).bottom() < bounds(details).top());
             screenshot(w, "status-fullscreen-" + theme);
             w.showNormal();
             w.setParameters(pf::Parameters(), false);
             QTRY_VERIFY(w.isReady());
+            QVERIFY(!details->isVisible() && !toggle->isChecked());
+            QCOMPARE(table->rowCount(), 0);
+            QVERIFY(toggle->isVisible() && toggle->text() == "0");
+            QTest::mouseClick(toggle, Qt::LeftButton);
+            QVERIFY(details->isVisible() && toggle->isChecked());
+            QCOMPARE(details->findChild<QLabel*>("statusDetailsTitle")->text(), QString("Ошибок нет"));
+            QTRY_COMPARE(bounds(details).bottom() + 1, bounds(statusRow).top());
+            QCOMPARE(bounds(details).height(), pf::ui::SidebarBandHeight);
+            QTest::mouseClick(toggle, Qt::LeftButton);
             QVERIFY(!details->isVisible());
-            QVERIFY(!toggle->isVisible());
+            QVERIFY(toggle->isVisible());
+            QVERIFY(statusRow->isVisible());
+            QCOMPARE(bounds(w.controller), controller);
+            QCOMPARE(bounds(w.exportButton), release);
+            QCOMPARE(bounds(statusRow), messages);
         }
         QTemporaryDir folder;
         QVERIFY(w.exportTo(folder.filePath("kit")));
         QCOMPARE(status->text(), QString("Комплект сохранён"));
-        QVERIFY(!toggle->isVisible());
+        QVERIFY(toggle->isVisible() && !toggle->isChecked());
         pf::ui::applyTheme("light");
     }
     void multipleStatusErrors()
@@ -281,6 +4627,9 @@ class UiTests final : public QObject
         auto toggle = w.findChild<QToolButton*>("statusDetailsToggle");
         auto details = w.findChild<QFrame*>("statusDetails");
         auto table = w.findChild<QTableWidget*>("statusDetailsTable");
+        auto* pages = w.part->parentWidget();
+        const auto bounds = [&w](const QWidget* item)
+        { return QRect(item->mapTo(w.centralWidget(), QPoint()), item->size()); };
         w.editValue("length", "240");
         QCOMPARE(toggle->text(), QString("1"));
         w.editValue("feedRough", "abc");
@@ -299,168 +4648,889 @@ class UiTests final : public QObject
         QCOMPARE(table->item(1, 0)->text(), QString("2"));
         QVERIFY(table->item(1, 1)->text().contains("растачивается"));
         QVERIFY(table->item(0, 1)->text().contains(pf::field("depthOutside").label));
+        QVERIFY(table->fontMetrics().horizontalAdvance(table->item(0, 1)->text()) < table->columnWidth(1) - 6);
         screenshot(w, "status-multiple-errors");
+        QCOMPARE(table->rowHeight(0), table->fontMetrics().height() + 4);
+        const auto twoErrors = bounds(details);
         const auto cell = table->visualRect(table->model()->index(0, 1));
         QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, cell.bottomRight() - QPoint(8, 4));
         QVERIFY(details->isVisible());
         QVERIFY(toggle->isChecked());
-        QVERIFY(w.pageButtons[1]->isChecked());
-        QCOMPARE(w.process->sections->currentRow(), pf::ui::ProcessView::Regimes);
+        QVERIFY(atNavigationSection(w, 1, 2));
+        QCOMPARE(w.process->sectionIndex(), pf::ui::ProcessView::Regimes);
         const auto depth = w.findChild<pf::ui::NumericEdit*>("parameter_depthOutside");
         QCOMPARE(QApplication::focusWidget(), depth);
+        QTRY_COMPARE(bounds(details), twoErrors);
+        QVERIFY(bounds(depth).bottom() < twoErrors.top());
         QTest::keyClicks(depth, "2");
         QCOMPARE(toggle->text(), QString("1"));
         QVERIFY(details->isVisible());
         QCOMPARE(table->rowCount(), 1);
         QVERIFY(table->item(0, 1)->text().contains("растачивается"));
+        QTRY_COMPARE(bounds(details), twoErrors);
+        QCOMPARE(bounds(details).bottomLeft(), twoErrors.bottomLeft());
+        const auto oneError = bounds(details);
         const auto remainingCell = table->visualRect(table->model()->index(0, 1));
         QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier,
                           remainingCell.bottomRight() - QPoint(8, 4));
         QVERIFY(details->isVisible());
-        QVERIFY(w.pageButtons[0]->isChecked());
-        QVERIFY(w.part->dimensionPane);
-        const auto length = w.part->dimensionPane->nominal;
+        QVERIFY(atNavigationSection(w, 0, 0));
+        QVERIFY(w.part->dimensionPane());
+        const auto length = w.part->dimensionPane()->nominal;
         QCOMPARE(QApplication::focusWidget(), length);
+        QTRY_COMPARE(bounds(details), oneError);
+        QVERIFY(bounds(length).bottom() < oneError.top());
         QTest::keyClicks(length, "116");
         QTRY_VERIFY(w.isReady());
-        QVERIFY(!details->isVisible());
-        QVERIFY(!toggle->isChecked());
-        QVERIFY(!toggle->isVisible());
+        QVERIFY(!details->isVisible() && !toggle->isChecked() && toggle->isVisible());
+        QCOMPARE(toggle->text(), QString("0"));
         w.editValue("boringClamp", "100");
         w.editValue("length", "240");
         QCOMPARE(toggle->text(), QString("2"));
         w.editValue("checker", "\n");
         QCOMPARE(toggle->text(), QString("3"));
+        QVERIFY(!toggle->isChecked());
         QTest::mouseClick(toggle, Qt::LeftButton);
         QCOMPARE(table->rowCount(), 3);
         QVERIFY(table->item(0, 1)->text().contains("растачивается"));
         QVERIFY(table->item(1, 1)->text().contains("Длина зажима оправки"));
         QVERIFY(table->item(2, 1)->text().contains("Реквизит"));
         screenshot(w, "status-errors-across-sections");
+        auto* collapse = w.findChild<QToolButton*>("sidebarToggle");
+        QVERIFY(collapse);
+        const auto warningBounds = [&]
+        {
+            const auto image = toggle->grab().toImage();
+            QRect ink;
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x)
+                {
+                    const auto c = image.pixelColor(x, y);
+                    if (c.red() > c.green() + 80 && c.red() > c.blue() + 80)
+                        ink |= QRect(x, y, 1, 1);
+                }
+            const auto dpr = image.devicePixelRatio();
+            return QRectF(toggle->mapTo(&w, QPoint()) + QPointF(ink.topLeft()) / dpr, QSizeF(ink.size()) / dpr);
+        };
+        const auto expandedIcon = warningBounds();
+        QVERIFY(!expandedIcon.isEmpty());
+        const auto topCenter = collapse->mapTo(&w, QRectF(collapse->rect()).center());
+        const auto countSpan = toggle->fontMetrics().horizontalAdvance(toggle->text()) + 2;
+        QVERIFY(std::abs(expandedIcon.center().x() + countSpan / 2. - topCenter.x()) <= 1.5);
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QTRY_VERIFY(toggle->isVisible() && toggle->isChecked() && !toggle->icon().isNull());
+        QCOMPARE(toggle->text(), QString("3"));
+        QVERIFY(QLineF(expandedIcon.center(), warningBounds().center()).length() <= 1);
+        screenshot(w, "status-errors-compact");
+        const auto iconPosition = expandedIcon.center().toPoint();
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, iconPosition);
+        QVERIFY(!details->isVisible());
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QTRY_COMPARE(toggle->text(), QString("3"));
+        QVERIFY(QLineF(expandedIcon.center(), warningBounds().center()).length() <= 1);
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, iconPosition);
+        QVERIFY(details->isVisible());
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        const auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+        QVERIFY(sidebar);
+        QTRY_VERIFY(std::abs(warningBounds().center().x() + countSpan / 2. - topCenter.x()) <= 1.5);
+        QTRY_COMPARE(bounds(toggle).left(), bounds(sidebar).right() - bounds(toggle).right());
+        QTRY_COMPARE(bounds(details).left(), bounds(sidebar).right() + 1);
+        QTRY_VERIFY(bounds(pages).bottom() < bounds(details).top());
+        const auto compactPanel = bounds(details);
+        QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          table->visualRect(table->model()->index(2, 1)).center());
+        QTRY_VERIFY(atNavigationSection(w, 3, 2) && !w.pageButtons[3]->isVisible());
+        QTRY_COMPARE(bounds(details), compactPanel);
+        w.resize(w.minimumSize());
+        for (const auto* key : {"depthOutside", "depthInside", "feedRough", "feedFinish", "rpmMax", "clearanceX",
+                                "clearanceZ", "stockDiameter", "stockBore", "cutoffWidth", "trimAllowance"})
+            w.editValue(key, "abc");
+        QTRY_VERIFY(table->verticalScrollBar()->maximum() > 0);
+        QVERIFY(bounds(pages).height() >= details->height());
+        QTRY_COMPARE(bounds(details).bottomRight() + QPoint(0, 1), bounds(w.findChild<QWidget*>("statusRow")).topRight());
+        table->scrollToBottom();
+        const auto lastError = table->model()->index(table->rowCount() - 1, 1);
+        QTRY_VERIFY(table->viewport()->rect().intersects(table->visualRect(lastError)));
     }
-    void toolbarBackgroundNavigation()
+    void sidebarHoverAfterErrorNavigation()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        auto toolbar = w.findChild<QWidget*>("mainToolbar");
-        QVERIFY(toolbar);
+        w.editValue("length", "240");
+        w.editValue("depthOutside", "abc");
+        auto* toggle = w.findChild<QToolButton*>("statusDetailsToggle");
+        auto* table = w.findChild<QTableWidget*>("statusDetailsTable");
+        QVERIFY(toggle && table);
+        toggle->click();
+        QTRY_COMPARE(table->rowCount(), 2);
+        const auto moveTo = [&](QWidget* widget, QPoint position)
+        {
+            QTest::mouseMove(w.windowHandle(), widget->mapTo(&w, position));
+        };
+        const auto hoveredRows = [&]
+        {
+            QStringList names;
+            for (auto* row : w.findChildren<QToolButton*>())
+                if (row->isVisible() && row->property("navigationItem").toBool() &&
+                    row->grab().toImage().pixelColor(qRound((row->width() / 2.) * row->devicePixelRatioF()), 1)
+                        == pf::ui::selection())
+                    names.append(row->objectName());
+            return names;
+        };
+        for (int pass = 0; pass < 3; ++pass)
+        {
+            auto* heading = w.pageButtons[pass];
+            moveTo(heading, {16, heading->height()/2});
+            QTRY_COMPARE(hoveredRows(), QStringList{heading->objectName()});
+            const auto cell = table->visualRect(table->model()->index(pass % 2, 1)).center();
+            moveTo(table->viewport(), cell);
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, table->viewport()->mapTo(&w, cell));
+            // A relayout can leave stale Qt flags on multiple rows. The rendered hover belongs to one pointer.
+            w.pageButtons[0]->setAttribute(Qt::WA_UnderMouse);
+            w.pageButtons[1]->setAttribute(Qt::WA_UnderMouse);
+            QVERIFY(hoveredRows().isEmpty());
+        }
+        auto* collapse = w.findChild<QToolButton*>("sidebarToggle");
+        QVERIFY(collapse);
+        collapse->click();
+        auto* tab = w.findChild<QToolButton*>("section_1_0");
+        QVERIFY(tab && tab->isVisible());
+        moveTo(tab, tab->rect().center());
+        QTRY_COMPARE(hoveredRows(), QStringList{tab->objectName()});
+        moveTo(table->viewport(), table->rect().center());
+        QTRY_VERIFY(hoveredRows().isEmpty());
+    }
+    void sidebarHierarchyAndRail()
+    {
+        const auto initialTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(initialTheme); });
         for (const auto theme : {"light", "dark"})
         {
             pf::ui::applyTheme(theme);
-            for (int page = 0; page < w.pageButtons.size(); ++page)
+            pf::ui::Window w;
+            QVERIFY(showActive(w));
+            const auto fixture = qEnvironmentVariable("PARAMFORGE_NAV_PART");
+            if (!fixture.isEmpty())
+                QVERIFY(w.openProject(fixture));
+            w.resize(1040, 660);
+            QApplication::processEvents();
+
+            auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+            auto* collapse = w.findChild<QToolButton*>("sidebarToggle");
+            auto* sizes = w.findChild<QToolButton*>("section_0_0");
+            auto* stock = w.findChild<QToolButton*>("section_1_0");
+            auto* route = w.findChild<QToolButton*>("section_1_2");
+            auto* card = w.findChild<QToolButton*>("section_3_1");
+            auto* file = w.findChild<QToolButton*>("fileMenuButton");
+            QVERIFY(sidebar && collapse && route && stock && sizes && card && file);
+            const auto click = [&](QWidget* target, QPoint pos)
             {
-                w.selectPage(page);
-                QWidget* content = page == 0   ? static_cast<QWidget*>(w.part->rows.first()->dimensionValue)
-                                   : page == 1 ? static_cast<QWidget*>(w.process->sections)
-                                               : static_cast<QWidget*>(w.inspection->table);
-                for (const auto point : {QPoint(toolbar->width() - 16, toolbar->height() / 2),
-                                         QPoint(w.pageButtons[0]->x() - 2, toolbar->height() / 2)})
+                QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, target->mapTo(&w, pos));
+            };
+            const auto label = [&](QToolButton* item) { click(item, item->property("navHeading").toBool() ? QPoint(16, item->height()/2) : item->rect().center()); };
+            const auto moveTo = [&](QWidget* item)
+            {
+                QTest::mouseMove(w.windowHandle(), item->mapTo(&w, item->property("navHeading").toBool() ? QPoint(16, item->height()/2) : item->rect().center()));
+            };
+            const auto indicatorX = [](QToolButton* item) { return item->property("navHeading").toBool() ? 16 : 32; };
+            const auto indicator = [&](QToolButton* item)
+            {
+                moveTo(collapse);
+                return item->grab(QRect(indicatorX(item) - 6, item->height() / 2 - 6, 13, 13)).toImage();
+            };
+            const auto edgeRow = [&](QToolButton* item)
+            {
+                const int y = item->mapTo(sidebar, QPoint()).y();
+                return sidebar->grab(QRect(0, y, sidebar->width(), item->height())).toImage();
+            };
+            const auto checkStripe = [&](QToolButton* item)
+            {
+                const auto img = edgeRow(item);
+                const int start = qRound(pf::ui::StateStripeGap * img.devicePixelRatio());
+                const int center = img.height() / 2;
+                if (item->property("compactTab").toBool())
                 {
-                    QVERIFY(!toolbar->childAt(point));
-                    content->setFocus();
-                    QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, toolbar->mapTo(&w, point));
-                    QCOMPARE(QApplication::focusWidget(), w.pageButtons[page]);
-                    QVERIFY(w.pageButtons[page]->isChecked());
+                    int stripe = 0;
+                    for (int y = 0; y < img.height(); ++y)
+                        stripe += img.pixelColor(start + 1, y) == pf::ui::accentColor();
+                    QVERIFY(std::abs(stripe - 18 * img.devicePixelRatio()) < 2.);
                 }
-                QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-                auto previous = page == 0 ? w.findChild<QToolButton*>("fileMenuButton") : w.pageButtons[page - 1];
-                QCOMPARE(QApplication::focusWidget(), previous);
-                QTest::keyClick(w.windowHandle(), Qt::Key_Right);
-                QCOMPARE(QApplication::focusWidget(), w.pageButtons[page]);
-                QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-                QCOMPARE(QApplication::focusWidget(), content);
+                for (int y : {1, center, img.height() - 2})
+                {
+                    QCOMPARE(img.pixelColor(img.width() - 1, y), pf::ui::border());
+                    for (int x = start; x < start + 3; ++x)
+                        QCOMPARE(img.pixelColor(x, y) == pf::ui::accentColor(), y == center);
+                    QVERIFY(img.pixelColor(img.width() - start - 2, y) != pf::ui::accentColor());
+                }
+            };
+
+            auto* partHeading = w.pageButtons[0];
+            auto* techHeading = w.pageButtons[1];
+            auto* code = w.pageButtons[2];
+            auto* docsHeading = w.pageButtons[3];
+            showDimensions(w);
+            auto* view = w.findChild<pf::ui::ProfileView*>("profilePart");
+            const bool profiled = view && view->isVisible();
+            auto* drawing = profiled ? static_cast<QWidget*>(view) : w.part;
+            auto* panel = profiled ? view->dimensionPanel() : w.part->dimensionPanel();
+            auto* row = panel->row("flangeDiameter");
+            if (profiled)
+                for (auto* candidate : panel->rows())
+                    if (candidate->key.endsWith("/diameter"))
+                    {
+                        row = candidate;
+                        break;
+                    }
+            QVERIFY(row);
+            row->dimensionValue->click();
+            QTRY_VERIFY(panel->editor() && panel->editingRow() == row);
+            QPointer<pf::ui::DimensionPane> editor = panel->editor();
+            const auto validNominal = editor->nominal->text();
+            QTest::keyClick(editor->nominal, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(editor->nominal, "-");
+            QCOMPARE(editor->nominal->text(), QString("-"));
+            const QRect before(drawing->mapTo(&w, QPoint()), drawing->size());
+
+            QVERIFY(partHeading->isChecked());
+            QSignalSpy techToggles(techHeading, &QToolButton::toggled);
+            QSignalSpy docsToggles(docsHeading, &QToolButton::toggled);
+            QVERIFY(techHeading->isChecked() && docsHeading->isChecked() && !code->isCheckable());
+            const auto expandedIndicator = indicator(techHeading);
+            click(techHeading, techHeading->rect().center());
+            QCOMPARE(techToggles.count(), 1);
+            QCOMPARE(techHeading->arrowType(), Qt::RightArrow);
+            QVERIFY(!stock->isVisible() && !code->isVisible());
+            QVERIFY(indicator(techHeading) != expandedIndicator);
+            label(techHeading);
+            QCOMPARE(techToggles.count(), 2);
+            QVERIFY(stock->isVisible() && sizes->isVisible());
+            label(docsHeading);
+            QCOMPARE(docsToggles.count(), 1);
+            QVERIFY(!docsHeading->isChecked() && !card->isVisible() && code->isVisible() && sizes->isVisible());
+            label(partHeading);
+            QVERIFY(!partHeading->isChecked() && !sizes->isVisible() && code->isVisible());
+            QVERIFY(atNavigationSection(w, 0, 0) && partHeading->property("currentLocation").toBool());
+            checkStripe(partHeading);
+            QVERIFY(editor && editor->isVisible() && panel->editor() == editor && panel->editingRow() == row);
+            QCOMPARE(editor->nominal->text(), QString("-"));
+            QCOMPARE(QRect(drawing->mapTo(&w, QPoint()), drawing->size()), before);
+            QCOMPARE(editor->nominal->font().pointSizeF(), qreal(pf::ui::interfaceFontSize()));
+            QCOMPARE(techHeading->font().pointSizeF(), qreal(pf::ui::interfaceFontSize() + 1));
+            const auto togglePoint = collapse->mapTo(&w, collapse->rect().center());
+            const auto dimensionLayout = [&]
+            {
+                QList<QRect> areas;
+                const auto record = [&](const QWidget* field)
+                {
+                    areas.append(QRect(field->mapTo(panel, QPoint()), field->size()));
+                };
+                for (auto* item : panel->rows())
+                {
+                    record(item);
+                    record(item->dimensionValue);
+                }
+                record(editor->nominal);
+                record(editor->upper);
+                record(editor->lower);
+                record(editor->standards);
+                return areas;
+            };
+            const auto originalLayout = dimensionLayout();
+            const auto originalLeft = panel->mapTo(&w, QPoint()).x();
+            click(collapse, collapse->rect().center());
+            QTRY_VERIFY(panel->mapTo(&w, QPoint()).x() < originalLeft);
+            QCOMPARE(dimensionLayout(), originalLayout);
+            QCOMPARE(collapse->mapTo(&w, collapse->rect().center()), togglePoint);
+            QCOMPARE(QApplication::focusWidget(), editor->nominal);
+            QVERIFY(panel->isVisible() && editor->isVisible());
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, togglePoint);
+            QTRY_COMPARE(panel->mapTo(&w, QPoint()).x(), originalLeft);
+            QCOMPARE(dimensionLayout(), originalLayout);
+            QCOMPARE(QApplication::focusWidget(), editor->nominal);
+            QCOMPARE(editor->nominal->text(), QString("-"));
+            click(row->dimensionValue, row->dimensionValue->rect().center());
+            click(panel, QPoint(1, panel->height() - 3));
+            auto* sheet = profiled ? static_cast<QWidget*>(view->findChild<pf::ui::ProfileSection*>()) : w.part->canvas;
+            click(sheet, {2, sheet->height() / 2});
+            QVERIFY(panel->editor() == editor && editor->isVisible());
+            QCOMPARE(editor->nominal->text(), QString("-"));
+            QCOMPARE(QRect(drawing->mapTo(&w, QPoint()), drawing->size()), before);
+            editor->nominal->setFocus(Qt::TabFocusReason);
+            QTest::keyClick(editor->nominal, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(editor->nominal, validNominal);
+            screenshot(w, QString("adapter-size-") + theme);
+
+            QTRY_VERIFY(w.isReady());
+            QVERIFY(!w.inspection->findChild<QWidget*>("ncProgramTabs"));
+            QVERIFY(!w.findChild<QToolButton*>("section_2_0") && !w.findChild<QToolButton*>("section_2_1"));
+            QCOMPARE(code->arrowType(), Qt::NoArrow);
+            click(code, code->rect().center());
+            QTRY_VERIFY(w.inspection->isVisible() && atNavigationSection(w, 2, 0));
+            QVERIFY(!panel->isVisible() && !panel->editingRow());
+            auto* tree = w.inspection->manager;
+            QCOMPARE(tree->topLevelItemCount(), 2);
+            QVERIFY(tree->topLevelItem(0)->text(0).startsWith("010"));
+            QVERIFY(tree->topLevelItem(1)->text(0).startsWith("020"));
+            clickBranch(w.inspection, 1);
+            QCOMPARE(w.inspection->setupIds().value(w.inspection->setupIndex()), QString("020"));
+            const auto& transitions = w.currentProject()->programs.at(1).transitions;
+            const int transitionRow = std::min(3, int(transitions.size()) - 1);
+            QVERIFY(transitionRow >= 0);
+            clickBranch(w.inspection, 1, transitionRow);
+            const auto selectedTransition = w.inspection->selectedTransitions();
+            QCOMPARE(selectedTransition, QSet<QString>{transitions[transitionRow].id});
+            QVERIFY(stock->isVisible());
+            label(techHeading);
+            QVERIFY(!code->isVisible() && techHeading->property("currentLocation").toBool());
+            QVERIFY(tree->isVisible() && w.inspection->selectedTransitions() == selectedTransition);
+            label(techHeading);
+            QVERIFY(code->isVisible() && code->property("currentLocation").toBool());
+            label(stock);
+            QVERIFY(!w.inspection->isVisible() && atNavigationSection(w, 1, 0));
+            label(code);
+            QVERIFY(atNavigationSection(w, 2, 1));
+            QCOMPARE(w.inspection->selectedTransitions(), selectedTransition);
+            moveTo(collapse);
+            checkStripe(code);
+            screenshot(w, QString("adapter-program-020-") + theme);
+            if (!output.isEmpty())
+            {
+                const int menuBottom = docsHeading->mapTo(sidebar, docsHeading->rect().bottomLeft()).y() + 5;
+                const auto menu = sidebar->grab(QRect(0, 0, sidebar->width(), menuBottom));
+                QVERIFY(menu.save(QDir(output).filePath(QString("adapter-menu-020-%1.png").arg(theme))));
             }
-            screenshot(w, QString("toolbar-focus-") + theme);
+            collapse->click();
+            QVERIFY(code->isVisible() && tree->isVisible() && atNavigationSection(w, 2, 1));
+            QCOMPARE(w.inspection->selectedTransitions(), selectedTransition);
+            checkStripe(code);
+            moveTo(collapse);
+            {
+                auto* tab = code;
+                const auto img = sidebar->grab(QRect(tab->mapTo(sidebar, QPoint()), tab->size())).toImage();
+                const qreal scale = img.devicePixelRatio();
+                const int start = 1;
+                const auto plain = qGray(img.pixel(2, start));
+                QRect ink;
+                for (int y = start; y < img.height() - 1; ++y)
+                    for (int x = 4 + qRound(pf::ui::StateStripeGap * scale); x < img.width() - 3; ++x)
+                        if (std::abs(qGray(img.pixel(x, y)) - plain) > 60)
+                            ink |= QRect(x, y, 1, 1);
+                QVERIFY2(!ink.isEmpty(), qPrintable(tab->text()));
+                QVERIFY(std::abs(ink.center().x() - img.rect().center().x()) <= 2 * scale);
+                QVERIFY(ink.top() > start && ink.bottom() < img.height() - 2);
+                QVERIFY(ink.height() > 5 * scale && !tab->toolTip().isEmpty());
+            }
+            screenshot(w, QString("adapter-rail-program-020-") + theme);
+            clickBranch(w.inspection, 0);
+            QVERIFY(atNavigationSection(w, 2, 0));
+            clickBranch(w.inspection, 1);
+            QVERIFY(w.inspection->selectedTransitions().isEmpty());
+            collapse->click();
+            QTRY_COMPARE(w.childAt(code->mapTo(&w, code->rect().center())), code);
+            label(code);
+            QVERIFY(tree->isVisible());
+            QVERIFY(w.inspection->isVisible());
+            QVERIFY(atNavigationSection(w, 2, 1));
+            checkStripe(code);
+            click(route, route->rect().center());
+            QTRY_VERIFY(!w.inspection->isVisible() && atNavigationSection(w, 1, 2));
+            moveTo(collapse);
+            checkStripe(route);
+            const auto background = [](QToolButton* item)
+            {
+                const auto img = item->grab().toImage();
+                return img.pixelColor(1, 1);
+            };
+            const auto idle = background(code);
+            QCOMPARE(background(route), idle);
+            QVERIFY(idle != pf::ui::selection());
+            const auto checkHover = [&](QToolButton* item)
+            {
+                moveTo(item);
+                QTRY_VERIFY(item->underMouse());
+                const auto image = item->grab().toImage();
+                const auto inside = image.rect().adjusted(1, 1, -1, -1);
+                for (const auto corner : {inside.topLeft(), inside.topRight(), inside.bottomLeft(), inside.bottomRight()})
+                    QCOMPARE(image.pixelColor(corner), corner.x() == inside.left() && item->property("disclosureHover").toBool()
+                                                           ? pf::ui::border() : pf::ui::selection());
+                QCOMPARE(image.pixelColor(qRound(4 * image.devicePixelRatio()), image.height() / 2),
+                         item->property("disclosureHover").toBool() ? pf::ui::border() : pf::ui::selection());
+                QVERIFY(atNavigationSection(w, 1, 2));
+                checkStripe(route);
+            };
+            checkHover(techHeading);
+            checkHover(code);
+            QCOMPARE(background(techHeading), idle);
+            const auto markerColor = [&](QToolButton* item)
+            {
+                const auto img = edgeRow(item);
+                return img.pixelColor(qRound(pf::ui::StateStripeGap * img.devicePixelRatio()) + 1, img.height() / 2);
+            };
+            QCOMPARE(markerColor(route), pf::ui::accentColor());
+            QCOMPARE(markerColor(code), code->property("disclosureHover").toBool() ? pf::ui::border() : pf::ui::selection());
+            QVERIFY(techHeading->font().weight() > route->font().weight());
+            QVERIFY(code->width() >= 32 + code->fontMetrics().horizontalAdvance(code->text()));
+            QCOMPARE(route->width(), sidebar->width() - 1);
+            QCOMPARE(sidebar->height() + pf::ui::SidebarBandHeight, w.centralWidget()->height());
+            screenshot(w, QString("adapter-transitions-") + theme);
+            moveTo(collapse);
+            QCOMPARE(background(code), idle);
+            collapse->click();
+            QVERIFY(sidebar->width() <= 50 && !techHeading->isVisible() && file->isVisible());
+            QVERIFY(sizes->isVisible() && card->isVisible() && atNavigationSection(w, 1, 2));
+            QVERIFY(w.controller->isVisible() && w.exportButton->isVisible() &&
+                    w.exportButton->text() == "Выпустить комплект");
+            QVERIFY(w.exportButton->mapTo(&w, QPoint()).x() > w.width() / 2);
+            QVERIFY(w.controller->mapTo(&w, QPoint()).x() > sidebar->width());
+            const auto separators = sidebar->findChildren<QWidget*>("navigationGroupDivider");
+            QCOMPARE(separators.size(), 2);
+            for (auto* line : separators)
+                QVERIFY(line->isVisible() && line->height() > 1);
+            for (int section = 0; section < 3; ++section)
+            {
+                auto* item = w.findChild<QToolButton*>(QString("section_1_%1").arg(section));
+                QVERIFY(item && !item->visibleRegion().isEmpty());
+                QTRY_COMPARE(w.childAt(item->mapTo(&w, item->rect().center())), item);
+                click(item, item->rect().center());
+                QVERIFY(item->property("currentLocation").toBool() && sidebar->width() <= 50);
+                QVERIFY(!item->toolTip().isEmpty());
+                checkStripe(item);
+            }
+            moveTo(collapse);
+            const auto railIdle = background(stock);
+            checkHover(stock);
+            moveTo(collapse);
+            QCOMPARE(background(stock), railIdle);
+            checkStripe(route);
+            screenshot(w, QString("adapter-rail-") + theme);
+            collapse->click();
+            QVERIFY(atNavigationSection(w, 1, 2) && techHeading->isChecked() && !partHeading->isChecked());
+            w.selectPage(0);
+            QVERIFY(!panel->isVisible() && !sizes->isChecked());
+            QCOMPARE(sizes->arrowType(), Qt::NoArrow);
+            QCOMPARE(sizes->toolTip(), QString("Показать размеры"));
+            label(partHeading);
+            click(sizes, sizes->rect().center());
+            QVERIFY(panel->isVisible() && !panel->editingRow());
+            QCOMPARE(sizes->arrowType(), Qt::NoArrow);
+            QCOMPARE(sizes->toolTip(), QString("Скрыть размеры"));
+            click(row->dimensionValue, row->dimensionValue->rect().center());
+            QVERIFY(panel->editingRow() == row);
+            label(docsHeading);
+            click(card, card->rect().center());
+            QVERIFY(atNavigationSection(w, 3, 1) && !panel->isVisible() && !panel->editingRow());
+            click(sizes, sizes->rect().center());
+            QVERIFY(atNavigationSection(w, 0, 0) && panel->isVisible() && !panel->editingRow());
         }
-        pf::ui::applyTheme("light");
     }
-    void blankParameterAreaNavigation()
+    void interfaceFontPreference()
+    {
+        QSettings settings;
+        const auto fontKey = QStringLiteral("appearance/fontSize");
+        const auto previousSize = settings.value(fontKey);
+        const auto theme = settings.value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&]
+        {
+            if (previousSize.isValid())
+                settings.setValue(fontKey, previousSize);
+            else
+                settings.remove(fontKey);
+            pf::ui::applyTheme(theme);
+        });
+        settings.remove(fontKey);
+        pf::ui::applyTheme("light");
+        QCOMPARE(pf::ui::interfaceFontSize(), 9);
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.resize(w.minimumSize());
+        showDimensions(w);
+        auto* panel = w.part->dimensionPanel();
+        auto* row = panel->row("flangeDiameter");
+        QVERIFY(row);
+        QTest::mouseClick(row->dimensionValue, Qt::LeftButton);
+        auto* pane = panel->editor();
+        QVERIFY(pane && pane->isVisible());
+        showGrades(pane);
+        const auto initialValue = pane->nominal->text();
+        const auto typeValue = [&](const QString& value)
+        {
+            pane->nominal->setFocus();
+            QTest::keyClick(pane->nominal, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(pane->nominal, value);
+        };
+        screenshot(w, "interface-font-9");
+        typeValue("-");
+        QCOMPARE(pane->nominal->text(), QString("-"));
+
+        auto* file = w.findChild<QToolButton*>("fileMenuButton");
+        QVERIFY(file && file->menu());
+        auto* preferences = w.findChild<QMenu*>("settingsMenu");
+        auto* fontMenu = w.findChild<QMenu*>("fontSizeMenu");
+        QVERIFY(preferences && file->menu()->actions().contains(preferences->menuAction()));
+        QVERIFY(fontMenu && preferences->actions().contains(fontMenu->menuAction()));
+        QCOMPARE(preferences->title(), QString("Настройки"));
+        QCOMPARE(fontMenu->title(), QString("Размер текста"));
+        const QStringList choices{"Мелкий (9 пт)", "Средний (10 пт)", "Крупный (11 пт)"};
+        for (const int size : {9, 10, 11, 9})
+        {
+            const auto name = QString("interfaceFont%1").arg(size);
+            auto* action = fontMenu->findChild<QAction*>(name);
+            QVERIFY(action && fontMenu->actions().contains(action));
+            QCOMPARE(action->text(), choices[size - 9]);
+            if (size == 9 && !settings.contains(fontKey))
+                QVERIFY(action->isChecked());
+            if (size == 10)
+            {
+                auto* menu = file->menu();
+                QSignalSpy selected(fontMenu, &QMenu::triggered);
+                QTimer::singleShot(0, menu, [&]
+                {
+                    const auto dismiss = qScopeGuard([&] { menu->close(); });
+                    const auto choose = [](QMenu* popup, QAction* target)
+                    {
+                        QTRY_VERIFY(popup->isVisible());
+                        for (int i = 0; i <= popup->actions().size() && popup->activeAction() != target; ++i)
+                            QTest::keyClick(popup, Qt::Key_Down);
+                        QCOMPARE(popup->activeAction(), target);
+                        QTest::keyClick(popup, target->menu() ? Qt::Key_Right : Qt::Key_Return);
+                    };
+                    choose(menu, preferences->menuAction());
+                    choose(preferences, fontMenu->menuAction());
+                    choose(fontMenu, action);
+                });
+                QTest::mouseClick(file, Qt::LeftButton);
+                QTRY_COMPARE(selected.count(), 1);
+                QTRY_VERIFY(!menu->isVisible());
+            }
+            else
+                action->trigger();
+            QApplication::processEvents();
+            QCOMPARE(pf::ui::interfaceFontSize(), size);
+            if (size != 9)
+                QCOMPARE(QSettings().value(fontKey).toInt(), size);
+            for (const auto* option : fontMenu->actions())
+                QCOMPARE(option->isChecked(), option == action);
+            QCOMPARE(panel->editor(), pane);
+            QCOMPARE(pane->nominal->text(), QString("-"));
+            // Clicking the File menu dismisses the tolerance flyout. Reopen it
+            // to verify that the newly selected font also fits that panel.
+            showGrades(pane);
+            const QList<QWidget*> controls{w.pageButtons[0], pane->toleranceToggle, pane->nominal,
+                                          pane->standards, w.part->findChild<QToolButton*>("view2D")};
+            for (const auto* widget : controls)
+            {
+                QVERIFY(widget && widget->isVisible());
+                QCOMPARE(widget->font().pointSizeF(), qreal(size + int(widget->property("navHeading").toBool())));
+                QTRY_VERIFY2(widget->visibleRegion().contains(widget->rect().center()), qPrintable(widget->objectName()));
+            }
+            QCOMPARE(w.part->canvas->font().pointSizeF(), 10.);
+            w.inspection->trajectory->ensurePolished();
+            QCOMPARE(w.inspection->trajectory->font().pointSizeF(), 10.);
+            QVERIFY(pane->standards->rowHeight(0) >= pane->standards->fontMetrics().height());
+            const auto* card = panel->findChild<QFrame*>("dimensionEditorCard");
+            QVERIFY(card);
+            if (size <= 10)
+                QVERIFY2(card->width() < 264, qPrintable(QString("Editor width at %1 pt: %2").arg(size).arg(card->width())));
+            const auto* list = panel->findChild<QWidget*>("partParameters");
+            QCOMPARE(panel->width(), list->width());
+            auto* grades = pane->standards;
+            auto gradeFont = grades->font();
+            gradeFont.setWeight(QFont::DemiBold);
+            const QFontMetrics gradeMetrics(gradeFont, grades);
+            for (int col = 0; col < grades->columnCount(); ++col)
+            {
+                for (int i = 0; i < grades->rowCount(); ++i)
+                {
+                    auto* item = grades->item(i, col);
+                    const int text = gradeMetrics.horizontalAdvance(item->text()) +
+                                     grades->fontMetrics().horizontalAdvance(item->data(Qt::UserRole + 3).toString());
+                    QVERIFY(grades->columnWidth(col) >= text + 13);
+                }
+            }
+            const QRect edit(pane->mapTo(&w, QPoint()), pane->size());
+            const QRect drawing(w.part->canvas->mapTo(&w, QPoint()), w.part->canvas->size());
+            QVERIFY(w.rect().contains(edit) && edit.right() < drawing.left() && drawing.width() > 0);
+            if (size == 11)
+            {
+                typeValue(initialValue);
+                QTRY_VERIFY(w.isReady());
+                screenshot(w, "interface-font-11");
+                pf::ui::applyTheme("dark");
+                QCOMPARE(pane->nominal->font().pointSizeF(), 11.);
+                screenshot(w, "interface-font-11-dark");
+                typeValue("-");
+                pf::ui::Window reopened;
+                auto* saved = reopened.findChild<QAction*>(name);
+                QVERIFY(saved && saved->isChecked());
+            }
+        }
+        QCOMPARE(QSettings().value(fontKey, 9).toInt(), 9);
+    }
+    void desktopScaleGeometry()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
+        const auto example = qEnvironmentVariable("PARAMFORGE_NAV_PART");
+        if (!example.isEmpty())
+            QVERIFY(w.openProject(example));
         QTRY_VERIFY(w.isReady());
-        for (const auto& theme : {QString("light"), QString("dark")})
+        showDimensions(w);
+        auto* profile = w.findChild<pf::ui::ProfileView*>("profilePart");
+        const bool imported = profile && profile->isVisible();
+        auto* panel = imported ? profile->dimensionPanel() : w.part->dimensionPanel();
+        auto* section = imported ? profile->findChild<pf::ui::ProfileSection*>() : nullptr;
+        const auto* drawing = imported ? static_cast<QWidget*>(section) : w.part->canvas;
+        auto* row = imported ? panel->row(pf::profileOf(w.parameters()).outer.first().id + "/diameter")
+                             : panel->row("flangeDiameter");
+        QVERIFY(drawing && row);
+        row->dimensionValue->click();
+        auto* card = panel->findChild<QFrame*>("dimensionEditorCard");
+        auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+        QVERIFY(card && sidebar && panel->editor());
+        const auto bounds = [&w](const QWidget* item) { return QRect(item->mapTo(&w, QPoint()), item->size()); };
+        const auto screen = w.screen()->size() * w.devicePixelRatioF();
+        qInfo("Display %dx%d %.2fx", screen.width(), screen.height(), w.devicePixelRatioF());
+        const auto available = w.screen()->availableGeometry().size() - QSize(40, 60);
+        for (auto size : {QSize(1200, 760).boundedTo(available), available, w.minimumSize()})
         {
-            pf::ui::applyTheme(theme);
-            w.selectPage(0);
-            auto area = w.part->findChild<QScrollArea*>();
-            QVERIFY(area);
-            w.pageButtons[0]->setFocus();
-            const auto point =
-                area->widget()->mapTo(&w, QPoint(area->widget()->width() / 2, area->widget()->height() - 12));
-            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, point);
-            QCOMPARE(QApplication::focusWidget(), w.part->rows.first()->dimensionValue);
-            QVERIFY(!w.part->dimensionPane);
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-            QCOMPARE(QApplication::focusWidget(), w.part->rows[1]->dimensionValue);
-            QTest::keyClick(w.windowHandle(), Qt::Key_1);
-            QVERIFY(w.part->dimensionPane);
-            QTest::keyClicks(w.part->dimensionPane->nominal, "28");
-            QTest::keyClick(w.windowHandle(), Qt::Key_Escape);
-
-            w.selectPage(1);
-            auto pages = w.process->findChild<QStackedWidget*>("processParameters");
-            QVERIFY(pages);
-            for (int section = 0; section < w.process->sections->count(); ++section)
-            {
-                w.process->sections->setCurrentRow(section);
-                w.pageButtons[1]->setFocus();
-                QApplication::processEvents();
-                auto scroll = qobject_cast<QScrollArea*>(pages->currentWidget());
-                QVERIFY(scroll);
-                scroll->verticalScrollBar()->setValue(0);
-                const auto background = scroll->widget();
-                const bool scrolls = background->height() > scroll->viewport()->height();
-                const bool topMargin =
-                    scrolls || section == pf::ui::ProcessView::Tooling || section == pf::ui::ProcessView::Metadata;
-                const auto blank =
-                    background->mapTo(&w, QPoint(background->width() / 2, topMargin ? 6 : background->height() - 24));
-                QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, blank);
-                const QStringList first = {"stockDiameter", "outerTool", "depthOutside", "partName"};
-                const QStringList next = {"stockBore", "outerToolNumber", "depthInside", "material"};
-                auto firstRow = w.findChild<pf::ui::ParameterRow*>("row_" + first[section]);
-                QVERIFY(firstRow);
-                QCOMPARE(QApplication::focusWidget(), firstRow->focusProxy());
-                QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-                auto nextRow = w.findChild<pf::ui::ParameterRow*>("row_" + next[section]);
-                QVERIFY(nextRow && nextRow->isAncestorOf(QApplication::focusWidget()));
-                QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-                QCOMPARE(QApplication::focusWidget(), w.process->sections);
-            }
-            w.process->setupChoice->setCurrentIndex(1);
-            w.process->sections->setCurrentRow(pf::ui::ProcessView::Preparation);
+            size = size.expandedTo(w.minimumSize());
+            w.resize(size);
             QApplication::processEvents();
-            auto scroll = qobject_cast<QScrollArea*>(pages->currentWidget());
-            auto facts = w.process->findChild<QListWidget*>("secondFixtureFacts");
-            QVERIFY(facts && scroll);
-            QTest::mouseClick(
-                w.windowHandle(), Qt::LeftButton, Qt::NoModifier,
-                w.process->findChild<QWidget*>("fixtureParameters")
-                    ->mapTo(&w, QPoint(40, w.process->findChild<QWidget*>("fixtureParameters")->height() - 3)));
-            QCOMPARE(QApplication::focusWidget(), facts);
-            facts->setCurrentRow(0);
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-            QCOMPARE(facts->currentRow(), 1);
-            QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-            QCOMPARE(QApplication::focusWidget(), w.process->sections);
-            screenshot(w, "blank-panel-focus-" + theme);
-            w.process->setupChoice->setCurrentIndex(0);
+            QCOMPARE(w.size(), size);
+            QCOMPARE(bounds(panel).left(), bounds(sidebar).right() + 1);
+            QCOMPARE(bounds(panel).right() + 1, bounds(drawing).left());
+            auto* pane = panel->editor();
+            showGrades(pane);
+            QVERIFY(bounds(card).contains(bounds(pane->nominal)));
+            QVERIFY(bounds(card).contains(bounds(pane->toleranceToggle)));
+            auto* flyout = pane->standards->parentWidget();
+            QVERIFY(w.rect().contains(bounds(flyout)));
+            QVERIFY(bounds(flyout).contains(bounds(pane->upper)));
+            QVERIFY(bounds(flyout).contains(bounds(pane->lower)));
+            QVERIFY(bounds(flyout).contains(bounds(pane->standards)));
+            QCOMPARE(pane->standards->horizontalScrollBar()->maximum(), 0);
+            QVERIFY(w.rect().contains(bounds(drawing)));
+            if (section)
+            {
+                section->grab();
+                const auto pr = pf::profileOf(w.parameters());
+                for (const auto* chain : {&pr.outer, &pr.inner})
+                    for (const auto& land : *chain)
+                        QVERIFY(section->rect().contains(section->dimensionBounds(land.id, true).toAlignedRect()));
+            }
+            screenshot(w, QString("display-%1x%2").arg(w.width()).arg(w.height()));
         }
-        pf::ui::applyTheme("light");
+        if (imported)
+        {
+            auto* rows = panel->findChild<QScrollArea*>();
+            QVERIFY(rows && !panel->rows().isEmpty());
+            auto* last = panel->rows().last();
+            rows->verticalScrollBar()->setValue(rows->verticalScrollBar()->maximum());
+            QTRY_VERIFY(bounds(rows->viewport()).contains(bounds(last->dimensionValue)));
+            auto* grades = panel->editor()->standards;
+            auto* grade = grades->item(grades->rowCount() - 1, grades->columnCount() - 1);
+            QVERIFY(grade);
+            grades->scrollToItem(grade);
+            QVERIFY(grades->viewport()->rect().contains(grades->visualItemRect(grade)));
+            screenshot(w, "minimum-dimensions-scrolled");
+            w.selectMachiningSection(3);
+            auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+            QVERIFY(tech && tech->isVisible());
+            auto* route = tech->findChild<QListWidget*>("profileSurfaces");
+            QVERIFY(route && route->count());
+            auto* end = route->item(route->count() - 1);
+            route->setCurrentItem(end);
+            route->scrollToItem(end);
+            const auto viewRect = route->viewport()->rect();
+            const auto endRect = route->visualItemRect(end);
+            QVERIFY2(viewRect.contains(endRect),
+                     qPrintable(QString("Last row at (%1,%2) %3x%4 in viewport %5x%6, scrollbar %7/%8")
+                                    .arg(endRect.x()).arg(endRect.y()).arg(endRect.width()).arg(endRect.height())
+                                    .arg(viewRect.width()).arg(viewRect.height()).arg(route->verticalScrollBar()->value())
+                                    .arg(route->verticalScrollBar()->maximum())));
+            auto* form = route->parentWidget()->findChild<QScrollArea*>();
+            auto* speed = tech->findChild<QDoubleSpinBox*>("profileSpeed");
+            QVERIFY(form && speed && speed->isVisible());
+            form->verticalScrollBar()->setValue(form->verticalScrollBar()->maximum());
+            QTRY_VERIFY(bounds(form->viewport()).contains(bounds(speed)));
+            QCOMPARE(form->horizontalScrollBar()->maximum(), 0);
+            screenshot(w, "minimum-transitions-scrolled");
+        }
+    }
+    void fileMenuOpensByClick_data()
+    {
+        QTest::addColumn<QString>("theme");
+        QTest::newRow("light") << QStringLiteral("light");
+        QTest::newRow("dark") << QStringLiteral("dark");
+    }
+    void fileMenuOpensByClick()
+    {
+        QFETCH(QString, theme);
+        const auto initialTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(initialTheme); });
+        pf::ui::applyTheme(theme);
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.resize(1040, 660);
+        auto* file = w.findChild<QToolButton*>("fileMenuButton");
+        auto* collapse = w.findChild<QToolButton*>("sidebarToggle");
+        auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+        auto* divider = w.findChild<QWidget*>("navigationSeparator");
+        QVERIFY(collapse && file && file->menu() && sidebar && divider);
+        const auto bounds = [sidebar](QWidget* item) { return QRect(item->mapTo(sidebar, QPoint()), item->size()); };
+        const auto full = bounds(collapse);
+        QCOMPARE(full.left(), pf::ui::SidebarIconInset);
+        const auto headerControls = full.united(bounds(file));
+        QCOMPARE(headerControls.top(), 4);
+        QCOMPARE(bounds(divider).top() - headerControls.bottom() - 1, 4);
+        const int fileGap = bounds(file).left() - full.right() - 1;
+        const int rightGap = sidebar->width() - 2 - bounds(file).right();
+        QVERIFY(fileGap >= 4);
+        QCOMPARE(fileGap, rightGap);
+        QVERIFY(bounds(file).width() > file->sizeHint().width());
+        QVERIFY(std::abs(full.center().y() - bounds(file).center().y()) <= 1);
+        const int headerHeight = bounds(divider).top() + 1;
+        const auto saveHeader = [&](const QString& name)
+        {
+            QTest::mouseMove(w.windowHandle(), QPoint(w.width() - 12, 12));
+            if (!output.isEmpty())
+                QVERIFY(sidebar->grab(QRect(0, 0, sidebar->width(), headerHeight)).save(
+                    QDir(output).filePath("sidebar-header-" + name + "-" + theme + ".png")));
+        };
+        const auto inkBounds = [](const QImage& image)
+        {
+            const auto background = qGray(image.pixel(1, 1));
+            QRect ink;
+            for (int y = 1; y < image.height() - 1; ++y)
+                for (int x = 1; x < image.width() - 1; ++x)
+                    if (std::abs(qGray(image.pixel(x, y)) - background) > 40)
+                        ink |= QRect(x, y, 1, 1);
+            return ink;
+        };
+        saveHeader("open");
+        const auto toggleIcon = [&] { return sidebar->grab(bounds(collapse)).toImage(); };
+        const auto openIcon = toggleIcon();
+        const auto openInk = inkBounds(openIcon);
+        const auto scale = openIcon.devicePixelRatio();
+        QVERIFY(openInk.width() >= 16 * scale && openInk.height() >= 12 * scale);
+        QVERIFY(std::abs(openInk.center().x() - openIcon.rect().center().x()) <= scale);
+        QVERIFY(std::abs(openInk.center().y() - openIcon.rect().center().y()) <= scale);
+        QVERIFY(collapse->toolTip().isEmpty());
+        QCOMPARE(collapse->accessibleName(), QString("Свернуть панель"));
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QVERIFY(file->isVisible());
+        QCOMPARE(bounds(collapse), full);
+        QCOMPARE(bounds(file).top() - bounds(collapse).bottom() - 1, fileGap);
+        QVERIFY(std::abs(bounds(file).center().x() - bounds(collapse).center().x()) <= 1);
+        QVERIFY(bounds(file).width() >= file->sizeHint().width());
+        QSignalSpy compactOpen(file->menu(), &QMenu::aboutToShow);
+        connect(file->menu(), &QMenu::aboutToShow, file->menu(), [file]
+        { QTimer::singleShot(0, file->menu(), &QMenu::close); }, Qt::SingleShotConnection);
+        QTest::mouseClick(file, Qt::LeftButton);
+        QCOMPARE(compactOpen.count(), 1);
+        saveHeader("folded");
+        const auto foldedIcon = toggleIcon();
+        QCOMPARE(inkBounds(foldedIcon), openInk);
+        QVERIFY(foldedIcon.copy(openInk) != openIcon.copy(openInk));
+        QVERIFY(collapse->toolTip().isEmpty());
+        QCOMPARE(collapse->accessibleName(), QString("Развернуть панель"));
+        QTest::mouseClick(collapse, Qt::LeftButton);
+        QVERIFY(file->isVisible());
+        QCOMPARE(bounds(collapse), full);
+        auto* menu = file->menu();
+        const auto actions = menu->actions();
+        QVERIFY(!actions.isEmpty());
+        auto* quit = actions.constLast();
+        QCOMPARE(quit->text(), QStringLiteral("Выход"));
+        for (const auto* keys : {"Ctrl+N", "Ctrl+O", "Ctrl+S", "Ctrl+Shift+S"})
+        {
+            const QKeySequence shortcut(QString::fromLatin1(keys), QKeySequence::PortableText);
+            QVERIFY2(std::any_of(actions.cbegin(), actions.cend(),
+                                 [&shortcut](const QAction* a) { return a->shortcuts().contains(shortcut); }), keys);
+        }
+        QSignalSpy opened(menu, &QMenu::aboutToShow);
+        QSignalSpy triggered(menu, &QMenu::triggered);
+        connect(menu, &QMenu::aboutToShow, menu, [&]
+        {
+            QTimer::singleShot(0, menu, [&]
+            {
+                const auto dismiss = qScopeGuard([menu] { menu->close(); });
+                QTRY_VERIFY(menu->windowHandle() && menu->windowHandle()->isExposed());
+                const auto frame = menu->frameGeometry();
+                const auto anchor = file->mapToGlobal(QPoint(0, file->height()));
+                QVERIFY(std::abs(frame.left() - anchor.x()) <= 2);
+                QVERIFY(std::abs(frame.top() - anchor.y()) <= 2);
+                QVERIFY(file->screen()->availableGeometry().contains(frame));
+                QVERIFY(!menu->font().bold());
+                if (opened.count() == 1)
+                {
+                    const QImage header = file->grab().toImage();
+                    const QColor surface = pf::ui::selection();
+                    const QRect inside = header.rect().adjusted(1, 1, -1, -1);
+                    for (const QPoint corner : {inside.topLeft(), inside.topRight(),
+                                                inside.bottomLeft(), inside.bottomRight()})
+                        QCOMPARE(header.pixelColor(corner), surface);
+                    const qreal scale = header.devicePixelRatio();
+                    QRect letters;
+                    for (int y = inside.top(); y <= inside.bottom(); ++y)
+                        for (int x = inside.left(); x <= inside.right(); ++x)
+                            if (std::abs(qGray(header.pixel(x, y)) - qGray(surface.rgb())) > 20)
+                                letters |= QRect(x, y, 1, 1);
+                    QVERIFY(!letters.isEmpty());
+                    QVERIFY(std::abs(letters.center().x() - header.rect().center().x()) <= 3 * scale);
+                    QVERIFY(letters.width() <= (file->fontMetrics().horizontalAdvance(file->text()) + 2) * scale);
+                    if (!output.isEmpty())
+                    {
+                        const QRect popup(w.mapFromGlobal(menu->mapToGlobal(QPoint())), menu->size());
+                        const QRect button(file->mapTo(&w, QPoint()), file->size());
+                        const auto crop = button.united(popup).adjusted(-6, -4, 8, 6).intersected(w.rect());
+                        auto context = w.grab(crop);
+                        {
+                            QPainter painter(&context);
+                            painter.drawPixmap(popup.topLeft() - crop.topLeft(), menu->grab());
+                        }
+                        QDir().mkpath(output);
+                        QVERIFY(context.save(QDir(output).filePath("file-menu-" + theme + ".png")));
+                    }
+                    QTest::keyClick(menu, Qt::Key_Escape);
+                }
+                else
+                {
+                    for (qsizetype i = 0; i < actions.size() && menu->activeAction() != quit; ++i)
+                        QTest::keyClick(menu, Qt::Key_Down);
+                    QCOMPARE(menu->activeAction(), quit);
+                    QTest::keyClick(menu, Qt::Key_Return);
+                }
+                QTRY_VERIFY(!menu->isVisible());
+            });
+        });
+        QTest::mouseMove(w.windowHandle(), file->mapTo(&w, file->rect().center()));
+        QTest::mouseClick(file, Qt::LeftButton, Qt::NoModifier, QPoint(2, file->height() / 2));
+        QTRY_COMPARE(opened.count(), 1);
+        QTRY_VERIFY(!menu->isVisible());
+        QCOMPARE(triggered.count(), 0);
+        QVERIFY(w.isVisible());
+        QTest::mouseClick(file, Qt::LeftButton, Qt::NoModifier, QPoint(file->width() - 3, file->height() / 2));
+        QTRY_COMPARE(opened.count(), 2);
+        QTRY_COMPARE(triggered.count(), 1);
+        QCOMPARE(triggered.first().first().value<QAction*>(), quit);
+        QTRY_VERIFY(!w.isVisible());
     }
     void groupedTechnologyParameters()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
-        QCOMPARE(w.process->sections->count(), 4);
+        w.selectMachiningSection(1);
         const auto row = [&w](const QString& key) { return w.findChild<pf::ui::ParameterRow*>("row_" + key); };
         const auto editorVisible = [&w, row](const QString& key)
         {
             auto pages = w.process->findChild<QStackedWidget*>("processParameters");
             auto scroll = qobject_cast<QScrollArea*>(pages->currentWidget());
+            if (!scroll)
+                scroll = pages->currentWidget()->findChild<QScrollArea*>();
             auto editor = row(key)->input;
             return scroll->viewport()->rect().contains(
                 QRect(editor->mapTo(scroll->viewport(), QPoint()), editor->size()));
@@ -468,7 +5538,7 @@ class UiTests final : public QObject
         for (const auto& theme : {QString("light"), QString("dark")})
         {
             pf::ui::applyTheme(theme);
-            w.process->sections->setCurrentRow(pf::ui::ProcessView::Preparation);
+            w.selectMachiningSection(1);
             for (const auto& key : {"stockDiameter", "stockBore", "blankLength", "blankOverhang", "trimAllowance",
                                     "frontFacingAllowance"})
                 QVERIFY(row(key)->isVisible());
@@ -480,127 +5550,118 @@ class UiTests final : public QObject
             QTest::keyClick(w.windowHandle(), Qt::Key_Return);
             QTRY_VERIFY(w.isReady());
             QCOMPARE(w.parameters().n("blankLength"), 180.);
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-            QCOMPARE(QApplication::focusWidget(), row("blankOverhang")->input);
+            QTest::mouseClick(row("blankOverhang")->input, Qt::LeftButton);
             QVERIFY(editorVisible("blankOverhang"));
-            QTest::keyClick(w.windowHandle(), Qt::Key_Up);
-            QTest::keyClick(w.windowHandle(), Qt::Key_Up);
-            QCOMPARE(QApplication::focusWidget(), row("stockBore")->input);
             auto fixture = w.process->findChild<QWidget*>("fixtureParameters");
             QVERIFY(fixture && !fixture->isVisible());
-            row("frontFacingAllowance")->setFocus();
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-            QCOMPARE(QApplication::focusWidget(), row("stockDiameter")->input);
             screenshot(w, "preparation-groups-" + theme);
 
-            w.process->sections->setCurrentRow(pf::ui::ProcessView::Regimes);
+            w.selectMachiningSection(3);
             QVERIFY(row("rpmMax")->isVisible());
             QVERIFY(row("clearanceX")->isVisible());
             QVERIFY(row("clearanceZ")->isVisible());
-            row("rpmMax")->setFocus();
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-            QCOMPARE(QApplication::focusWidget(), row("clearanceX")->input);
+            QTest::mouseClick(row("clearanceX")->input, Qt::LeftButton);
             QVERIFY(editorVisible("clearanceX"));
-            QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-            QCOMPARE(QApplication::focusWidget(), row("clearanceZ")->input);
-            QVERIFY(editorVisible("clearanceZ"));
-            QTest::keyClick(w.windowHandle(), Qt::Key_Up);
-            QTest::keyClick(w.windowHandle(), Qt::Key_Up);
-            QCOMPARE(QApplication::focusWidget(), row("rpmMax")->input);
-            auto approaches = w.process->findChild<QWidget*>("approachParameters");
-            QVERIFY(approaches);
-            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, approaches->mapTo(&w, QPoint(12, 3)));
-            QCOMPARE(QApplication::focusWidget(), row("clearanceX")->input);
             screenshot(w, "regime-groups-" + theme);
         }
         pf::ui::applyTheme("light");
     }
-    void spatialDimensionNavigation()
+    void dimensionEditorsFollowMouseSelection()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
-        QTRY_VERIFY(w.isReady());
-        auto row = w.part->rows[1];
-        row->setFocus();
-        QCOMPARE(QApplication::focusWidget(), row->dimensionValue);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Right);
-        auto pane = w.part->dimensionPane;
-        QVERIFY(pane);
-        QCOMPARE(QApplication::focusWidget(), pane->nominal);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Right);
-        QCOMPARE(QApplication::focusWidget(), pane->upper);
-        QTest::keyClicks(pane->upper, "0,1");
-        QCOMPARE(pane->upper->text(), QString("0,1"));
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), pane->lower);
-        QTest::keyClicks(pane->lower, "-0.1");
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), pane->nominal);
-        QVERIFY(pane->nominal->replacementArmed());
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), pane->standards);
-        pane->standards->setCurrentRow(0);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Right);
-        QCOMPARE(QApplication::focusWidget(), pane->standards);
-        QVERIFY(pane->standards->visualItemRect(pane->standards->currentItem()).left() > 0);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Up);
-        QCOMPARE(QApplication::focusWidget(), pane->lower);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), pane->nominal);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QVERIFY(!w.part->dimensionPane);
-        QCOMPARE(QApplication::focusWidget(), row->dimensionValue);
-        screenshot(w, "dimension-field-focus");
-        w.selectPage(1);
-        w.process->focusField("stockDiameter");
-        auto input = w.findChild<pf::ui::NumericEdit*>("parameter_stockDiameter");
-        const auto original = input->text();
-        QTest::keyClick(w.windowHandle(), Qt::Key_Right);
-        QCOMPARE(input->text(), original);
-        QVERIFY(input->replacementArmed());
-        QTest::mouseClick(input, Qt::LeftButton);
-        QTest::mouseClick(input, Qt::LeftButton);
-        input->setCursorPosition(input->text().size());
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), input);
-        QCOMPARE(input->cursorPosition(), input->text().size() - 1);
+        auto* panel = w.part->dimensionPanel();
+        showDimensions(w);
+        QVERIFY(panel && panel->rows().size() > 1);
+        for (auto* row : {panel->rows().first(), panel->rows().last()})
+        {
+            panel->focusRow(row);
+            QTest::mouseClick(row->dimensionValue, Qt::LeftButton);
+            auto* pane = panel->editor();
+            QVERIFY(pane && pane->isVisible());
+            QCOMPARE(panel->editingRow(), row);
+            QTest::mouseClick(pane->nominal, Qt::LeftButton);
+            QTest::keyClick(pane->nominal, Qt::Key_Up);
+            QTest::keyClick(pane->nominal, Qt::Key_Left);
+            QCOMPARE(QApplication::focusWidget(), pane->nominal);
+            QTest::mouseClick(pane->toleranceToggle, Qt::LeftButton);
+            QTest::mouseClick(pane->upper, Qt::LeftButton);
+            QCOMPARE(QApplication::focusWidget(), pane->upper);
+            QTest::keyClick(pane->upper, Qt::Key_Escape);
+            QVERIFY(panel->editor() && !pane->upper->isVisible());
+        }
     }
     void windowLayout()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
+        QVERIFY2(w.screen()->availableGeometry().contains(w.frameGeometry()),
+                 qPrintable(QDebug::toString(w.frameGeometry()) + " on " +
+                            QDebug::toString(w.screen()->availableGeometry())));
+        const auto available = w.screen()->availableGeometry().size();
+        const QSize minimum = w.minimumSize();
+        w.resize(420, 300);
+        QCOMPARE(w.size(), minimum);
+        const auto taskbar = w.screen()->geometry().size() - available;
+        const QSize quarter((1920 - taskbar.width()) / 2, (1080 - taskbar.height()) / 2);
+        QVERIFY(w.frameGeometry().width() <= quarter.width());
+        QVERIFY(w.frameGeometry().height() <= quarter.height());
+        QVERIFY(w.part->canvas->width() >= minimum.width() / 2);
         QTRY_VERIFY(w.isReady());
+        screenshot(w, "minimum-window-sleeve");
 #ifdef Q_OS_WIN
         QVERIFY(!w.windowFlags().testFlag(Qt::ExpandedClientAreaHint));
         QVERIFY(!w.windowFlags().testFlag(Qt::FramelessWindowHint));
         QVERIFY(w.frameGeometry().height() > w.geometry().height());
         const auto footer = w.exportButton->mapTo(&w, QPoint());
-        QVERIFY(footer.y() > w.part->mapTo(&w, w.part->rect().bottomLeft()).y());
+        QVERIFY(footer.x() > w.width() / 2);
+        QCOMPARE(w.part->height() + pf::ui::SidebarBandHeight, w.centralWidget()->height());
 #endif
         for (int page = 0; page < 3; ++page)
         {
-            w.selectPage(page);
+            if (page == 1)
+                w.selectMachiningSection(1);
+            else
+                w.selectPage(page == 2 ? 1 : 0);
             w.showNormal();
             w.resize(w.minimumSize());
             QTest::qWait(60);
-            QVector<QWidget*> controls = {w.pageButtons[0], w.pageButtons[1],
-                                          w.pageButtons[2], w.controller,
-                                          w.exportButton,   w.findChild<QToolButton*>("fileMenuButton")};
+            QVector<QWidget*> controls = {w.pageButtons[0], w.pageButtons[1], w.pageButtons[2], w.pageButtons[3],
+                                          w.controller, w.exportButton, w.findChild<QToolButton*>("fileMenuButton")};
+            auto* valueButton = w.part->rows().front()->dimensionValue;
+            auto* flat = w.part->findChild<QToolButton*>("view2D");
+            auto* solid = w.part->findChild<QToolButton*>("view3D");
+            auto* listPanel = w.part->dimensionPanel();
+            QVERIFY(listPanel);
             if (page == 0)
-                controls += {w.part->rows[0]->dimensionValue, w.findChild<QToolButton*>("view2D"),
-                             w.findChild<QToolButton*>("view3D")};
+                controls += {valueButton, flat, solid};
             else if (page == 1)
                 controls += {w.process->resetStock, w.findChild<pf::ui::NumericEdit*>("parameter_stockDiameter")};
             else
-                controls += {w.inspection->setups};
+                controls.append(w.inspection->findChild<QToolButton*>("fitTrajectory"));
             QVector<QSize> sizes;
             QVector<QFont> fonts;
+            const auto checkSeparation = [&]
+            {
+                QVector<QRect> occupied;
+                for (const auto* widget : controls)
+                {
+                    if (!widget->isVisible())
+                        continue;
+                    const QRect bounds(widget->mapTo(&w, QPoint()), widget->size());
+                    for (const auto& other : occupied)
+                        QVERIFY2(!bounds.intersects(other), qPrintable(widget->objectName()));
+                    occupied.append(bounds);
+                }
+            };
             for (auto widget : controls)
             {
                 QVERIFY(widget);
                 sizes.append(widget->size());
                 fonts.append(widget->font());
             }
+            checkSeparation();
+            const int normalListWidth = listPanel->width();
             const auto normalCanvas = w.part->canvas->size();
             screenshot(w, QString("layout-%1-normal").arg(page));
             w.showMaximized();
@@ -608,15 +5669,33 @@ class UiTests final : public QObject
             QTest::qWait(80);
             for (qsizetype i = 0; i < controls.size(); ++i)
             {
-                QCOMPARE(controls[i]->size(), sizes[i]);
-                QCOMPARE(controls[i]->font(), fonts[i]);
+                auto* widget = controls[i];
+                const bool compactValue = widget == valueButton && sizes[i].width() < 100 &&
+                                          listPanel->width() > normalListWidth;
+                const bool compactMode =
+                    (widget == flat || widget == solid) && sizes[i].width() < widget->sizeHint().width();
+                if (compactValue || compactMode)
+                {
+                    QCOMPARE(widget->height(), sizes[i].height());
+                    QVERIFY(widget->width() >= sizes[i].width());
+                    QVERIFY(widget->width() <= (compactValue ? 100 : widget->sizeHint().width()));
+                }
+                else if (widget->property("navHeading").toBool())
+                {
+                    QCOMPARE(widget->width(), sizes[i].width());
+                    QVERIFY(widget->height() >= sizes[i].height());
+                }
+                else
+                    QVERIFY2(widget->size() == sizes[i], qPrintable(widget->objectName()));
+                QCOMPARE(widget->font(), fonts[i]);
             }
+            checkSeparation();
             if (page == 0)
             {
                 auto canvas = w.part->canvas;
                 QVERIFY(canvas->width() >= normalCanvas.width());
                 const int withParameters = canvas->width();
-                auto collapse = w.findChild<QToolButton*>("collapseParameters");
+                auto collapse = w.findChild<QToolButton*>("sidebarToggle");
                 QVERIFY(collapse);
                 QTest::mouseClick(collapse, Qt::LeftButton);
                 QTRY_VERIFY(canvas->width() > withParameters);
@@ -628,25 +5707,47 @@ class UiTests final : public QObject
     }
     void panelResizing()
     {
+        QTemporaryDir dir;
         pf::ui::Window w;
         QVERIFY(showActive(w));
-        QTRY_VERIFY(w.isReady());
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        prepareImported(w, dir.filePath("Вал.pfpart"));
         for (const auto& theme : {QString("light"), QString("dark")})
         {
             pf::ui::applyTheme(theme);
             int checked = 0;
-            for (int page = 0; page < 3; ++page)
+            for (int page = 0; page < 4; ++page)
             {
-                w.selectPage(page);
+                if (page == 1)
+                    w.selectMachiningSection(1);
+                else if (page == 3)
+                    w.selectDocumentationSection(0);
+                else if (page == 2)
+                    w.selectPage(1);
+                else
+                    w.selectPage(0);
                 QApplication::processEvents();
                 for (auto split : w.findChildren<QSplitter*>())
                 {
                     if (!split->isVisible())
                         continue;
+                    if (split->objectName() == "cardWorkspace")
+                    {
+                        QCOMPARE(page, 3);
+                        QVERIFY(!split->widget(1)->isVisible() && !split->handle(1)->isVisible());
+                        continue; // Only the card is open. A drawing adds the second pane.
+                    }
                     auto handle = split->handle(1);
+                    QVERIFY(!split->widget(0)->isHidden());
                     QVERIFY(handle && handle->isVisible());
-                    const auto start = handle->mapTo(&w, handle->rect().center());
-                    const auto capture = QRect(start - QPoint(32, 32), QSize(64, 64));
+                    const bool verticalLine = split->orientation() == Qt::Horizontal;
+                    const auto center = handle->contentsRect().center();
+                    const auto edge = verticalLine ? QPoint(4, 0) : QPoint(0, 4);
+                    const auto start = handle->mapTo(&w, center + edge);
+                    QVERIFY(split->handleWidth() >= 9);
+                    QVERIFY(handle->rect().contains(handle->mapFrom(&w, start)));
+                    QVERIFY(handle->rect().contains(center - edge));
+                    const auto capture = QRect(handle->mapTo(&w, center) - QPoint(32, 32), QSize(64, 64));
                     QTest::mouseMove(w.windowHandle(), QPoint(30, 20));
                     if (!output.isEmpty())
                         QVERIFY(w.grab(capture).save(
@@ -658,27 +5759,45 @@ class UiTests final : public QObject
                     const auto before = split->sizes();
                     int minimum = 0, maximum = 0;
                     split->getRange(1, &minimum, &maximum);
-                    const int position = split->orientation() == Qt::Horizontal ? handle->x() : handle->y();
-                    const int offset = maximum - position >= position - minimum ? std::min(16, maximum - position)
-                                                                                : -std::min(16, position - minimum);
+                    const int home = qBound(minimum, static_cast<pf::ui::Splitter*>(split)->initialHandlePosition(), maximum);
+                    const int offset = maximum - home >= home - minimum ? std::min(16, maximum - home)
+                                                                        : -std::min(16, home - minimum);
                     QVERIFY2(offset != 0, "The splitter needs room to resize at this window size.");
-                    const auto delta = split->orientation() == Qt::Horizontal ? QPoint(offset, 0) : QPoint(0, offset);
+                    const auto axis = verticalLine ? QPoint(1, 0) : QPoint(0, 1);
+                    const auto snap = start + axis * (home - before[0]);
+                    const auto away = snap + axis * offset;
                     QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, start);
-                    QTest::mouseMove(w.windowHandle(), start + delta);
-                    QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, start + delta);
-                    QTRY_VERIFY(split->sizes() != before);
-                    split->setSizes(before);
+                    QTest::mouseMove(w.windowHandle(), away);
+                    QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, away);
+                    QTRY_VERIFY(split->sizes()[0] != home);
+                    const auto moved = handle->mapTo(&w, center + edge);
+                    const auto nearHome = snap + axis * (offset / 4);
+                    QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, moved);
+                    QTest::mouseMove(w.windowHandle(), nearHome);
+                    QTRY_COMPARE(split->sizes()[0], home);
+                    QTest::mouseMove(w.windowHandle(), away);
+                    QTRY_VERIFY(split->sizes()[0] != home);
+                    QTest::mouseMove(w.windowHandle(), nearHome);
+                    QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, nearHome);
+                    QCOMPARE(split->sizes()[0], home);
                     ++checked;
                 }
             }
-            QCOMPARE(checked, 2);
+            QCOMPARE(checked, 3); // Tool panel and the two edges of the trajectory drawing.
             auto grip = w.findChild<pf::ui::ResizeGrip*>();
             QVERIFY(grip && grip->isVisible());
+            auto* statusRow = w.findChild<QWidget*>("statusRow");
+            QVERIFY(statusRow && statusRow->isVisible());
             const auto checkCorner = [&]
             {
-                QCOMPARE(grip->mapTo(&w, grip->rect().bottomRight()), w.rect().bottomRight());
-                QVERIFY(w.exportButton->mapTo(&w, w.exportButton->rect().bottomRight()).x() <
-                        grip->mapTo(&w, QPoint()).x());
+                const auto buttonEnd = w.exportButton->mapTo(&w, w.exportButton->rect().bottomRight());
+            const int gap = statusRow->mapTo(&w, statusRow->rect().bottomRight()).y() - buttonEnd.y();
+            QVERIFY(buttonEnd.x() > w.width() / 2);
+            QVERIFY(gap > 0 && gap < 8);
+            QVERIFY(buttonEnd.x() < grip->mapTo(&w, QPoint()).x());
+                QCOMPARE(statusRow->mapTo(&w, statusRow->rect().bottomRight()).y(), w.rect().bottom());
+                if (grip->isVisible())
+                    QTRY_COMPARE(grip->mapTo(&w, grip->rect().bottomRight()), w.rect().bottomRight());
             };
             checkCorner();
             if (!output.isEmpty())
@@ -692,13 +5811,20 @@ class UiTests final : public QObject
             QApplication::processEvents();
             checkCorner();
             w.showMaximized();
-            QApplication::processEvents();
-            QVERIFY(!grip->isVisible());
-            w.showNormal();
-            w.resize(originalSize);
-            QApplication::processEvents();
-            QVERIFY(grip->isVisible());
+            QTRY_VERIFY(!grip->isVisible());
             checkCorner();
+            w.showNormal();
+            QTRY_VERIFY(grip->isVisible());
+            checkCorner();
+            w.showFullScreen();
+            QTRY_VERIFY(!grip->isVisible());
+            checkCorner();
+            w.showNormal();
+            QTRY_VERIFY(grip->isVisible());
+            checkCorner();
+            if (!output.isEmpty())
+                QVERIFY(w.grab(QRect(w.width() - 305, w.height() - 68, 305, 68))
+                            .save(QDir(output).filePath("restored-footer-" + theme + ".png")));
         }
         pf::ui::applyTheme("light");
     }
@@ -714,16 +5840,21 @@ class UiTests final : public QObject
             return std::abs(canvas->projectPoint(-w.parameters().n("length") / 2, 0).x() - canvas->width() / 2.) < .01;
         };
         QVERIFY(center());
-        auto collapse = w.findChild<QToolButton*>("collapseParameters");
+        auto collapse = w.findChild<QToolButton*>("sidebarToggle");
         QVERIFY(collapse);
         const int expanded = w.part->canvas->width();
         QTest::mouseClick(collapse, Qt::LeftButton);
         QTRY_VERIFY(w.part->canvas->width() > expanded);
         QVERIFY(center());
+        const int beforeEditing = w.part->canvas->width();
         w.part->openDimension("length");
-        QVERIFY(w.part->dimensionPane);
-        QTRY_COMPARE(w.part->canvas->width(), expanded);
+        QVERIFY(w.part->dimensionPane());
+        QVERIFY(w.part->dimensionPanel()->isVisible());
+        QTRY_VERIFY(w.part->canvas->width() < beforeEditing);
+        const int editingWidth = w.part->canvas->width();
+        QTRY_VERIFY(center());
         w.part->closeDimension();
+        QTRY_COMPARE(w.part->canvas->width(), editingWidth);
         w.editValue("length", "200");
         QVERIFY(!w.isReady());
         QVERIFY2(center(), qPrintable(QString("length=%1 width=%2 front=%3 center=%4 edge=%5")
@@ -732,8 +5863,7 @@ class UiTests final : public QObject
                                           .arg(w.part->canvas->projectPoint(0, 0).x())
                                           .arg(w.part->canvas->projectPoint(-w.parameters().n("length") / 2, 0).x())
                                           .arg(w.part->canvas->edgePoint("length").x())));
-        w.selectPage(1);
-        w.process->sections->setCurrentRow(pf::ui::ProcessView::Tooling);
+        w.selectMachiningSection(2);
         auto tools = w.findChild<pf::ui::ChoiceList*>("boringTools");
         QVERIFY(tools);
         chooseFromList(tools, tools->findData("custom"));
@@ -755,7 +5885,7 @@ class UiTests final : public QObject
         w.editValue("gripLength", "30");
         w.editValue("feedRough", "0.25");
         QTRY_VERIFY(w.isReady());
-        w.process->sections->setCurrentRow(0);
+        w.selectMachiningSection(1);
         QTest::mouseClick(w.process->resetStock, Qt::LeftButton);
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.parameters().n("trimAllowance"), 2.);
@@ -763,78 +5893,17 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().n("gripLength"), 30.);
         QCOMPARE(w.parameters().n("feedRough"), .25);
         QVERIFY(w.parameters().b("autoStock"));
-        w.process->sections->setFocus();
-        w.process->sections->setCurrentRow(pf::ui::ProcessView::Metadata);
-        QTest::keyClick(w.process->sections, Qt::Key_Down);
-        QCOMPARE(w.process->sections->currentRow(), 0);
-        w.process->sections->setCurrentRow(pf::ui::ProcessView::Metadata);
+        w.selectDocumentationSection(2);
         auto material = w.findChild<pf::ui::ParameterRow*>("row_material");
-        material->setFocus();
-        QTest::keyClick(material, Qt::Key_Right);
+        material->choices->showPopup();
         QTRY_VERIFY(material->choices->view()->isVisible());
         QTest::keyClick(material->choices->view(), Qt::Key_Escape);
         auto value = w.findChild<pf::ui::NumericEdit*>("parameter_partName");
         value->setFocus();
         QVERIFY(value->replacementArmed());
         QTest::keyClick(value, Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), w.process->sections);
+        QCOMPARE(QApplication::focusWidget(), value);
         QVERIFY(!value->hasSelectedText());
-    }
-    void dropdownKeyboardAndNcExit()
-    {
-        pf::ui::Window w;
-        QVERIFY(showActive(w));
-        QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
-        w.process->focusField("material");
-        auto material = w.findChild<pf::ui::ParameterRow*>("row_material");
-        const auto initialMaterial = w.parameters().s("material");
-        QTest::keyClick(material->input, Qt::Key_Down);
-        QVERIFY(!material->input->hasFocus());
-        QCOMPARE(w.parameters().s("material"), initialMaterial);
-        w.process->focusField("material");
-        QTest::keyClick(material->input, Qt::Key_Right);
-        QTRY_VERIFY(material->choices->view()->isVisible());
-        material->choices->view()->setCurrentIndex(material->choices->model()->index(2, 0));
-        QTest::keyClick(material->choices->view(), Qt::Key_Left);
-        QVERIFY(!material->choices->view()->isVisible());
-        QCOMPARE(w.parameters().s("material"), initialMaterial);
-        QTest::keyClick(material->input, Qt::Key_Right);
-        QTRY_VERIFY(material->choices->view()->isVisible());
-        material->choices->view()->setCurrentIndex(material->choices->model()->index(2, 0));
-        QTest::keyClick(material->choices->view(), Qt::Key_Right);
-        QCOMPARE(w.parameters().s("material"), QString("Сталь 40Х"));
-        QVERIFY(material->input->hasFocus());
-        for (auto combo : {w.controller, w.process->setupChoice, w.inspection->setups})
-        {
-            w.selectPage(combo == w.inspection->setups ? 2 : 1);
-            combo->setFocus();
-            const int original = combo->currentIndex(), next = 1 - original;
-            QTest::keyClick(combo, Qt::Key_Right);
-            QTRY_VERIFY(combo->view()->isVisible());
-            QTest::keyClick(combo->view(), next > original ? Qt::Key_Down : Qt::Key_Up);
-            QCOMPARE(combo->view()->currentIndex().row(), next);
-            QCOMPARE(combo->currentIndex(), original);
-            QTest::keyClick(combo->view(), Qt::Key_Left);
-            QCOMPARE(combo->currentIndex(), original);
-            QTest::keyClick(combo, Qt::Key_Right);
-            QTRY_VERIFY(combo->view()->isVisible());
-            combo->view()->setCurrentIndex(combo->model()->index(next, 0));
-            QTest::keyClick(combo->view(), Qt::Key_Right);
-            QCOMPARE(combo->currentIndex(), next);
-        }
-        w.selectPage(2);
-        for (auto surface : {static_cast<QWidget*>(w.inspection->table), static_cast<QWidget*>(w.inspection->code),
-                             static_cast<QWidget*>(w.inspection->trajectory)})
-        {
-            surface->setFocus();
-            QTest::keyClick(surface, Qt::Key_Left);
-            QVERIFY(w.pageButtons[2]->hasFocus());
-        }
-        QTest::keyClick(w.pageButtons[2], Qt::Key_Left);
-        QVERIFY(w.pageButtons[1]->isChecked());
-        QVERIFY(w.findChild<QMenu*>("themeMenu"));
-        QVERIFY(!w.findChild<QToolButton*>("settings"));
     }
     void toleranceRecalculation()
     {
@@ -843,9 +5912,10 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         QTest::mouseClick(w.process->resetStock, Qt::LeftButton);
         QTRY_VERIFY(w.isReady());
-        const auto before = w.part->canvas->geometry();
         w.part->openDimension("flangeDiameter");
-        auto pane = w.part->dimensionPane;
+        QApplication::processEvents();
+        const auto before = w.part->canvas->geometry();
+        auto pane = w.part->dimensionPane();
         QVERIFY(pane);
         QVERIFY(pane->nominal->width() <= 100 && pane->upper->width() <= 100);
         chooseStandard(pane, "h7");
@@ -858,24 +5928,113 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().s("flangeTolerance"), QString("h7"));
         QCOMPARE(w.part->canvas->geometry(), before);
         screenshot(w, "03-tolerance-light");
+        w.editValue("flangeLowerDeviation", "0");
+        w.editValue("flangeUpperDeviation", "0");
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(w.parameters().s("flangeTolerance").isEmpty());
+        w.part->canvas->repaint();
+        const auto plainWidth = w.part->canvas->dimensionBounds("flangeDiameter").width();
+        auto* tolerances = w.part->findChild<QAction*>("drawingTolerances");
+        tolerances->setChecked(false);
+        w.part->canvas->repaint();
+        QCOMPARE(w.part->canvas->dimensionBounds("flangeDiameter").width(), plainWidth);
+    }
+    void ncManagerSizing()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QTRY_VERIFY(w.isReady());
+        w.resize(w.minimumSize());
+        QTest::mouseClick(w.pageButtons[2], Qt::LeftButton);
+        auto* view = w.inspection;
+        auto* tree = view->manager;
+        const auto original = *w.currentProject();
+        QTRY_VERIFY(tree->isVisible() && view->code->isVisible());
+        const auto verifyAutomatic = [&]
+        {
+            QTRY_COMPARE(tree->height(), view->code->height());
+            QTRY_COMPARE(view->trajectory->height(), view->code->height());
+            QCOMPARE(tree->horizontalScrollBar()->maximum(), 0);
+            QVERIFY(tree->width() >= tree->minimumWidth());
+            QVERIFY(view->code->width() >= view->code->minimumWidth());
+            QVERIFY(tree->width() <= tree->fontMetrics().horizontalAdvance("010.03   Передний торец — черновая") + 80);
+            QVERIFY(view->code->width() <= view->code->fontMetrics().horizontalAdvance("N12345 G1 X123.456 Z-123.456 F0.1234") + 38);
+            QVERIFY(view->trajectory->width() >= .37 * view->width());
+            QVERIFY(view->trajectory->height() >= 180);
+            QVERIFY(view->code->height() >= 220);
+            auto canvas = view->trajectory;
+            canvas->grab();
+            const auto& program = original.programs[view->setupIndex()];
+            const auto visible = QRectF(canvas->rect()).adjusted(1, 1, -1, -1);
+            for (const auto& move : program.verification.moves)
+            {
+                const auto point = canvas->projectPoint(move.z, move.x / 2);
+                QVERIFY2(visible.contains(point), qPrintable(QString("%1 N%2 X%3 Z%4 -> (%5,%6) on %7x%8, manager %9")
+                    .arg(program.setupId).arg(move.line).arg(move.x).arg(move.z).arg(point.x()).arg(point.y())
+                    .arg(canvas->width()).arg(canvas->height()).arg(tree->height())));
+            }
+            QVERIFY(visible.contains(canvas->projectPoint(program.setup.jawsFrontZ, program.setup.gripDiameter / 2 + 15)));
+        };
+        QApplication::processEvents();
+        const int small = view->trajectory->width();
+        const int available = view->width();
+        verifyAutomatic();
+        w.showMaximized();
+        QTRY_VERIFY(w.isMaximized());
+        QTRY_VERIFY(view->width() > available);
+        QTRY_VERIFY(view->trajectory->width() >= small + (view->width() - available) * .55);
+        verifyAutomatic();
+        screenshot(w, "nc-manager-maximized");
+        w.showNormal();
+        QTRY_VERIFY(!w.isMaximized());
+        QTRY_COMPARE(view->trajectory->width(), small);
+        verifyAutomatic();
+        auto longRoute = original;
+        auto& rows = longRoute.programs[0].transitions;
+        while (rows.size() < 45)
+        {
+            auto step = rows.first();
+            step.id = "010." + QString::number(rows.size() + 1);
+            step.title += " — контроль длины поверхности после переворота";
+            rows.append(step);
+        }
+        view->setProject(longRoute);
+        QTRY_VERIFY(tree->verticalScrollBar()->maximum() > 0);
+        const int last = int(rows.size()) - 1;
+        clickBranch(view, 0, last);
+        QCOMPARE(view->selectedTransitions(), QSet<QString>{rows.last().id});
+        auto* selectedItem = tree->topLevelItem(0)->child(last);
+        const auto room = w.screen()->availableGeometry().size() - QSize(50, 90);
+        const auto wide = QSize(1500, 780).boundedTo(room).expandedTo(w.minimumSize());
+        QVERIFY(wide.width() > w.minimumWidth());
+        for (auto size : {wide, w.minimumSize()})
+        {
+            w.resize(size);
+            QApplication::processEvents();
+            QTRY_VERIFY(tree->viewport()->rect().contains(tree->visualItemRect(selectedItem).center()));
+            QCOMPARE(tree->currentItem(), selectedItem);
+            QCOMPARE(tree->horizontalScrollBar()->maximum(), 0);
+        }
+        view->setProject(original);
+        clickBranch(view, 1);
+        verifyAutomatic();
+        QVERIFY(view->selectedTransitions().isEmpty());
+        QVERIFY(view->code->extraSelections().isEmpty());
     }
     void multiSelection()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(2);
+        w.selectPage(1);
         auto view = w.inspection;
-        auto model = view->transitions;
-        view->table->selectionModel()->clearSelection();
-        view->table->selectionModel()->select(model->index(0, 0),
-                                              QItemSelectionModel::Select | QItemSelectionModel::Rows);
-        view->table->selectionModel()->select(model->index(2, 0),
-                                              QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        const auto steps = w.currentProject()->programs.first().transitions;
+        clickBranch(view, 0, 0);
+        clickBranch(view, 0, 2, Qt::ControlModifier);
         QCOMPARE(view->selectedTransitions().size(), 2);
         QVERIFY(view->selectedTransitions().contains("010.01"));
         QVERIFY(view->selectedTransitions().contains("010.03"));
-        const int expected = model->transitions[0].blocks.size() + model->transitions[2].blocks.size();
+        const int expected = steps[0].blocks.size() + steps[2].blocks.size();
         QCOMPARE(view->code->extraSelections().size(), expected);
         const auto selected = view->selectedTransitions();
         w.setController("sinumerik840dsl");
@@ -886,16 +6045,92 @@ class UiTests final : public QObject
         QCOMPARE(view->code->textCursor().selectedText().size(), view->code->toPlainText().size());
         view->code->moveCursor(QTextCursor::Start);
         screenshot(w, "04-multiselection-light");
-        view->setups->setCurrentIndex(1);
-        QCOMPARE(model->rowCount(), 2);
+        view->setSetup(1);
+        QCOMPARE(view->manager->topLevelItem(1)->childCount(), 2);
         QApplication::processEvents();
         QVERIFY(view->trajectory->isVisible());
         QVERIFY(view->trajectory->height() >= 180);
         QVERIFY(view->code->height() >= 220);
-        auto bottom = view->code->parentWidget();
-        auto split = qobject_cast<QSplitter*>(view->table->parentWidget());
-        QVERIFY(bottom->y() - view->table->geometry().bottom() <= split->handleWidth() + 2);
+        QCOMPARE(view->manager->height(), view->trajectory->height());
+        QCOMPARE(view->code->height(), view->trajectory->height());
         screenshot(w, "05-second-setup-light");
+    }
+    void ncSelectionScrollMarks()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto fixture = qEnvironmentVariable("PARAMFORGE_NAV_PART");
+        if (!fixture.isEmpty())
+            QVERIFY(w.openProject(fixture));
+        QTRY_VERIFY(w.isReady());
+        w.selectPage(1);
+        auto* view = w.inspection;
+        if (!fixture.isEmpty())
+        {
+            const auto operation = view->setupIds().indexOf("020");
+            QVERIFY(operation >= 0);
+            view->setSetup(operation);
+        }
+        auto* bar = view->code->verticalScrollBar();
+        auto* across = view->code->horizontalScrollBar();
+        QTRY_VERIFY(bar->isVisible() && bar->maximum() > 0);
+        const auto& program = w.currentProject()->programs[view->setupIndex()];
+        const int lastRow = fixture.isEmpty() ? 2 : 3;
+        QVERIFY(program.transitions.size() > lastRow);
+        if (!fixture.isEmpty())
+            QCOMPARE(program.transitions[lastRow].id, QString("020.04"));
+        const auto midLine = [&](int row)
+        {
+            const auto& blocks = program.transitions[row].blocks;
+            const int frame = blocks.value(blocks.size() / 2);
+            for (const auto& move : program.verification.moves)
+                if (move.line == frame)
+                    return move.physicalLine - 1;
+            return -1;
+        };
+        const auto markedAt = [&](int block)
+        {
+            const auto image = bar->grab().toImage();
+            const int y = int((block + .5) * image.height() / view->code->blockCount());
+            for (int x = 0; x < image.width(); ++x)
+                if (image.pixelColor(x, y).rgb() == pf::ui::accentColor().rgb())
+                    return true;
+            return false;
+        };
+        const int first = midLine(0), between = midLine(1), third = midLine(lastRow);
+        QVERIFY(first >= 0 && between > first && third > between);
+        view->clearSelection();
+        QVERIFY(!markedAt(first));
+        clickBranch(view, 0, 0);
+        bar->setValue(bar->maximum());
+        across->setValue(across->maximum() / 2);
+        const int top = bar->value(), left = across->value(), cursor = view->code->textCursor().position();
+        clickBranch(view, 0, lastRow, Qt::ControlModifier);
+        QCOMPARE(view->selectedTransitions(), (QSet<QString>{program.transitions[0].id, program.transitions[lastRow].id}));
+        QCOMPARE(bar->value(), top);
+        QCOMPARE(across->value(), left);
+        QCOMPARE(view->code->textCursor().position(), cursor);
+        const auto count = view->code->extraSelections().size();
+        QVERIFY(count > 0 && markedAt(first) && markedAt(third) && !markedAt(between));
+
+        view->code->setFocus();
+        auto* fit = view->findChild<QToolButton*>("fitTrajectory");
+        QVERIFY(fit);
+        QTest::mouseClick(fit, Qt::LeftButton);
+        w.resize(w.minimumSize());
+        QApplication::processEvents();
+        bar->setValue(bar->minimum());
+        QCOMPARE(view->manager->selectedItems().size(), 2);
+        QCOMPARE(view->code->extraSelections().size(), count);
+        QVERIFY(markedAt(first) && markedAt(third) && !markedAt(between));
+        QTest::mousePress(bar, Qt::LeftButton, Qt::NoModifier, {bar->width() / 2, 4});
+        QTest::mouseMove(bar, {bar->width() / 2, bar->height() / 2});
+        QTest::mouseRelease(bar, Qt::LeftButton, Qt::NoModifier, {bar->width() / 2, bar->height() / 2});
+        QVERIFY(bar->value() > bar->minimum());
+        QVERIFY(markedAt(first) && markedAt(third));
+        screenshot(w, "nc-scroll-marks");
+        QTest::keyClick(fit, Qt::Key_Escape);
+        QVERIFY(view->code->extraSelections().isEmpty() && !markedAt(first) && !markedAt(third));
     }
     void gradeUpdatesAutomaticStockReadout()
     {
@@ -911,11 +6146,2295 @@ class UiTests final : public QObject
         QVERIFY(bore);
         QCOMPARE(bore->text(), QString("44"));
         w.part->openDimension("boreDiameter");
-        chooseStandard(w.part->dimensionPane, "H7");
+        chooseStandard(w.part->dimensionPane(), "H7");
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.currentProject()->parameters.n("stockBore"), 45.);
-        w.selectPage(1);
+        w.selectMachiningSection(1);
         QCOMPARE(bore->text(), QString("45"));
+    }
+    void machiningNumbersReplaceOnClickAndIgnoreScrolling()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        w.resize(w.minimumSize());
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* stock = tech->findChild<QDoubleSpinBox*>("profile_stockDiameter");
+        auto* allowance = tech->findChild<QToolButton*>("allowanceGroup");
+        auto* motion = tech->findChild<QToolButton*>("motionGroup");
+        auto* rpm = tech->findChild<QDoubleSpinBox*>("profile_rpmMax");
+        QVERIFY(stock && allowance && motion && rpm);
+        const auto center = [&](QWidget* a) { return a->mapTo(&w, a->rect().center()); };
+        const auto wheel = [&](QWidget* a)
+        {
+            // Inject a spontaneous wheel event so it bubbles from the editor to the form.
+            // The window system expects native pixels relative to this monitor's origin.
+            const auto point = center(a);
+            const auto scale = w.devicePixelRatioF();
+            const auto origin = w.screen()->geometry().topLeft();
+            qt_handleWheelEvent(w.windowHandle(), point * scale, origin + (w.mapToGlobal(point) - origin) * scale,
+                                {}, {0, 120}, Qt::NoModifier, Qt::NoScrollPhase);
+            QApplication::processEvents();
+        };
+        const auto click = [&](QWidget* a)
+        {
+            QTest::mouseMove(w.windowHandle(), center(a));
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, center(a));
+        };
+        QTRY_VERIFY(!stock->visibleRegion().isEmpty());
+        const auto before = w.parameters();
+        const auto originalDiameter = stock->value();
+        auto* input = stock->findChild<QLineEdit*>();
+        QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, center(stock));
+        QCOMPARE(input->selectedText(), input->text());
+        QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, center(stock));
+        QTest::keyClicks(stock, "125");
+        QCOMPARE(stock->text(), "125");
+        QTest::keyClick(stock, Qt::Key_Escape);
+        QCOMPARE(stock->value(), originalDiameter);
+        wheel(stock);
+        QCOMPARE(w.parameters(), before);
+        QVERIFY(allowance->isChecked() && !motion->isVisible());
+        w.selectMachiningSection(3);
+        QVERIFY(!motion->isChecked());
+        QScrollArea* area = nullptr;
+        for (auto* p = motion->parentWidget(); p && !area; p = p->parentWidget())
+            area = qobject_cast<QScrollArea*>(p);
+        QVERIFY(area);
+        const auto fullyVisible = [&](QWidget* a)
+        {
+            return a->isVisible() && area->viewport()->rect().contains(QRect(a->mapTo(area->viewport(), QPoint()), a->size()));
+        };
+        area->ensureWidgetVisible(motion);
+        QTRY_VERIFY(fullyVisible(motion));
+        click(motion);
+        QTRY_VERIFY(fullyVisible(rpm) && area->verticalScrollBar()->value() > 0 &&
+                    w.rect().contains(center(rpm)) && w.childAt(center(rpm)) && rpm->isAncestorOf(w.childAt(center(rpm))));
+        QVERIFY(fullyVisible(motion));
+        const auto limitPosition = center(rpm);
+        QTest::mouseMove(w.windowHandle(), limitPosition);
+        QTRY_VERIFY(w.isReady());
+        QApplication::processEvents();
+        QVERIFY(fullyVisible(rpm));
+        QCOMPARE(center(rpm), limitPosition);
+        QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, limitPosition);
+        QTRY_VERIFY(rpm->hasFocus());
+        const auto offset = area->verticalScrollBar()->value();
+        wheel(rpm);
+        QTRY_VERIFY(area->verticalScrollBar()->value() < offset);
+        QCOMPARE(w.parameters(), before);
+
+        motion->click();
+        area->verticalScrollBar()->setValue(0);
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        QVERIFY(feed);
+        QTRY_VERIFY(!feed->visibleRegion().isEmpty());
+        click(feed);
+        auto* number = feed->findChild<QLineEdit*>();
+        QCOMPARE(number->selectedText(), number->text());
+        QTest::keyClicks(feed, "0.24");
+        QTest::keyClick(feed, Qt::Key_Return);
+        QCOMPARE(feed->value(), .24);
+        wheel(feed);
+        QCOMPARE(feed->value(), .24);
+        QTest::keyClick(feed, Qt::Key_Up);
+        QCOMPARE(feed->value(), .25);
+        QTest::keyClick(feed, Qt::Key_Down);
+        QCOMPARE(feed->value(), .24);
+        click(feed);
+        QVERIFY(!number->hasSelectedText());
+        QTest::keyClick(feed, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClicks(feed, "0,27");
+        QTest::keyClick(feed, Qt::Key_Tab);
+        QCOMPARE(feed->value(), .27);
+        QVERIFY(tech->findChild<QDoubleSpinBox*>("profileSpeed")->hasFocus());
+    }
+    void saveFocusedMachiningValue_data()
+    {
+        QTest::addColumn<QString>("field");
+        QTest::addColumn<QString>("value");
+        QTest::newRow("tool") << QString("profileNose") << QString("0,35");
+        QTest::newRow("cut") << QString("profileFeed") << QString("0.213");
+    }
+    void saveFocusedMachiningValue()
+    {
+        QFETCH(QString, field);
+        QFETCH(QString, value);
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        const auto saved = tmp.filePath("focused.pfpart");
+        prepareImported(w, saved);
+        const bool tool = field == "profileNose";
+        w.selectMachiningSection(tool ? 2 : 3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        const auto id = pf::profileOf(w.parameters()).outer.first().id;
+        if (!tool)
+            tech->selectCut(id);
+        auto* input = tech->findChild<QDoubleSpinBox*>(field);
+        QVERIFY(input && input->isVisible());
+        input->setFocus();
+        QTRY_VERIFY(input->hasFocus());
+        input->selectAll();
+        QTest::keyClicks(input, value);
+        QVERIFY(w.saveProject(saved));
+        QVERIFY(w.openProject(saved));
+        const auto restored = pf::profileOf(w.parameters());
+        if (tool)
+        {
+            QVERIFY(restored.tool("outside"));
+            QCOMPARE(restored.tool("outside")->noseRadius, .35);
+        }
+        else
+        {
+            const auto cut = std::find_if(restored.cuts.cbegin(), restored.cuts.cend(),
+                                          [&](const auto& c) { return c.surface == id; });
+            QVERIFY(cut != restored.cuts.cend());
+            QCOMPARE(cut->feed, .213);
+        }
+    }
+    void incompatibleToolSurvivesEditingFeed()
+    {
+        auto params = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto shape = pf::profileOf(params);
+        const auto id = shape.outer.first().id;
+        for (auto& step : shape.cuts)
+            if (step.surface == id)
+                step.tool = "boring";
+        params.set("turning", shape.json());
+        pf::ui::ProfileView tech(true);
+        tech.setParameters(params);
+        tech.selectCut(id);
+        connect(&tech, &pf::ui::ProfileView::changed, this, [&](const pf::Parameters& p) { shape = pf::profileOf(p); });
+        auto* feed = tech.findChild<QDoubleSpinBox*>("profileFeed");
+        QVERIFY(feed);
+        feed->setValue(.238);
+        const auto cut = std::find_if(shape.cuts.cbegin(), shape.cuts.cend(), [&](const auto& c) { return c.surface == id; });
+        QVERIFY(cut != shape.cuts.cend());
+        QCOMPARE(cut->feed, .238);
+        QCOMPARE(cut->tool, QString("boring"));
+    }
+    void machiningGroupsAndFinishPass()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* limits = tech->findChild<QToolButton*>("allowanceGroup");
+        auto* motion = tech->findChild<QToolButton*>("motionGroup");
+        auto* allowance = tech->findChild<QDoubleSpinBox*>("profile_finishAllowance");
+        auto* x = tech->findChild<QDoubleSpinBox*>("profile_clearanceX");
+        auto* z = tech->findChild<QDoubleSpinBox*>("profile_clearanceZ");
+        auto* stock = tech->findChild<QDoubleSpinBox*>("profile_stockDiameter");
+        QVERIFY(allowance && x && z && limits && motion && stock);
+        QTRY_VERIFY(stock->isVisible());
+        const auto anchor = stock->mapTo(tech, QPoint());
+        QVERIFY(!allowance->isVisible() && !motion->isVisible() && !x->isVisible() && !z->isVisible());
+        auto* cutoff = tech->findChild<QDoubleSpinBox*>("profile_cutoffWidth");
+        QVERIFY(cutoff && cutoff->isVisible());
+        limits->click();
+        QVERIFY(!cutoff->isVisible());
+        limits->click();
+        QTRY_COMPARE(stock->mapTo(tech, QPoint()), anchor);
+        QVERIFY(cutoff->isVisible());
+        w.selectMachiningSection(3);
+        QVERIFY(motion->isVisible() && !motion->isChecked() && !allowance->isVisible());
+        tech->focusStockField("clearanceX");
+        QTRY_VERIFY(x->isVisible() && x->hasFocus() && z->isVisible());
+        QVERIFY(!x->visibleRegion().isEmpty());
+        for (auto* field : {allowance, z})
+            QCOMPARE(field->mapTo(tech, QPoint()).x(), x->mapTo(tech, QPoint()).x());
+        motion->click();
+        QVERIFY(!x->isVisible() && !allowance->isVisible());
+        tech->focusStockField("finishAllowance");
+        QTRY_VERIFY(allowance->hasFocus() && x->isVisible() && !allowance->visibleRegion().isEmpty());
+        motion->click();
+        const auto p = pf::profileOf(w.parameters());
+        const auto id = p.cuts.first().surface;
+        tech->selectCut(id);
+        auto* finish = tech->findChild<QToolButton*>("profileFinishPass");
+        auto* plain = tech->findChild<QToolButton*>("profileNoFinish");
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFinishFeed");
+        auto* speed = tech->findChild<QDoubleSpinBox*>("profileSpeed");
+        QTRY_VERIFY(finish && finish->isVisible() && feed && speed);
+        QVERIFY(plain && !plain->isChecked() && finish->isChecked());
+        feed->setValue(.13);
+        const auto before = w.parameters().json();
+        const auto pos = speed->mapTo(tech, QPoint());
+        QTest::mouseClick(plain, Qt::LeftButton);
+        QVERIFY(!finish->isChecked() && plain->isChecked());
+        QTRY_VERIFY(!feed->isVisible() && !pf::profileOf(w.parameters()).cuts.first().finishPass);
+        QCOMPARE(speed->mapTo(tech, QPoint()), pos);
+        finish->setFocus();
+        QTest::keyClick(finish, Qt::Key_Space);
+        QTRY_VERIFY(feed->isVisible());
+        QCOMPARE(feed->value(), .13);
+        QCOMPARE(w.parameters().json(), before);
+    }
+
+    void drillAndToolTable()
+    {
+        QTemporaryDir tmp;
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto path = tmp.filePath("drilled.pfpart");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        prepareImported(w, path);
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* stock = tech->findChild<QComboBox*>("profileStockType");
+        auto* table = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* cuts = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        auto* rpm = tech->findChild<QDoubleSpinBox*>("profileDrillRpm");
+        auto* tool = tech->findChild<QComboBox*>("profileCutTool");
+        QVERIFY(stock && table && cuts && feed && rpm && tool);
+        QVERIFY(stock->isVisible() && !tool->isVisible());
+        const int before = cuts->count();
+        stock->setCurrentIndex(1);
+        QCOMPARE(w.parameters().n("stockBore"), 0.);
+        auto* startDrilling = tech->findChild<QPushButton*>("stockDrilling");
+        QVERIFY(startDrilling && startDrilling->isVisible());
+        auto* status = w.findChild<QPushButton*>("validationStatus");
+        QTRY_VERIFY(status && status->isVisible());
+        QVERIFY(!tool->isVisible() && !feed->isVisible() && !rpm->isVisible());
+        screenshot(w, "drill-stock");
+        QTest::mouseClick(startDrilling, Qt::LeftButton);
+        QTRY_VERIFY(tool->isVisible() && tool->isEnabled() && tool->currentData().toString().isEmpty());
+        QVERIFY(feed->isVisible() && rpm->isVisible());
+        for (auto* field : {feed, rpm})
+        {
+            const auto* edit = field->findChild<QLineEdit*>();
+            QVERIFY(edit && edit->text().isEmpty() && !edit->placeholderText().isEmpty());
+        }
+        auto* part = tech->findChild<pf::ui::ProfileSection*>();
+        auto* notice = tech->findChild<QLabel*>("cutPreviewNotice");
+        QTRY_VERIFY(part && part->isVisible() && notice && notice->isVisible());
+        QVERIFY(part->height() > notice->height());
+        QVERIFY(!status->isVisible());
+        QVERIFY(!tech->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath")->isVisible());
+        w.selectMachiningSection(0);
+        auto* blocked = w.inspection->findChild<QLabel*>("ncProgramNotice");
+        QTRY_VERIFY(blocked && blocked->isVisible() && blocked->text().contains("сверл", Qt::CaseInsensitive));
+        auto* play = w.inspection->findChild<QToolButton*>("ncPlay");
+        QVERIFY(!status->isVisible());
+        QVERIFY(!w.isReady() && play && !play->isEnabled());
+        Q_EMIT blocked->linkActivated("fix");
+        QTRY_VERIFY(tool->isVisible() && tool->isEnabled());
+        QCOMPARE(cuts->currentItem()->data(Qt::UserRole).toString(), QString("drill"));
+        w.selectMachiningSection(1);
+        QVERIFY(status->isVisible());
+        auto* issues = w.findChild<QTableWidget*>("statusDetailsTable");
+        auto* toggle = w.findChild<QToolButton*>("statusDetailsToggle");
+        QVERIFY(issues && toggle);
+        toggle->click();
+        const auto followIssue = [&](const QString& text, QWidget* expected)
+        {
+            QTRY_VERIFY(!issues->findItems(text, Qt::MatchContains).isEmpty());
+            const auto* item = issues->findItems(text, Qt::MatchContains).first();
+            issues->scrollToItem(item);
+            QTest::mouseClick(issues->viewport(), Qt::LeftButton, Qt::NoModifier, issues->visualItemRect(item).center());
+            QTRY_VERIFY(cuts->isVisible() && expected->hasFocus());
+        };
+        followIssue("выберите сверло", tool);
+        QCOMPARE(cuts->count(), before + 1);
+        QVERIFY(rpm->isVisible() && !tech->findChild<QDoubleSpinBox*>("profileSpeed")->isVisible());
+        createForCut(tool);
+        QVERIFY(!stock->isVisible() && tool->isVisible() && cuts->isVisible());
+        auto* diameter = tech->findChild<QDoubleSpinBox*>("profileDrillDiameter");
+        QVERIFY(!table->isVisible() && !diameter->isVisible());
+        const auto id = tool->currentData().toString();
+        w.selectMachiningSection(2);
+        table->setCurrentCell(toolRow(table, id), 0);
+        QVERIFY(table->isVisible() && diameter->isVisible() && !tech->findChild<QDoubleSpinBox*>("profileNose")->isVisible());
+        QVERIFY(!id.isEmpty());
+        QVERIFY(!tech->findChild<QPushButton*>("profileRemoveTool")->isEnabled());
+        w.selectMachiningSection(1);
+        followIssue("подачу сверла", feed);
+        followIssue("частоту вращения", rpm);
+        w.selectMachiningSection(2);
+        diameter->setValue(50.);
+        w.selectMachiningSection(1);
+        QVERIFY(!diameter->isVisible());
+        auto* item = issues->findItems("не останется припуска", Qt::MatchContains).value(0);
+        QVERIFY(item);
+        issues->scrollToItem(item);
+        QTest::mouseClick(issues->viewport(), Qt::LeftButton, Qt::NoModifier, issues->visualItemRect(item).center());
+        QTRY_VERIFY(table->isVisible() && diameter->hasFocus());
+        toggle->click();
+        diameter->setValue(43.);
+        QCOMPARE(pf::profileOf(w.parameters()).tool(id)->drill->diameter, 43.);
+        QVERIFY(!table->isAncestorOf(diameter) && diameter->accessibleName().contains("Диаметр"));
+        diameter->setValue(45.);
+        w.selectMachiningSection(3);
+        tech->selectCut("drill");
+        const int drillRow = cuts->currentRow();
+        QCOMPARE(drillRow, 3); // The front face and both ODs precede drilling.
+        QCOMPARE(cuts->currentItem()->data(Qt::UserRole).toString(), QString("drill"));
+        QVERIFY(cuts->item(4)->text().contains("Отверстие"));
+        QVERIFY(!diameter->isVisible() && cuts->isVisible());
+        w.selectMachiningSection(2);
+        QVERIFY(diameter->isVisible() && !cuts->isVisible());
+        QCOMPARE(diameter->value(), 45.);
+        for (const auto& cell : {"profileToolNo", "profileCorrector", "profileDrillDiameter"})
+        {
+            auto* field = tech->findChild<QDoubleSpinBox*>(cell);
+            auto* text = field->findChild<QLineEdit*>();
+            QTRY_VERIFY(text->width() >= text->fontMetrics().horizontalAdvance(text->text()));
+        }
+        w.selectMachiningSection(2);
+        screenshot(w, "drill-tools");
+        QVERIFY(!feed->isVisible() && !rpm->isVisible() && !tool->isVisible());
+        QVERIFY(!tech->findChild<QPushButton*>("cutToolDetails"));
+        QVERIFY(!tech->findChild<QWidget*>("profileToolSketch"));
+        QCOMPARE(pf::profileOf(w.parameters()).tool(id)->name, QString("Сверло Ø45"));
+        QVERIFY(tech->findChild<QDoubleSpinBox*>("profileDrillAngle")->isVisible());
+        QVERIFY(tech->findChild<QDoubleSpinBox*>("profileReach")->isVisible());
+        table->setFocus();
+        QTest::keyClick(table, Qt::Key_Up);
+        QVERIFY(!diameter->isVisible());
+        QTest::keyClick(table, Qt::Key_Down);
+        QCOMPARE(selectedToolId(table), id);
+        QVERIFY(diameter->isVisible());
+        auto* drillSettings = tech->findChild<QPushButton*>("toolDrillSettings");
+        QVERIFY(drillSettings && drillSettings->isVisible());
+        QTest::mouseClick(drillSettings, Qt::LeftButton);
+        QTRY_VERIFY(feed->isVisible() && rpm->isVisible() && !table->isVisible());
+        feed->setValue(.14);
+        QCOMPARE(pf::profileOf(w.parameters()).drilling.feed, .14);
+        QCOMPARE(tool->count(), 1);
+        QCOMPARE(feed->value(), .14);
+        QCOMPARE(tool->currentData().toString(), id);
+        tech->selectCut("drillFeed");
+        QTRY_VERIFY(feed->hasFocus());
+        feed->setValue(.12);
+        tech->selectCut("drillRpm");
+        QTRY_VERIFY(rpm->hasFocus());
+        rpm->setValue(340);
+        QTRY_VERIFY(w.currentProject());
+        screenshot(w, "drill-cut");
+        w.selectMachiningSection(2);
+        screenshot(w, "drill-tools-ready");
+        w.selectMachiningSection(3);
+        cuts->setCurrentRow(0);
+        QVERIFY(!rpm->isVisible() && tool->findData(id) < 0);
+        cuts->setCurrentRow(drillRow);
+        QCOMPARE(feed->value(), .12);
+        QCOMPARE(rpm->value(), 340.);
+        QVERIFY(w.saveProject(path) && w.openProject(path));
+        const auto saved = pf::profileOf(w.parameters());
+        QCOMPARE(saved.drilling.tool, id);
+        QCOMPARE(saved.drilling.rpm, 340);
+        QCOMPARE(saved.tool(id)->drill->diameter, 45.);
+        w.selectMachiningSection(1);
+        stock->setCurrentIndex(0);
+        QCOMPARE(cuts->count(), before);
+        QCOMPARE(w.parameters().n("stockBore"), 45.);
+        QVERIFY(!tool->isVisible());
+        auto* bore = tech->findChild<QDoubleSpinBox*>("profile_stockBore");
+        QVERIFY(bore && bore->isVisible());
+        bore->setValue(44.);
+        stock->setCurrentIndex(1);
+        QCOMPARE(w.parameters().n("stockBore"), 0.);
+        stock->setCurrentIndex(0);
+        QCOMPARE(w.parameters().n("stockBore"), 44.);
+        QVERIFY(!w.parameters().b("autoStockBore"));
+        stock->setCurrentIndex(1);
+        QVERIFY(!tool->isVisible() && !cuts->isVisible() && !feed->isVisible());
+        QTest::mouseClick(startDrilling, Qt::LeftButton);
+        QTRY_VERIFY(tool->isVisible() && cuts->isVisible() && feed->isVisible());
+        QCOMPARE(feed->value(), .12);
+        QCOMPARE(rpm->value(), 340.);
+        QCOMPARE(tool->currentData().toString(), id);
+    }
+    void toolLibraryAndSingleClick()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* stock = tech->findChild<QComboBox*>("profileStockType");
+        QVERIFY(stock && stock->isVisible());
+        stock->setCurrentIndex(1);
+        w.selectMachiningSection(2);
+        auto* tab = tech->findChild<QAbstractButton*>("standardTools");
+        auto* catalog = tech->findChild<QTableWidget*>("standardToolLibrary");
+        auto* filter = tech->findChild<QComboBox*>("standardToolFilter");
+        auto* add = tech->findChild<QPushButton*>("addStandardTool");
+        auto* list = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* name = tech->findChild<QLineEdit*>("profileToolName");
+        auto* assign = tech->findChild<QPushButton*>("assignDrill");
+        QVERIFY(tab && catalog && filter && add && list && name && assign);
+        const auto initial = pf::profileOf(w.parameters());
+        tab->click();
+        QVERIFY(catalog->isVisible() && !list->isVisible());
+        QCOMPARE(filter->count(), 5);
+        auto* query = tech->findChild<QLineEdit*>("standardToolSearch");
+        QVERIFY(query);
+        QVERIFY(!tech->findChild<QLabel*>("standardHolder"));
+        query->setText("a32t");
+        QVERIFY(catalog->item(catalog->currentRow(), 0)->toolTip().contains("48–128"));
+        query->setText("a32t404");
+        QVERIFY(!add->isEnabled() && catalog->currentRow() < 0);
+        query->clear();
+        QVERIFY(add->isEnabled());
+        for (int type = 1; type < filter->count(); ++type)
+        {
+            filter->setCurrentIndex(type);
+            QVERIFY(!filter->itemIcon(type).isNull());
+            QVERIFY(catalog->currentRow() >= 0 && !catalog->isRowHidden(catalog->currentRow()));
+            QVERIFY(!catalog->item(catalog->currentRow(), 0)->icon().isNull());
+        }
+        query->setText("Ø20");
+        QVERIFY(catalog->currentRow() >= 0);
+        QCOMPARE(catalog->item(catalog->currentRow(), 1)->text(), "20");
+        query->clear();
+        QCOMPARE(catalog->item(catalog->currentRow(), 3)->text(), QString("118°"));
+        QCOMPARE(catalog->item(catalog->currentRow(), 2)->text(), QString("150"));
+        add->click();
+        QTRY_VERIFY(list->isVisible() && !catalog->isVisible());
+        const auto id = selectedToolId(list);
+        const auto copied = pf::profileOf(w.parameters());
+        QCOMPARE(copied.tools.size(), initial.tools.size() + 1);
+        QVERIFY(copied.tool(id) && copied.tool(id)->drill);
+        QCOMPARE(copied.tool(id)->drill->diameter, 20.);
+        QCOMPARE(copied.drilling.tool, initial.drilling.tool);
+        for (const auto& t : initial.tools)
+            QVERIFY(t.number != copied.tool(id)->number);
+        QVERIFY(assign->isVisible());
+        assign->click();
+        QCOMPARE(pf::profileOf(w.parameters()).drilling.tool, id);
+        QVERIFY(!assign->isVisible());
+        const int row = list->currentRow();
+        QVERIFY(row > 0 && !list->item(row, 2)->icon().isNull());
+        const auto select = [list](int index)
+        {
+            auto* item = list->item(index, 2);
+            list->scrollToItem(item);
+            QTest::mouseClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, list->visualItemRect(item).center());
+            QTRY_VERIFY(list->hasFocus());
+            QCOMPARE(list->currentRow(), index);
+        };
+        select(0);
+        select(row);
+        select(row);
+        QVERIFY(!name->hasFocus());
+        QTest::mouseDClick(list->viewport(), Qt::LeftButton, Qt::NoModifier, list->visualItemRect(list->item(row, 2)).center());
+        QTRY_VERIFY(name->hasFocus());
+        select(0);
+        QTest::keyClick(list, Qt::Key_F2);
+        QTRY_VERIFY(name->hasFocus());
+        w.selectMachiningSection(1);
+        auto* pick = tech->findChild<QComboBox*>("profileCutTool");
+        QVERIFY(pick && !pick->isVisible());
+        auto* link = tech->findChild<QPushButton*>("stockDrilling");
+        QVERIFY(link && link->isVisible());
+        QTest::mouseClick(link, Qt::LeftButton);
+        QTRY_VERIFY(pick->isVisible());
+        QTest::keyClick(pick, Qt::Key_Return);
+        auto* choices = pick->findChild<QMenu*>("cutToolMenu");
+        QTRY_VERIFY(choices && choices->isVisible());
+        auto* action = choices->findChild<QAction*>("catalogForCut");
+        QVERIFY(action && choices->actions().contains(action));
+        // A popup clamped at the bottom of the screen can overlap the field that opened it.
+        const auto center = choices->actionGeometry(action).center();
+        choices->move(pick->mapToGlobal(pick->rect().center()) - center);
+        QTRY_VERIFY(pick->rect().contains(pick->mapFromGlobal(choices->mapToGlobal(center))));
+        QTest::mouseClick(choices, Qt::LeftButton, Qt::NoModifier, choices->actionGeometry(action).center());
+        QTRY_VERIFY(catalog->isVisible() && !pick->isVisible() && !filter->isVisible());
+        QCOMPARE(filter->currentIndex(), 4);
+        for (int candidate = 0; candidate < catalog->rowCount(); ++candidate)
+            if (!catalog->isRowHidden(candidate))
+                QVERIFY(catalog->item(candidate, 0)->text().startsWith("Сверло") && !catalog->item(candidate, 0)->icon().isNull());
+        query->setText("Ø6");
+        QVERIFY(!add->isEnabled());
+        auto* constraint = tech->findChild<QLabel*>("catalogConstraint");
+        QVERIFY(constraint && constraint->isVisible() && !constraint->text().isEmpty());
+        query->clear();
+        for (int i = 0; i < catalog->rowCount(); ++i)
+        {
+            if (catalog->isRowHidden(i))
+                continue;
+            catalog->setCurrentCell(i, 0);
+            if (add->isEnabled())
+                break;
+        }
+        QVERIFY(add->isEnabled());
+        const auto chosen = catalog->item(catalog->currentRow(), 1)->text();
+        QTest::mouseClick(add, Qt::LeftButton);
+        const auto assigned = pf::profileOf(w.parameters());
+        QVERIFY(pick->isVisible() && !tab->isVisible());
+        QVERIFY(assigned.drilling.tool != id && assigned.tool(assigned.drilling.tool));
+        QCOMPARE(pf::localized(assigned.tool(assigned.drilling.tool)->drill->diameter), chosen);
+        QCOMPARE(assigned.tool(id)->drill->diameter, 20.);
+        w.selectMachiningSection(2);
+        QTRY_VERIFY(list->isVisible());
+        QCOMPARE(selectedToolId(list), assigned.drilling.tool);
+    }
+
+    void projectToolPickerAndAssignment()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(pf::importStep(root.filePath("Модели/Шкив 90 с двумя канавками.step")), false);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* table = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* cuts = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* details = tech->findChild<QPushButton*>("cutToolDetails");
+        auto* picker = tech->findChild<QComboBox*>("profileCutTool");
+        QVERIFY(table && cuts && !details && picker);
+        const auto part = pf::profileOf(w.parameters());
+        QSet<QString> kinds;
+        for (const auto& cut : part.cuts)
+        {
+            if (kinds.contains(cut.tool))
+                continue;
+            kinds.insert(cut.tool);
+            tech->selectCut(cut.surface);
+            QVERIFY(cuts->isVisible() && picker->isVisible());
+            const auto before = pf::profileOf(w.parameters());
+            for (const bool arrow : {false, true})
+            {
+                // A vertical scroll bar can appear while the first menu is open.
+                const auto pos = arrow ? QPoint(picker->width() - 9, picker->height() / 2) : picker->rect().center();
+                const auto point = picker->mapToGlobal(pos);
+                const auto* target = w.childAt(w.mapFromGlobal(point));
+                QVERIFY(target == picker || picker->isAncestorOf(target));
+                QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, w.mapFromGlobal(point));
+                auto* menu = picker->findChild<QMenu*>("cutToolMenu");
+                QTRY_VERIFY(menu && menu->isVisible());
+            QVERIFY(menu->findChild<QAction*>("catalogForCut"));
+                QTest::mouseClick(menu->windowHandle(), Qt::LeftButton, Qt::NoModifier, menu->mapFromGlobal(point));
+                QTRY_VERIFY(!menu->isVisible());
+            }
+            pickForSurface(w, cut.tool, cut.surface);
+            auto* apply = tech->findChild<QPushButton*>("addStandardTool");
+            auto* rows = tech->findChild<QTableWidget*>("standardToolLibrary");
+            for (int i = 0; i < rows->rowCount() && !apply->isEnabled(); ++i)
+                if (!rows->isRowHidden(i))
+                    rows->setCurrentCell(i, 0);
+            QVERIFY(apply->isEnabled());
+            apply->click();
+            const auto after = pf::profileOf(w.parameters());
+            QCOMPARE(after.tools.size(), before.tools.size() + 1);
+            QCOMPARE(table->rowCount(), after.tools.size());
+            QVERIFY(!cuts->isVisible() && table->isVisible());
+            const auto id = selectedToolId(table);
+            w.selectMachiningSection(3);
+            tech->selectCut(cut.surface);
+            QCOMPARE(picker->currentData().toString(), id);
+            QVERIFY(after.tool(id) && after.matchesToolType(cut.surface, *after.tool(id)));
+            QCOMPARE(after.cuts.size(), before.cuts.size());
+            for (int i = 0; i < before.cuts.size(); ++i)
+                QCOMPARE(after.cuts[i].tool, before.cuts[i].surface == cut.surface ? id : before.cuts[i].tool);
+            QVERIFY(!table->isVisible() && cuts->isVisible());
+        }
+        QVERIFY(kinds.contains("outside") && kinds.contains("boring") && kinds.contains("grooving"));
+    }
+    void usedToolsAndProgramLinks()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        for (const bool imported : {false, true})
+        {
+            if (imported)
+                w.setParameters(pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step")), false);
+            QTRY_VERIFY(w.isReady());
+            w.selectMachiningSection(2);
+            auto* tech = imported ? w.findChild<QWidget*>("profileTechnology") : w.process;
+            QVERIFY(tech && !tech->findChild<QToolButton*>("usedTools"));
+            const auto before = w.parameters();
+            QHash<QString, QString> expected;
+            QSet<QString> numbers;
+            for (const auto& program : w.currentProject()->programs)
+                for (const auto& step : program.transitions)
+                {
+                    expected.insert(step.id, "N" + QString::number(step.blocks.first()));
+                    numbers.insert(step.tool);
+                }
+            if (!imported)
+            {
+                auto* tree = tech->findChild<QTreeWidget*>("projectTools");
+                QTRY_VERIFY(tree && tree->isVisible());
+                QCOMPARE(tree->topLevelItemCount(), numbers.size());
+                for (auto* parent = tree->parentWidget(); parent; parent = parent->parentWidget())
+                    if (auto* scroll = qobject_cast<QScrollArea*>(parent))
+                        scroll->ensureWidgetVisible(tree);
+                QTreeWidgetItem* target = nullptr;
+                for (int i = 0; i < tree->topLevelItemCount(); ++i)
+                {
+                    auto* group = tree->topLevelItem(i);
+                    QVERIFY(numbers.remove(group->text(0).section(' ', 0, 0)));
+                    QVERIFY(!group->text(1).isEmpty());
+                    for (int j = 0; j < group->childCount(); ++j)
+                    {
+                        auto* step = group->child(j);
+                        QCOMPARE(step->text(2), QString("К УП"));
+                        QCOMPARE("N" + QString::number(step->data(2, Qt::UserRole).toInt()), expected.take(step->text(0)));
+                        QVERIFY(group->text(2).contains(step->text(0).left(3)));
+                        if (step->text(0).startsWith("020."))
+                            target = step;
+                    }
+                }
+                QVERIFY(target && expected.isEmpty());
+                auto* parent = target->parent();
+                QVERIFY(!parent->isExpanded());
+                const auto groupCell = tree->indexFromItem(parent, 1);
+                QTRY_VERIFY(tree->viewport()->rect().contains(tree->visualRect(groupCell).center()));
+                QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, tree->visualRect(groupCell).center());
+                QTRY_VERIFY(parent->isExpanded());
+                tree->setCurrentItem(target);
+                tree->scrollToItem(target);
+                const auto id = target->text(0);
+                const auto frame = "N" + QString::number(target->data(2, Qt::UserRole).toInt());
+                const auto cell = tree->indexFromItem(target, 2);
+                QApplication::processEvents();
+                QTRY_VERIFY(tree->viewport()->visibleRegion().contains(tree->visualRect(cell).center()));
+                screenshot(w, "applied-sleeve");
+                QVERIFY(tree->itemAt(tree->visualRect(cell).center()) == target);
+                QTest::mouseClick(tree->viewport(), Qt::LeftButton, {}, tree->visualRect(cell).center());
+                QTRY_VERIFY(w.inspection->isVisible());
+                QCOMPARE(w.inspection->setupIndex(), 1);
+                QCOMPARE(w.inspection->selectedTransitions(), QSet<QString>{id});
+                QVERIFY(w.inspection->code->textCursor().block().text().startsWith(frame + " "));
+                auto* back = w.findChild<QToolButton*>("returnToSection");
+                QVERIFY(back && back->isVisible());
+                back->click();
+                QVERIFY(tree->currentItem());
+                QCOMPARE(tree->currentItem()->text(0), id);
+                QCOMPARE("N" + QString::number(tree->currentItem()->data(2, Qt::UserRole).toInt()), frame);
+                QCOMPARE(w.parameters().json(), before.json());
+                continue;
+            }
+
+            auto* table = tech->findChild<QTableWidget*>("profileToolLibrary");
+            auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+            QVERIFY(table && uses && table->isVisible());
+            QCOMPARE(numbers.size(), pf::profileOf(before).tools.size());
+            const auto links = [&]
+            {
+                QList<QToolButton*> result;
+                for (int i = 0; i < uses->rowCount(); ++i)
+                    if (auto* cell = uses->cellWidget(i, 4))
+                        result.append(cell->findChildren<QToolButton*>("toolProgramFrame"));
+                return result;
+            };
+            QString frame, id;
+            int row = -1;
+            for (int i = 0; i < table->rowCount(); ++i)
+            {
+                table->setCurrentCell(i, 0);
+                const auto inUse = numbers.remove("T" + table->item(i, 0)->text());
+                QCOMPARE(!links().isEmpty(), inUse);
+                QCOMPARE(table->columnCount(), 4);
+                const auto programs = table->item(i, 3)->text();
+                if (!inUse)
+                    QCOMPARE(programs, QString("—"));
+                for (auto* button : links())
+                {
+                    const auto step = button->accessibleName().section(' ', 0, 0);
+                    const auto block = expected.take(step);
+                    QVERIFY(!block.isEmpty() && button->accessibleName().endsWith(" " + block));
+                    const QStringList stages{"Черновая", "Чистовая", "Точение", "Сверление"};
+                    QVERIFY(stages.contains(button->text()));
+                    QVERIFY(programs.contains(step.left(3)));
+                    if (step.startsWith("020."))
+                    {
+                        row = i;
+                        id = step;
+                        frame = block;
+                    }
+                }
+            }
+            QVERIFY(expected.isEmpty() && numbers.isEmpty() && row >= 0);
+            table->setCurrentCell(row, 0);
+            QToolButton* target = nullptr;
+            for (auto* button : links())
+                if (button->accessibleName().startsWith(id + " "))
+                    target = button;
+            QTRY_VERIFY(target && target->isVisible());
+            screenshot(w, "applied-profile");
+            QTest::mouseClick(target, Qt::LeftButton);
+            QTRY_VERIFY(w.inspection->isVisible());
+            QCOMPARE(w.inspection->setupIndex(), 1);
+            QCOMPARE(w.inspection->selectedTransitions(), QSet<QString>{id});
+            QVERIFY(w.inspection->code->textCursor().block().text().startsWith(frame + " "));
+            auto* manager = w.inspection->findChild<QTreeWidget*>("machiningTree");
+            QVERIFY(manager && manager->currentItem() && manager->currentItem()->parent());
+            auto* pass = manager->currentItem();
+            auto* step = pass->parent()->parent();
+            QVERIFY(step && step->text(0).startsWith(id + " "));
+            QTRY_VERIFY(manager->viewport()->rect().contains(manager->visualItemRect(pass).center()));
+            if (manager->visualItemRect(pass).bottom() - manager->visualItemRect(step).top() < manager->viewport()->height())
+                QTRY_VERIFY(manager->visualItemRect(step).top() >= 0);
+            w.selectMachiningSection(2);
+            QCOMPARE(table->currentRow(), row);
+            QVERIFY(uses->currentRow() >= 0);
+            QCOMPARE(uses->item(uses->currentRow(), 0)->text(), QString("020"));
+            QCOMPARE(w.parameters().json(), before.json());
+            // A failed recalculation must never leave the old NC entries clickable.
+            table->setCurrentCell(1, 0);
+            tech->findChild<QDoubleSpinBox*>("profileToolNo")->setValue(table->item(0, 0)->text().toInt());
+            QTRY_VERIFY(links().isEmpty());
+            QTRY_VERIFY(!w.isReady());
+        }
+    }
+
+    void toolShoulders()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* sheet = tech->findChild<pf::ui::ProfileSection*>("profileSection");
+        auto* model = tech->findChild<pf::ui::Part3D*>("profile3D");
+        QVERIFY(tools && sheet && model);
+        const auto profile = pf::profileOf(w.parameters());
+        for (const bool inside : {false, true})
+        {
+            tech->findChild<QToolButton*>("processProfileview2D")->click();
+            const auto& chain = inside ? profile.inner : profile.outer;
+            QStringList cylinders;
+            for (const auto& land : chain)
+                cylinders << land.id;
+            if (!inside)
+                cylinders << "front" << "back";
+            tools->setCurrentCell(inside ? 1 : 0, 0);
+            QTRY_VERIFY(sheet->isVisible());
+            const auto image = sheet->grab().toImage();
+            const auto tinted = [&](double z, double r) {
+                const auto p = (sheet->projectPoint(z, r) * image.devicePixelRatio()).toPoint();
+                for (int dx = -3; dx <= 3; ++dx)
+                    if (hasAccentTint(image.pixelColor(p.x() + dx, p.y()), pf::ui::accentColor()))
+                        return true;
+                return false;
+            };
+            for (int side : {-1, 1})
+            {
+                QCOMPARE(tinted(-104, side * 55), !inside);
+                QCOMPARE(tinted(-88, side * 30), inside);
+            }
+            tech->findChild<QToolButton*>("processProfileview3D")->click();
+            QTRY_VERIFY(model->isVisible() && model->isValid());
+            model->alignToPlane(Qt::ZAxis, inside);
+            QTRY_VERIFY(std::abs(model->viewRotation().rotatedVector({1, 0, 0}).z() - (inside ? -1 : 1)) < 1.e-5);
+            const int withShoulder = highlightedSurfacePixels(model);
+            model->setHighlightedSurfaces(cylinders);
+            QVERIFY(withShoulder > highlightedSurfacePixels(model) + 100);
+        }
+    }
+
+    void toolSurfaceEditing()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto file = tmp.filePath("Изменение из инструментов.pfpart");
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step")), false);
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+        auto* all = tech->findChild<QPushButton*>("showAssignedSurfaces");
+        QVERIFY(uses && tools && all);
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        QTRY_COMPARE(uses->rowCount(), 2);
+        QVERIFY(!all->isVisible());
+        const auto before = pf::profileOf(w.parameters());
+        const auto dependent = before.inner.first().id, other = before.inner.last().id;
+        QVERIFY(before.derivedBoreLength(dependent));
+        const int bore = toolRow(uses, dependent), counterbore = toolRow(uses, other);
+        QVERIFY(bore >= 0 && counterbore >= 0);
+        const auto select = [uses](int row, int column, bool edit = false)
+        {
+            auto* item = uses->item(row, column);
+            uses->scrollToItem(item);
+            const auto pt = uses->visualItemRect(item).center();
+            QTest::mouseClick(uses->viewport(), Qt::LeftButton, {}, pt);
+            if (edit)
+                QTest::mouseDClick(uses->viewport(), Qt::LeftButton, {}, pt);
+        };
+        const auto field = [] { return qobject_cast<QLineEdit*>(QApplication::focusWidget()); };
+        select(bore, 1);
+        QVERIFY(all->isVisible() && !field());
+        QTest::keyClick(uses, Qt::Key_F2);
+        QVERIFY(field() && field()->objectName() == "toolSurfaceEdit");
+        field()->insert("Сквозное");
+        QTest::keyClick(field(), Qt::Key_Return);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).label(dependent), QString("Сквозное"));
+        QCOMPARE(uses->item(bore, 1)->text(), QString("Сквозное"));
+        select(bore, 2, true);
+        QVERIFY(field());
+        field()->insert("30");
+        QTest::keyClick(field(), Qt::Key_Escape);
+        QCOMPARE(pf::profileOf(w.parameters()).land(dependent)->diameter.nominal, 47.3);
+        select(bore, 2, true);
+        QVERIFY(field());
+        field()->insert("48,1234");
+        QVERIFY(!w.saveProject(file));
+        QVERIFY(!QFile::exists(file) && !w.isReady());
+        QCOMPARE(uses->item(bore, 2)->text(), QString("48,1234"));
+        QCOMPARE(pf::profileOf(w.parameters()).land(dependent)->diameter.nominal, 47.3);
+        select(bore, 2, true);
+        QVERIFY(field());
+        field()->insert("48,5");
+        QVERIFY(w.saveProject(file));
+        QCOMPARE(pf::profileOf(pf::readPartFile(file).parameters).land(dependent)->diameter.nominal, 48.5);
+        QTRY_VERIFY(w.isReady());
+        select(counterbore, 3, true);
+        QVERIFY(field());
+        field()->insert("29");
+        tools->setFocus();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::profileOf(w.parameters()).land(dependent)->length.nominal, 87.);
+        select(bore, 3, true);
+        QVERIFY(field() && field()->objectName() == "newTotalLength");
+        field()->selectAll();
+        field()->insert("86");
+        QTest::keyClick(field(), Qt::Key_Return);
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(uses->item(bore, 3)->text(), QString("86"));
+        QCOMPARE(uses->item(counterbore, 3)->text(), QString("30"));
+        QCOMPARE(selectedToolId(tools), QString("boring"));
+        QCOMPARE(uses->currentRow(), bore);
+        QTest::mouseClick(all, Qt::LeftButton);
+        QVERIFY(uses->currentRow() < 0 && !all->isVisible());
+
+        w.selectPage(0);
+        auto* pane = profileEditor(w, dependent + "/diameter");
+        QVERIFY(pane && pane->nominal->text() == "48,5");
+        pane->nominal->selectAll();
+        QTest::keyClicks(pane->nominal, "49");
+        QTest::keyClick(pane->nominal, Qt::Key_Return);
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(2);
+        QCOMPARE(uses->item(bore, 2)->text(), QString("49"));
+        QCOMPARE(uses->item(bore, 1)->text(), QString("Сквозное"));
+    }
+    void toolCatalogPreview()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step")), false);
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+        auto* title = tech->findChild<QLabel*>("toolAssignmentsTitle");
+        auto* opening = tech->findChild<QLabel*>("toolWidthCheck");
+        auto* depth = tech->findChild<QLabel*>("toolDepthCheck");
+        auto* reach = tech->findChild<QDoubleSpinBox*>("profileReach");
+        auto* tab = tech->findChild<QAbstractButton*>("standardTools");
+        auto* add = tech->findChild<QPushButton*>("addStandardTool");
+        auto* query = tech->findChild<QLineEdit*>("standardToolSearch");
+        auto* apply = tech->findChild<QPushButton*>("applyToolAssignment");
+        auto* stock = tech->findChild<QComboBox*>("profileStockType");
+        auto* section = tech->findChild<QAction*>("processProfilemodelSection");
+        QVERIFY(tools && uses && title && opening && depth && reach && tab && add && query && apply && stock && section);
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        QVERIFY(opening->isVisible() && depth->isVisible());
+        QCOMPARE(opening->text(), "С отводом Ø41");
+        QCOMPARE(depth->text(), "Нужно 88,4 мм");
+        reach->setValue(50);
+        QTRY_COMPARE(depth->text(), "Не хватает 38,4 мм");
+        reach->setValue(125);
+        QTRY_VERIFY(w.isReady());
+
+        const auto before = w.parameters();
+        tab->click();
+        query->setText("Ø45");
+        auto* preview = tech->findChild<QWidget*>("catalogPreview");
+        auto* drawing = tech->findChild<QWidget*>("catalogToolDrawing");
+        auto* catalog = tech->findChild<QTableWidget*>("standardToolLibrary");
+        QVERIFY(preview && preview->isVisible() && drawing && drawing->isVisible() && catalog);
+        QVERIFY(!tech->findChild<QLabel*>("catalogDimensions"));
+        const auto size = [&] {
+            auto* cell = catalog->item(catalog->currentRow(), 1);
+            return cell ? cell->text() : QString();
+        };
+        QVERIFY(!uses->isVisible() && !title->isVisible() && !apply->isVisible());
+        QVERIFY(!tech->findChild<pf::ui::ProfileSection*>()->isVisible());
+        QCOMPARE(size(), "45");
+        query->setText("A40T");
+        QCOMPARE(size(), "50");
+        query->setText("A32T");
+        QCOMPARE(size(), "40");
+        QVERIFY(!tech->findChild<QLabel*>("catalogConstraint")->isVisible());
+        QCOMPARE(w.parameters().json(), before.json());
+        add->click();
+        QTRY_VERIFY(tools->isVisible() && uses->isVisible() && apply->isVisible());
+        QVERIFY(!preview->isVisible() && !apply->isEnabled());
+        QCOMPARE(uses->currentRow(), -1);
+        QVERIFY(uses->mapTo(tech, QPoint()).x() == tools->mapTo(tech, QPoint()).x());
+        uses->setCurrentCell(1, 1);
+        QVERIFY(apply->isEnabled());
+        QCOMPARE(title->text(), "Черновая и чистовая");
+        QCOMPARE(depth->text(), "Нужно 28 мм");
+        const auto fontSize = pf::ui::interfaceFontSize();
+        const auto restoreFont = qScopeGuard([&] { pf::ui::setInterfaceFontSize(fontSize); });
+        auto* splitter = tech->findChild<QSplitter*>();
+        QVERIFY(splitter);
+        pf::ui::setInterfaceFontSize(11);
+        w.resize(960, 510);
+        QApplication::processEvents();
+        splitter->setSizes({1, tech->width()});
+        QApplication::processEvents();
+        QCOMPARE(uses->currentRow(), 1);
+        QVERIFY(apply->isEnabled());
+        for (auto* area : tech->findChildren<QScrollArea*>())
+            if (area->isVisible() && area->isAncestorOf(tools))
+                QTRY_COMPARE(area->horizontalScrollBar()->maximum(), 0);
+        QTRY_VERIFY(uses->columnWidth(1) >= uses->fontMetrics().horizontalAdvance("Отверстие"));
+        QTRY_VERIFY(tools->columnWidth(3) >= tools->fontMetrics().horizontalAdvance("010") + 20);
+        for (auto* check : {opening, depth})
+            if (check->isVisible())
+                QTRY_VERIFY(check->height() >= check->heightForWidth(check->width()));
+        pf::ui::setInterfaceFontSize(fontSize);
+        const auto source = pf::profileOf(before);
+        const auto copied = pf::profileOf(w.parameters());
+        QCOMPARE(copied.tools.size(), source.tools.size() + 1);
+        QCOMPARE(copied.cuts.size(), source.cuts.size());
+        for (int i = 0; i < source.cuts.size(); ++i)
+            QCOMPARE(copied.cuts[i].tool, source.cuts[i].tool);
+
+        w.selectMachiningSection(1);
+        stock->setCurrentIndex(1);
+        w.selectMachiningSection(2);
+        const auto solid = w.parameters().json();
+        tab->click();
+        query->setText("Ø45");
+        QVERIFY(!uses->isVisible() && !title->isVisible());
+        QCOMPARE(size(), "45");
+        const bool sectionBefore = section->isChecked();
+        query->setText("Ø25");
+        QCOMPARE(size(), "25");
+        QCOMPARE(section->isChecked(), sectionBefore);
+        query->setText("Ø25-no-match");
+        QVERIFY(!drawing->isVisible() && catalog->currentRow() < 0 && !add->isEnabled());
+        QCOMPARE(w.parameters().json(), solid);
+    }
+
+    void projectToolsAndUserLibrary()
+    {
+        QSettings settings;
+        settings.beginGroup("tools/templates");
+        const auto initial = settings.childKeys();
+        const auto clean = qScopeGuard([&] {
+            for (const auto& key : settings.childKeys())
+                if (!initial.contains(key))
+                    settings.remove(key);
+        });
+        auto p = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto profile = pf::profileOf(p);
+        auto spare = profile.tools.first();
+        spare.id = "spare";
+        spare.name = "Резец для проверки библиотеки";
+        spare.number = 49;
+        spare.corrector = 7;
+        spare.noseRadius = .7;
+        profile.tools.append(spare);
+        p.set("turning", profile.json());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(p, false);
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* list = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* catalog = tech->findChild<QTableWidget*>("standardToolLibrary");
+        auto* tab = tech->findChild<QAbstractButton*>("standardTools");
+        auto* add = tech->findChild<QPushButton*>("addStandardTool");
+        QVERIFY(list && list->isVisible() && tab && catalog && add);
+        const auto context = [](QTableWidget* t, int row)
+        {
+            t->scrollToItem(t->item(row, 0));
+            const auto pos = t->visualItemRect(t->item(row, 0)).center();
+            QContextMenuEvent event(QContextMenuEvent::Mouse, pos, t->viewport()->mapToGlobal(pos));
+            QApplication::sendEvent(t->viewport(), &event);
+            return qobject_cast<QMenu*>(QApplication::activePopupWidget());
+        };
+        const auto choose = [](QMenu* menu, const char* name)
+        {
+            auto* action = menu->findChild<QAction*>(name);
+            QVERIFY(action && action->isEnabled());
+            QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
+        };
+        bool confirmed = false;
+        const auto respond = [&](bool accept)
+        {
+            confirmed = false;
+            QTimer::singleShot(0, &w, [&, accept] {
+                auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget());
+                if (box)
+                {
+                    if (accept)
+                        for (auto* b : box->buttons())
+                            if (box->buttonRole(b) == QMessageBox::AcceptRole)
+                            {
+                                confirmed = true;
+                                b->click();
+                                return;
+                            }
+                    box->reject();
+                }
+            });
+        };
+        const auto before = w.parameters().json();
+        auto* menu = context(list, toolRow(list, profile.cuts.first().tool));
+        QVERIFY(menu && menu->findChild<QAction*>("deleteProjectTool"));
+        QVERIFY(!menu->findChild<QAction*>("deleteProjectTool")->isEnabled());
+        menu->close();
+        menu = context(list, toolRow(list, spare.id));
+        QVERIFY(menu && menu->isVisible());
+        QCOMPARE(selectedToolId(list), spare.id);
+        QCOMPARE(settings.childKeys(), initial);
+        QVERIFY(!menu->findChild<QAction*>("saveToolTemplate"));
+        menu->close();
+        QVERIFY(!tech->findChild<QPushButton*>("saveProjectToolToCatalog"));
+        tab->click();
+        QTRY_VERIFY(catalog->isVisible());
+        auto* search = tech->findChild<QLineEdit*>("standardToolSearch");
+        search->setText(spare.name);
+        QVERIFY(catalog->currentRow() >= 0);
+        QVERIFY(catalog->item(catalog->currentRow(), 0)->text().contains("T49"));
+        QCOMPARE(catalog->selectionMode(), QAbstractItemView::SingleSelection);
+        QTest::keyClick(catalog, Qt::Key_Delete);
+        QVERIFY(add->text().contains("T49"));
+        add->click();
+        QTRY_VERIFY(list->isVisible());
+        QCOMPARE(selectedToolId(list), spare.id);
+        QCOMPARE(w.parameters().json(), before);
+        QCOMPARE(settings.childKeys(), initial);
+        withLibrarySettings(w, [&](QDialog* dialog) { importLibraryTool(dialog, spare.name); });
+        QCOMPARE(settings.childKeys().size(), initial.size() + 1);
+        tab->click();
+        QTRY_VERIFY(catalog->isVisible());
+        QVERIFY(catalog->currentRow() >= 0);
+        QCOMPARE(catalog->item(catalog->currentRow(), 0)->text(), spare.name + "  ·  T49");
+        QCOMPARE(add->text(), "Добавить копию");
+        add->click();
+        QTRY_VERIFY(list->isVisible());
+        const auto copied = pf::profileOf(w.parameters());
+        const auto id = selectedToolId(list);
+        QVERIFY(copied.tool(id) && id != spare.id);
+        QCOMPARE(copied.tool(id)->name, spare.name);
+        QCOMPARE(copied.tool(id)->noseRadius, spare.noseRadius);
+        QVERIFY(copied.tool(id)->number != spare.number);
+        QCOMPARE(copied.tool(id)->corrector, 1);
+        QCOMPARE(copied.tools.size(), profile.tools.size() + 1);
+        for (int i = 0; i < copied.cuts.size(); ++i)
+            QCOMPARE(copied.cuts[i].tool, profile.cuts[i].tool);
+        list->setFocus();
+        respond(false);
+        QTest::keyClick(list, Qt::Key_Delete);
+        QVERIFY(toolRow(list, id) >= 0);
+        menu = context(list, toolRow(list, id));
+        QVERIFY(menu);
+        respond(true);
+        choose(menu, "deleteProjectTool");
+        QVERIFY(confirmed && toolRow(list, id) == -1 && toolRow(list, spare.id) >= 0);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(pf::profileOf(w.parameters()).json(), copied.json());
+        QTest::keyClick(w.windowHandle(), Qt::Key_Y, Qt::ControlModifier);
+        withLibrarySettings(w, [&](QDialog* dialog)
+        {
+            auto* entries = dialog->findChild<QTableWidget*>("standardToolLibrary");
+            dialog->findChild<QLineEdit*>("standardToolSearch")->setText(spare.name);
+            QVERIFY(entries->currentRow() >= 0);
+            menu = context(entries, entries->currentRow());
+            QVERIFY(menu);
+            respond(true);
+            choose(menu, "deleteToolTemplate");
+        });
+        QVERIFY(confirmed && toolRow(list, spare.id) >= 0);
+        QCOMPARE(settings.childKeys(), initial);
+        QCOMPARE(w.parameters().json(), before);
+
+        // A project-only draft must not appear in another document or in the persistent library.
+        tech->findChild<QAbstractButton*>("allTools")->click();
+        const auto create = [&](const QString& name)
+        {
+            auto* plus = tech->findChild<QPushButton*>("profileAddTool");
+            QTest::mouseClick(plus, Qt::LeftButton);
+            auto* menu = plus->findChild<QMenu*>("addProjectToolMenu");
+            QTRY_VERIFY(menu && menu->isVisible());
+            auto* createHere = menu->findChild<QAction*>("createProjectTool");
+            QVERIFY(createHere);
+            QTimer::singleShot(0, &w, [name] {
+                auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                QVERIFY(dialog);
+                const auto close = qScopeGuard([dialog] { if (dialog->isVisible()) dialog->reject(); });
+                auto* button = dialog->findChild<QPushButton*>("saveCatalogTool");
+                QVERIFY(button && button->text() == "Добавить в проект");
+                dialog->findChild<QLineEdit*>("catalogName")->setText(name);
+                QVERIFY(button->isEnabled());
+                button->click();
+            });
+            QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(createHere).center());
+            QCOMPARE(pf::profileOf(w.parameters()).tools.last().name, name);
+        };
+        create("Локальная копия A");
+        const auto first = selectedToolId(list);
+        create("Локальная копия B");
+        const auto second = selectedToolId(list);
+        QCOMPARE(settings.childKeys(), initial);
+        QVERIFY(first != second);
+        const auto selectMany = [](QTableWidget* table, const QList<int>& indexes) {
+            table->clearSelection();
+            for (const int index : indexes)
+            {
+                QVERIFY(index >= 0);
+                table->selectionModel()->select(table->model()->index(index, 0),
+                                                QItemSelectionModel::Select | QItemSelectionModel::Rows);
+            }
+            QCOMPARE(table->selectionModel()->selectedRows().size(), indexes.size());
+            table->setFocus();
+        };
+        tab->click();
+        search->setText("Локальная копия");
+        QCOMPARE(catalog->findItems("Локальная копия", Qt::MatchStartsWith).size(), 2);
+        QCOMPARE(settings.childKeys(), initial);
+        withLibrarySettings(w, [&](QDialog* dialog)
+        {
+            importLibraryTool(dialog, "Локальная копия A");
+            importLibraryTool(dialog, "Локальная копия B");
+            QCOMPARE(settings.childKeys().size(), initial.size() + 2);
+            auto* entries = dialog->findChild<QTableWidget*>("standardToolLibrary");
+            dialog->findChild<QComboBox*>("standardToolFilter")->setCurrentIndex(1);
+            QList<int> selected;
+            for (const auto* item : entries->findItems("Локальная копия", Qt::MatchStartsWith))
+                selected.append(item->row());
+            QCOMPARE(selected.size(), 2);
+            auto samples = entries->findItems("Наружный чистовой резец", Qt::MatchExactly);
+            QVERIFY(!samples.isEmpty());
+            selected.append(samples.first()->row());
+            selectMany(entries, selected);
+            respond(true);
+            QTest::keyClick(entries, Qt::Key_Delete);
+            QVERIFY(confirmed);
+            QCOMPARE(settings.childKeys(), initial);
+            QVERIFY(!entries->findItems("Наружный чистовой резец", Qt::MatchExactly).isEmpty());
+        });
+        tech->findChild<QAbstractButton*>("allTools")->click();
+        selectMany(list, {toolRow(list, first), toolRow(list, second), toolRow(list, profile.cuts.first().tool)});
+        auto* heading = tech->findChild<QLabel*>("toolHeading");
+        QVERIFY(heading && heading->text().contains("Выбрано 3") && heading->text().contains("Свободно 2"));
+        QVERIFY(!tech->findChild<QTableWidget*>("toolSurfaces")->isVisible());
+        respond(true);
+        QTest::keyClick(list, Qt::Key_Delete);
+        QVERIFY(confirmed);
+        QCOMPARE(w.parameters().json(), before);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(pf::profileOf(w.parameters()).tools.size(), profile.tools.size() + 2);
+        QTRY_VERIFY(w.isReady());
+        w.setParameters(p, false);
+        tab->click();
+        QVERIFY(catalog->findItems("Локальная копия", Qt::MatchStartsWith).isEmpty());
+    }
+
+    void librarySampleEditAndReset()
+    {
+        QSettings settings;
+        settings.beginGroup("tools/exampleOverrides");
+        const auto initial = settings.childKeys();
+        const auto clean = qScopeGuard([&] {
+            for (const auto& key : settings.childKeys())
+                if (!initial.contains(key))
+                    settings.remove(key);
+        });
+        const QString original = "Наружный чистовой резец", changed = "Чистовой резец R0,35";
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        withLibrarySettings(w, [&](QDialog* dialog)
+        {
+            QVERIFY(!dialog->findChild<QPushButton*>("importProjectTool"));
+            auto* table = dialog->findChild<QTableWidget*>("standardToolLibrary");
+            auto* edit = dialog->findChild<QPushButton*>("editCatalogTool");
+            QVERIFY(table && edit);
+            const auto items = table->findItems(original, Qt::MatchExactly);
+            QCOMPARE(items.size(), 1);
+            QTest::mouseClick(table->viewport(), Qt::LeftButton, Qt::NoModifier, table->visualItemRect(items.first()).center());
+            QVERIFY(edit->isEnabled());
+            QTimer::singleShot(0, dialog, [&]
+            {
+                auto* editor = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                QVERIFY(editor && editor != dialog);
+                const auto close = qScopeGuard([editor] { if (editor->isVisible()) editor->reject(); });
+                auto* name = editor->findChild<QLineEdit*>("catalogName");
+                auto* radius = editor->findChild<QDoubleSpinBox*>("catalogRadius");
+                auto* save = editor->findChild<QPushButton*>("saveCatalogTool");
+                QVERIFY(name && radius && save && !save->isEnabled());
+                name->setText(changed);
+                radius->setValue(.35);
+                QVERIFY(save->isEnabled());
+                save->click();
+            });
+            edit->click();
+            QCOMPARE(table->findItems(changed, Qt::MatchExactly).size(), 1);
+            QVERIFY(table->findItems(original, Qt::MatchExactly).isEmpty());
+        });
+        QCOMPARE(settings.childKeys().size(), initial.size() + 1);
+        pf::ui::Window next;
+        QVERIFY(showActive(next));
+        QVERIFY(next.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        next.selectMachiningSection(2);
+        auto* tech = next.findChild<pf::ui::ProfileView*>("profileTechnology");
+        tech->findChild<QAbstractButton*>("standardTools")->click();
+        auto* catalog = tech->findChild<QTableWidget*>("standardToolLibrary");
+        tech->findChild<QLineEdit*>("standardToolSearch")->setText(changed);
+        QTRY_VERIFY(catalog->isVisible() && catalog->currentRow() >= 0);
+        QCOMPARE(catalog->item(catalog->currentRow(), 3)->text(), "0,35");
+        tech->findChild<QPushButton*>("addStandardTool")->click();
+        const auto saved = next.parameters();
+        const auto project = pf::profileOf(saved);
+        QCOMPARE(project.tools.last().name, changed);
+        QCOMPARE(project.tools.last().noseRadius, .35);
+        withLibrarySettings(next, [&](QDialog* dialog)
+        {
+            auto* table = dialog->findChild<QTableWidget*>("standardToolLibrary");
+            dialog->findChild<QLineEdit*>("standardToolSearch")->setText(changed);
+            auto* reset = dialog->findChild<QPushButton*>("removeLibraryTool");
+            QVERIFY(reset && reset->isVisible() && reset->text().contains("Вернуть"));
+            reset->click();
+            QVERIFY(table->findItems(changed, Qt::MatchExactly).isEmpty());
+            QCOMPARE(table->findItems(original, Qt::MatchExactly).size(), 1);
+        });
+        QCOMPARE(settings.childKeys(), initial);
+        QCOMPARE(next.parameters(), saved);
+        QTest::keyClick(next.windowHandle(), Qt::Key_Z, Qt::ControlModifier);
+        QCOMPARE(pf::profileOf(next.parameters()).tools.size(), project.tools.size() - 1);
+        QCOMPARE(settings.childKeys(), initial);
+    }
+
+    void catalogCreationEditingAndCancel()
+    {
+        QSettings settings;
+        settings.beginGroup("tools/templates");
+        const auto initial = settings.childKeys();
+        const auto clean = qScopeGuard([&] {
+            for (const auto& key : settings.childKeys())
+                if (!initial.contains(key))
+                    settings.remove(key);
+        });
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* plus = tech->findChild<QPushButton*>("profileAddTool");
+        auto* filter = tech->findChild<QComboBox*>("toolFilter");
+        auto* create = tech->findChild<QPushButton*>("newCatalogTool");
+        auto* edit = tech->findChild<QPushButton*>("editCatalogTool");
+        auto* type = tech->findChild<QComboBox*>("standardToolFilter");
+        auto* catalog = tech->findChild<QTableWidget*>("standardToolLibrary");
+        auto* copy = tech->findChild<QPushButton*>("addStandardTool");
+        auto* search = tech->findChild<QLineEdit*>("standardToolSearch");
+        auto* tab = tech->findChild<QAbstractButton*>("standardTools");
+        auto* list = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* picker = tech->findChild<QComboBox*>("profileCutTool");
+        auto* cuts = tech->findChild<QListWidget*>("profileSurfaces");
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        QVERIFY(plus && filter && !create && !edit && type && catalog && copy && search && tab && list && picker && cuts && feed);
+        const auto before = w.parameters().json();
+        filter->setCurrentIndex(2);
+        QTest::mouseClick(plus, Qt::LeftButton);
+        auto* menu = plus->findChild<QMenu*>("addProjectToolMenu");
+        QTRY_VERIFY(menu && menu->isVisible());
+        auto* browse = menu->findChild<QAction*>("addFromCatalog");
+        QVERIFY(browse && menu->actions().size() == 2);
+        QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(browse).center());
+        type->setCurrentIndex(2);
+        QTRY_VERIFY(catalog->isVisible());
+        QCOMPARE(type->currentIndex(), 2);
+        QVERIFY(!list->isVisible());
+        const auto modify = [&](QPushButton* action, const QString& text, double depth, bool accept)
+        {
+            bool submitted = false;
+            QTimer::singleShot(0, &w, [&]
+            {
+                auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
+                if (!dialog)
+                    return;
+                const auto close = qScopeGuard([dialog] { if (dialog->isVisible()) dialog->reject(); });
+                auto* name = dialog->findChild<QLineEdit*>("catalogName");
+                auto* reach = dialog->findChild<QDoubleSpinBox*>("catalogReach");
+                auto* min = dialog->findChild<QDoubleSpinBox*>("catalogOpening");
+                auto* radius = dialog->findChild<QDoubleSpinBox*>("catalogRadius");
+                auto* save = dialog->findChild<QPushButton*>("saveCatalogTool");
+                auto* drawing = dialog->findChild<QWidget*>("catalogEditorSketch");
+                QVERIFY(name && reach && min && radius && save && drawing && reach->isVisible());
+                name->setText(text);
+                min->setValue(32.);
+                reach->setValue(depth);
+                const auto shape = drawing->grab().toImage();
+                radius->setValue(.6);
+                if (action->objectName() == "newCatalogTool")
+                    QVERIFY(shape != drawing->grab().toImage());
+                if (accept)
+                {
+                    QVERIFY(save->isEnabled());
+                    QTest::mouseClick(save, Qt::LeftButton);
+                    submitted = dialog->result() == QDialog::Accepted;
+                }
+            });
+            QTest::mouseClick(action, Qt::LeftButton);
+            QCOMPARE(submitted, accept);
+        };
+        const auto title = QStringLiteral("Своя оправка № 812");
+        withLibrarySettings(w, [&](QDialog* dialog)
+        {
+            auto* newEntry = dialog->findChild<QPushButton*>("newCatalogTool");
+            QVERIFY(newEntry && newEntry->isVisible());
+            dialog->findChild<QComboBox*>("standardToolFilter")->setCurrentIndex(2);
+            modify(newEntry, title, 119., false);
+            QCOMPARE(settings.childKeys(), initial);
+            modify(newEntry, title, 119., true);
+        });
+        search->setText("812");
+        QCOMPARE(settings.childKeys().size(), initial.size() + 1);
+        QCOMPARE(w.parameters().json(), before);
+        QVERIFY(catalog->currentRow() >= 0);
+        QVERIFY(catalog->item(catalog->currentRow(), 0)->text().startsWith(title));
+        QCOMPARE(catalog->item(catalog->currentRow(), 2)->text(), "119");
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QTRY_VERIFY(list->isVisible());
+        const auto id = selectedToolId(list);
+        const auto snapshot = pf::profileOf(w.parameters());
+        QVERIFY(snapshot.tool(id) && snapshot.tool(id)->internal);
+        QCOMPARE(snapshot.tool(id)->reach, 119.);
+        QCOMPARE(snapshot.tool(id)->noseRadius, .6);
+        QCOMPARE(snapshot.tool(id)->corrector, 1);
+        QTest::mouseClick(tab, Qt::LeftButton);
+        withLibrarySettings(w, [&](QDialog* dialog)
+        {
+            dialog->findChild<QLineEdit*>("standardToolSearch")->setText("812");
+            auto* update = dialog->findChild<QPushButton*>("editCatalogTool");
+            QVERIFY(update && update->isEnabled());
+            modify(update, title, 132., true);
+        });
+        QCOMPARE(settings.childKeys().size(), initial.size() + 1);
+        QCOMPARE(catalog->item(catalog->currentRow(), 2)->text(), "132");
+        QCOMPARE(pf::profileOf(w.parameters()).json(), snapshot.json());
+        search->setText("812");
+        w.selectMachiningSection(3);
+        const auto surface = snapshot.inner.first().id;
+        tech->selectCut(surface);
+        QTRY_VERIFY(picker->isVisible());
+        const int row = cuts->currentRow();
+        const auto value = feed->value();
+        const auto dropdown = [&]
+        {
+            pickForSurface(w, picker->currentData().toString(), surface);
+            QTRY_VERIFY(catalog->isVisible() && search->isVisible() && !type->isVisible());
+            QCOMPARE(type->currentIndex(), 2);
+        };
+        dropdown();
+        search->setText("A40T");
+        QVERIFY(!copy->isEnabled());
+        auto* reason = tech->findChild<QLabel*>("catalogConstraint");
+        QVERIFY(reason && reason->isVisible() && reason->text().contains("9 мм"));
+        const auto* caption = tech->findChild<QLabel*>("catalogSelectionInfo");
+        QVERIFY(caption);
+        QTRY_COMPARE(caption->text(), "Сейчас T2");
+        QVERIFY(!tech->findChild<QTableWidget*>("toolSurfaces")->isVisible());
+        auto* drawing = tech->findChild<pf::ui::ProfileSection*>();
+        QVERIFY(drawing && drawing->isVisible());
+        const auto area = drawing->geometry();
+        search->setText("A40T-нет-совпадений");
+        QCoreApplication::processEvents();
+        QVERIFY(!copy->isEnabled() && !caption->isVisible());
+        QCOMPARE(drawing->geometry(), area);
+        search->setText("A40T");
+        QTRY_VERIFY(caption->isVisible() && reason->isVisible());
+        QCOMPARE(drawing->geometry(), area);
+        QCOMPARE(catalog->horizontalHeaderItem(3)->text().simplified(), "Радиус, мм");
+        QCOMPARE(catalog->item(catalog->currentRow(), 3)->text(), "0,4");
+        QTest::keyClick(search, Qt::Key_Escape);
+        QTRY_VERIFY(list->isVisible() && !catalog->isVisible());
+        w.selectMachiningSection(3);
+        tech->selectCut(surface);
+        QTRY_VERIFY(cuts->isVisible() && picker->isVisible());
+        QCOMPARE(cuts->currentRow(), row);
+        QCOMPARE(pf::profileOf(w.parameters()).json(), snapshot.json());
+        QCOMPARE(feed->value(), value);
+        w.selectMachiningSection(2);
+        tab->click();
+        QTRY_VERIFY(catalog->isVisible() && type->isVisible());
+        QCOMPARE(search->text(), "812");
+        w.selectMachiningSection(3);
+        dropdown();
+        search->setText("812");
+        QVERIFY(copy->isEnabled());
+        QTest::mouseClick(copy, Qt::LeftButton);
+        QTRY_VERIFY(list->isVisible());
+        w.selectMachiningSection(3);
+        tech->selectCut(surface);
+        QTRY_VERIFY(cuts->isVisible() && picker->isVisible());
+        QCOMPARE(cuts->currentRow(), row);
+        QCOMPARE(feed->value(), value);
+        const auto result = pf::profileOf(w.parameters());
+        QCOMPARE(result.tools.size(), snapshot.tools.size() + 1);
+        QCOMPARE(result.tool(id)->reach, 119.);
+        const auto* placed = result.tool(picker->currentData().toString());
+        QVERIFY(placed && placed->name == title && placed->reach == 132. && placed->id != id);
+        for (int i = 0; i < snapshot.cuts.size(); ++i)
+            QCOMPARE(result.cuts[i].tool, snapshot.cuts[i].surface == surface ? placed->id : snapshot.cuts[i].tool);
+        QTRY_VERIFY(w.isReady());
+
+        pf::ui::Window another;
+        QVERIFY(showActive(another));
+        QVERIFY(another.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        another.selectMachiningSection(2);
+        auto* other = another.findChild<pf::ui::ProfileView*>("profileTechnology");
+        other->findChild<QAbstractButton*>("standardTools")->click();
+        other->findChild<QLineEdit*>("standardToolSearch")->setText(title);
+        auto* rows = other->findChild<QTableWidget*>("standardToolLibrary");
+        QTRY_VERIFY(rows->isVisible() && rows->currentRow() >= 0);
+        QCOMPARE(rows->item(rows->currentRow(), 2)->text(), "132");
+        for (const auto& tool : pf::profileOf(another.parameters()).tools)
+            QVERIFY(tool.name != title);
+    }
+
+    void toolTableKeyboardEditing()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* table = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* number = tech->findChild<QDoubleSpinBox*>("profileToolNo");
+        auto* offset = tech->findChild<QDoubleSpinBox*>("profileCorrector");
+        auto* name = tech->findChild<QLineEdit*>("profileToolName");
+        auto* radius = tech->findChild<QDoubleSpinBox*>("profileNose");
+        QVERIFY(table && number && offset && name && radius && table->rowCount() > 1);
+        const auto key = [&](Qt::Key k) { QTest::keyClick(w.windowHandle(), k); };
+        const auto verifyNameAndRadius = [&]
+        {
+            const auto before = w.parameters();
+            const auto title = name->text();
+            const auto size = radius->text();
+            table->setFocus();
+            key(Qt::Key_F2);
+            QTRY_VERIFY(name->hasFocus());
+            QTest::keyClicks(name, "Temporary");
+            QCOMPARE(name->text(), "Temporary");
+            key(Qt::Key_Escape);
+            QTRY_VERIFY(table->hasFocus());
+            QCOMPARE(name->text(), title);
+            QCOMPARE(w.parameters(), before);
+            key(Qt::Key_F2);
+            key(Qt::Key_Tab);
+            QTRY_VERIFY(radius->hasFocus());
+            QTest::keyClick(w.windowHandle(), Qt::Key_Backtab, Qt::ShiftModifier);
+            QTRY_VERIFY(name->hasFocus());
+            key(Qt::Key_Tab);
+            QTest::keyClicks(radius, "0.35");
+            QVERIFY(radius->text() != size);
+            key(Qt::Key_Escape);
+            QTRY_VERIFY(table->hasFocus());
+            QCOMPARE(radius->text(), size);
+            QCOMPARE(w.parameters(), before);
+        };
+        table->setCurrentCell(0, 0);
+        table->setFocus();
+        const auto id = selectedToolId(table);
+        key(Qt::Key_Return);
+        QTRY_VERIFY(number->hasFocus());
+        QTest::keyClicks(number, "77");
+        key(Qt::Key_Tab);
+        QTRY_VERIFY(offset->hasFocus());
+        QCOMPARE(table->currentRow(), table->rowCount() - 1);
+        QCOMPARE(table->currentColumn(), 1);
+        QCOMPARE(selectedToolId(table), id);
+        QCOMPARE(pf::profileOf(w.parameters()).tool(id)->number, 77);
+        key(Qt::Key_Tab);
+        QTRY_VERIFY(name->hasFocus());
+        key(Qt::Key_Escape);
+        verifyNameAndRadius();
+        w.selectMachiningSection(3);
+        tech->selectCut(pf::profileOf(w.parameters()).outer.first().id);
+        QVERIFY(!table->isVisible());
+        w.selectMachiningSection(2);
+        QTRY_VERIFY(table->isVisible());
+        QCOMPARE(selectedToolId(table), id);
+        verifyNameAndRadius();
+    }
+
+    void largeToolTableAndAssignment()
+    {
+        QTemporaryDir tmp;
+        const auto file = tmp.filePath("many.pfpart");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        auto params = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto part = pf::profileOf(params);
+        for (int i = 5; i <= 58; ++i)
+        {
+            auto tool = *part.tool(i % 2 ? "boring" : "outside");
+            tool.id = "t" + QString::number(i);
+            tool.number = i;
+            part.tools.append(tool);
+        }
+        params.set("turning", part.json());
+        w.setParameters(params, false);
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* table = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* search = tech->findChild<QLineEdit*>("toolSearch");
+        auto* type = tech->findChild<QComboBox*>("toolFilter");
+        auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+        auto* name = tech->findChild<QLineEdit*>("profileToolName");
+        auto* number = tech->findChild<QDoubleSpinBox*>("profileToolNo");
+        auto* offset = tech->findChild<QDoubleSpinBox*>("profileCorrector");
+        QVERIFY(table && search && type && uses && name && number && offset);
+        QTRY_VERIFY(table->verticalScrollBar()->maximum() > 0);
+        table->setCurrentCell(toolRow(table, "t51"), 0);
+        screenshot(w, "tools-many");
+        for (int col : {0, 1})
+            QVERIFY(table->columnWidth(col) >= table->fontMetrics().horizontalAdvance("99") + 18);
+        QTRY_VERIFY(table->viewport()->rect().contains(table->visualItemRect(table->currentItem())));
+        QVERIFY(tech->rect().contains(uses->mapTo(tech, uses->rect().bottomRight())));
+        for (const auto* area : tech->findChildren<QScrollArea*>())
+            if (area->isVisible())
+                QCOMPARE(area->verticalScrollBar()->maximum(), 0);
+        search->setText("т42");
+        QCOMPARE(table->rowCount(), 1);
+        QCOMPARE(selectedToolId(table), QString("t42"));
+        number->setFocus();
+        number->selectAll();
+        QTest::keyClicks(number, "73");
+        QTest::keyClick(number, Qt::Key_Return);
+        QCOMPARE(search->text(), QString("T73"));
+        QCOMPARE(selectedToolId(table), QString("t42"));
+        QCOMPARE(table->item(0, 0)->text(), QString("73"));
+        number->setValue(42.);
+        QCOMPARE(search->text(), QString("T42"));
+        type->setCurrentIndex(2);
+        QVERIFY(!table->isVisible() && !uses->isVisible());
+        type->setCurrentIndex(1);
+        search->clear();
+        table->setFocus();
+        QTest::keyClick(table, Qt::Key_F2);
+        QTRY_VERIFY(name->hasFocus());
+        QTest::keyClicks(name, "Finish");
+        QTest::keyClick(name, Qt::Key_Down);
+        QCOMPARE(selectedToolId(table), QString("t44"));
+        QTest::keyClick(table, Qt::Key_Up);
+        QCOMPARE(name->text(), QString("Finish"));
+        number->setFocus();
+        number->selectAll();
+        QTest::keyClicks(number, "76");
+        QTest::keyClick(number, Qt::Key_Return);
+        QCOMPARE(selectedToolId(table), QString("t42"));
+        QCOMPARE(table->currentRow(), table->rowCount() - 1);
+        auto* change = tech->findChild<QPushButton*>("assignTool");
+        auto* apply = tech->findChild<QPushButton*>("applyToolAssignment");
+        QVERIFY(change && apply && !change->isVisible());
+        const auto previous = pf::profileOf(w.parameters()).cuts.first().tool;
+        // A spare tool immediately offers targets. Clicking a row previews the
+        // change, including the two stages that share a single assignment.
+        QVERIFY(uses->isVisible() && uses->rowCount() > 0 && apply->isVisible() && !apply->isEnabled());
+        QTest::mouseClick(uses->viewport(), Qt::LeftButton, {}, uses->visualItemRect(uses->item(0, 1)).center());
+        QVERIFY(apply->isEnabled());
+        QCOMPARE(pf::profileOf(w.parameters()).cuts.first().tool, previous);
+        QVERIFY(apply->text().endsWith("T76"));
+        apply->click();
+        QCOMPARE(pf::profileOf(w.parameters()).cuts.first().tool, QString("t42"));
+        QVERIFY(!tech->findChild<QPushButton*>("profileRemoveTool")->isEnabled());
+        QVERIFY(change->isVisible());
+        change->click();
+        QVERIFY(!apply->isEnabled());
+        uses->setCurrentCell(0, 1);
+        QVERIFY(apply->isEnabled());
+        const auto unchanged = w.parameters().json();
+        change->click();
+        QCOMPARE(w.parameters().json(), unchanged);
+        QVERIFY(!apply->isVisible());
+        w.selectMachiningSection(3);
+        QVERIFY(!table->isVisible() && !search->isVisible());
+        w.selectMachiningSection(2);
+        table->setCurrentCell(toolRow(table, "t42"), 1);
+        QCOMPARE(selectedToolId(table), QString("t42"));
+        offset->setFocus();
+        offset->selectAll();
+        QTest::keyClicks(offset, "3");
+        QVERIFY(w.saveProject(file) && w.openProject(file));
+        const auto saved = pf::profileOf(w.parameters());
+        QCOMPARE(saved.tool("t42")->number, 76);
+        QCOMPARE(saved.tool("t42")->corrector, 3);
+        QCOMPARE(saved.cuts.first().tool, QString("t42"));
+        w.selectMachiningSection(2);
+        QCOMPARE(table->rowCount(), part.tools.size());
+        QCOMPARE(type->currentIndex(), 0);
+        QVERIFY(search->text().isEmpty());
+    }
+    void toolLimitsAndUnusedToolRemoval()
+    {
+        const auto folder = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto params = pf::importStep(folder.filePath("Модели/Шкив 90 с двумя канавками.step"));
+        pf::ui::ProfileView tech(true);
+        tech.resize(940, 690);
+        tech.setParameters(params);
+        tech.setSection(1);
+        tech.show();
+        auto* tools = tech.findChild<QTableWidget*>("profileToolLibrary");
+        auto* fit = tech.findChild<QDoubleSpinBox*>("profileReach");
+        auto* choose = tech.findChild<QPushButton*>("pickProfileHolder");
+        auto* remove = tech.findChild<QPushButton*>("profileRemoveTool");
+        auto* add = tech.findChild<QPushButton*>("profileAddTool");
+        QVERIFY(tools && fit && choose && remove && add);
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        QVERIFY(choose->isVisible() && !remove->isEnabled());
+        QVERIFY(fit->toolTip().contains("Ø24") && fit->toolTip().contains("Не хватает 16 мм"));
+        QVERIFY(fit->toolTip().contains("Ø28") && fit->toolTip().contains("020"));
+        tech.findChild<QDoubleSpinBox*>("profileMinBore")->setValue(20);
+        QVERIFY(fit->toolTip().contains("Запас 4 мм") && !choose->isVisible());
+        tech.findChild<QDoubleSpinBox*>("profileReach")->setValue(12);
+        QVERIFY(fit->toolTip().contains("Не хватает") && choose->isVisible());
+        auto* section = tech.findChild<pf::ui::ProfileSection*>();
+        QVERIFY(section && section->isVisible());
+        section->fitDimensions();
+        section->grab();
+        const auto shape = pf::profileOf(params);
+        double z = 0;
+        int grooves = 0;
+        for (const auto& step : shape.outer)
+        {
+            if (shape.externalGroove(step.id))
+            {
+                tools->setCurrentCell(toolRow(tools, "boring"), 0);
+                const auto point = section->projectPoint(z - step.length.nominal / 2, step.diameter.nominal / 2);
+                QTest::mouseClick(section, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+                QCOMPARE(selectedToolId(tools), QString("grooving"));
+                ++grooves;
+            }
+            z -= step.length.nominal;
+        }
+        QCOMPARE(grooves, 2);
+        tech.findChild<QDoubleSpinBox*>("profileGrooveWidth")->setValue(9);
+        QVERIFY(fit->toolTip().contains("Канавка 6 мм") && fit->toolTip().contains("Не хватает 3 мм"));
+        QVERIFY(!choose->isVisible() && remove->isVisible() && !remove->isEnabled());
+        const auto before = tools->rowCount();
+        copyCatalogType(&tech, 1);
+        QCOMPARE(tools->rowCount(), before + 1);
+        QVERIFY(remove->isVisible() && remove->isEnabled() && !fit->toolTip().contains("Не хватает"));
+        const auto id = selectedToolId(tools);
+        for (const bool cancel : {true, false})
+        {
+            QTimer::singleShot(0, &tech, [cancel]
+            {
+                if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                {
+                    for (auto* b : box->buttons())
+                        if (box->buttonRole(b) == (cancel ? QMessageBox::RejectRole : QMessageBox::AcceptRole))
+                        {
+                            b->click();
+                            return;
+                        }
+                    box->reject();
+                }
+            });
+            remove->click();
+            QCOMPARE(tools->rowCount(), before + int(cancel));
+            QCOMPARE(toolRow(tools, id) >= 0, cancel);
+            QVERIFY(toolRow(tools, "boring") >= 0 && toolRow(tools, "grooving") >= 0);
+        }
+    }
+    void profileToolCards_data()
+    {
+        QTest::addColumn<QString>("theme");
+        QTest::newRow("light") << QString("light");
+        QTest::newRow("dark") << QString("dark");
+    }
+    void profileToolCards()
+    {
+        QFETCH(QString, theme);
+        const auto initialTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(initialTheme); });
+        pf::ui::applyTheme(theme);
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        const auto saved = tmp.filePath("tools.pfpart");
+        prepareImported(w, saved);
+        const auto original = pf::profileOf(w.parameters());
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        QVERIFY(tech && tech->isVisible());
+        auto* library = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* add = tech->findChild<QPushButton*>("profileAddTool");
+        auto* sketch = tech->findChild<QWidget*>("profileToolSketch");
+        auto* nose = tech->findChild<QDoubleSpinBox*>("profileNose");
+        auto* diameter = tech->findChild<QDoubleSpinBox*>("profileMinBore");
+        auto* reach = tech->findChild<QDoubleSpinBox*>("profileReach");
+        auto* width = tech->findChild<QDoubleSpinBox*>("profileGrooveWidth");
+        auto* menu = add ? add->findChild<QMenu*>("addProjectToolMenu") : nullptr;
+        QVERIFY(library && menu && !sketch && nose && diameter && reach && width);
+        QVERIFY(menu->findChild<QAction*>("addFromCatalog") && menu->findChild<QAction*>("createProjectTool"));
+        auto* corrector = tech->findChild<QDoubleSpinBox*>("profileCorrector");
+        auto* templateCorrector = w.process->findChild<pf::ui::NumericEdit*>("parameter_outerCorrector");
+        QVERIFY(corrector && templateCorrector);
+        QCOMPARE(nose->singleStep(), .1);
+        QCOMPARE(corrector->toolTip(), pf::ui::toolCorrectorHint());
+        QCOMPARE(templateCorrector->parentWidget()->toolTip(), corrector->toolTip());
+        const auto changesInsert = [&](QDoubleSpinBox* field, double value)
+        {
+            const auto before = w.parameters().json();
+            field->setValue(value);
+            QVERIFY2(w.parameters().json() != before, qPrintable(field->objectName()));
+            QCOMPARE(field->value(), value);
+        };
+        QCOMPARE(tech->findChild<QComboBox*>("standardToolFilter")->count(), 5);
+        QCOMPARE(library->columnCount(), 4);
+        QCOMPARE(library->horizontalHeaderItem(3)->text(), "УП");
+        library->setCurrentCell(toolRow(library, "outside"), 0);
+        QVERIFY(nose->isVisible() && !diameter->isVisible() && !reach->isVisible() && !width->isVisible());
+        QCOMPARE(library->item(library->currentRow(), 0)->text(), QString("1"));
+        QCOMPARE(library->item(library->currentRow(), 1)->text(), QString("1"));
+        changesInsert(nose, 2.);
+        changesInsert(nose, original.tool("outside")->noseRadius);
+        screenshot(w, "tools-outside-" + theme);
+        copyCatalogType(tech, 1);
+        const auto addedId = selectedToolId(library);
+        QVERIFY(!addedId.isEmpty() && !original.tool(addedId));
+        QVERIFY(diameter->isVisible() && reach->isVisible() && !width->isVisible());
+        const auto layoutBefore = library->geometry();
+        changesInsert(reach, 140);
+        changesInsert(diameter, diameter->value() + 8.);
+        changesInsert(nose, .6);
+        const auto afterBoring = pf::profileOf(w.parameters());
+        const auto* boring = afterBoring.tool(addedId);
+        QVERIFY(boring && boring->internal);
+        QCOMPARE(boring->reach, 140.);
+        QCOMPARE(boring->noseRadius, .6);
+        nose->setFocus();
+        QCOMPARE(library->geometry(), layoutBefore);
+        screenshot(w, "tools-boring-" + theme);
+        copyCatalogType(tech, 2);
+        QVERIFY(!diameter->isVisible() && reach->isVisible() && width->isVisible());
+        width->setFocus();
+        changesInsert(width, width->value() + 2.);
+        changesInsert(reach, reach->value() + 8.);
+        changesInsert(nose, .5);
+        screenshot(w, "tools-grooving-" + theme);
+        if (theme == "light")
+        {
+            auto* toolbar = tech->findChild<QWidget*>("drawingViewToolbar");
+            auto* solid = tech->findChild<QToolButton*>("processProfileview3D");
+            auto* flat = tech->findChild<QToolButton*>("processProfileview2D");
+            auto* model = tech->findChild<pf::ui::Part3D*>("profile3D");
+            QVERIFY(toolbar && solid && flat && model);
+            auto* preview = toolbar->parentWidget();
+            QCOMPARE(preview->grab().toImage().pixelColor(12, 0), pf::ui::border());
+            solid->click();
+            QTRY_VERIFY(model->isVisible() && model->isValid());
+            QCOMPARE(preview->grab().toImage().pixelColor(12, 0), pf::ui::border());
+            flat->click();
+        }
+        auto* splitter = tech->findChild<QSplitter*>();
+        QVERIFY(splitter);
+        const auto initialWidths = splitter->sizes();
+        splitter->setSizes({1, tech->width()});
+        QApplication::processEvents();
+        QVERIFY(library->width() >= 240);
+        QVERIFY(!library->viewport()->isAncestorOf(nose) && library->viewport()->isAncestorOf(corrector));
+        QVERIFY(!library->viewport()->isAncestorOf(width));
+        QScrollArea* area = nullptr;
+        for (auto* candidate : splitter->widget(0)->findChildren<QScrollArea*>())
+            if (candidate->widget()->isAncestorOf(library))
+                area = candidate;
+        QVERIFY(area);
+        QCOMPARE(area->horizontalScrollBar()->maximum(), 0);
+        for (auto* field : {nose, reach, width})
+        {
+            const auto labels = field->parentWidget()->findChildren<QLabel*>();
+            const auto label = std::find_if(labels.begin(), labels.end(), [field](auto* l) { return l->buddy() == field; });
+            QVERIFY(label != labels.end() && (*label)->isVisible());
+            QVERIFY(!(*label)->geometry().intersects(field->geometry()));
+            area->ensureWidgetVisible(field);
+            const QRect visibleField(field->mapTo(area->viewport(), QPoint()), field->size());
+            QVERIFY(area->viewport()->rect().contains(visibleField));
+            auto* edit = field->findChild<QLineEdit*>();
+            QVERIFY(edit);
+            QTest::mouseClick(edit, Qt::LeftButton);
+            QVERIFY(field->hasFocus());
+        }
+        screenshot(w, "tools-grooving-narrow-" + theme);
+        splitter->setSizes({tech->width(), 1});
+        auto* drawingToolbar = tech->findChild<QWidget*>("drawingViewToolbar");
+        QVERIFY(drawingToolbar && splitter->widget(1)->rect().contains(
+            QRect(drawingToolbar->mapTo(splitter->widget(1), QPoint()), drawingToolbar->size())));
+        const auto windowSize = w.size();
+        w.resize(w.minimumSize());
+        for (const int section : {1, 3, 2})
+        {
+            w.selectMachiningSection(section);
+            splitter->setSizes({1, tech->width()});
+            QApplication::processEvents();
+            for (const auto* scroll : tech->findChildren<QScrollArea*>())
+                if (scroll->isVisible())
+                    QVERIFY2(scroll->horizontalScrollBar()->maximum() == 0,
+                             qPrintable(QString("Horizontal overflow in section %1 by %2, viewport %3, min %4").arg(section)
+                                .arg(scroll->horizontalScrollBar()->maximum()).arg(scroll->viewport()->width())
+                                .arg(scroll->widget()->minimumSizeHint().width())));
+        }
+        w.resize(windowSize);
+        splitter->setSizes(initialWidths);
+        copyCatalogType(tech, 0);
+        QVERIFY(!diameter->isVisible() && !reach->isVisible() && !width->isVisible());
+
+        const auto surface = original.inner.first().id;
+        tech->selectCut(surface);
+        auto* cutTool = tech->findChild<QComboBox*>("profileCutTool");
+        QVERIFY(cutTool && cutTool->findData(addedId) >= 0);
+        cutTool->setCurrentIndex(cutTool->findData(addedId));
+        QCOMPARE(cutTool->currentText(), QString("T%1 D%2 — %3").arg(boring->number).arg(boring->corrector).arg(boring->name));
+        QTRY_VERIFY(w.isReady());
+        const auto assigned = pf::profileOf(w.parameters());
+        const auto cut = std::find_if(assigned.cuts.cbegin(), assigned.cuts.cend(),
+                                      [&](const auto& step) { return step.surface == surface; });
+        QVERIFY(cut != assigned.cuts.cend() && cut->tool == addedId);
+        QVERIFY(w.saveProject(saved));
+        QVERIFY(w.openProject(saved));
+        const auto restored = pf::profileOf(w.parameters());
+        QCOMPARE(restored.tools.size(), original.tools.size() + 3);
+        QCOMPARE(restored.json(), assigned.json());
+    }
+    void rotatingLatheAxes()
+    {
+        pf::ui::applyTheme("light");
+        const auto side = pf::ui::ViewAxes().image(1);
+        const auto end = pf::ui::ViewAxes(QQuaternion::fromAxisAndAngle(0, 1, 0, -90)).image(1);
+        const auto center = side.rect().center();
+        const auto colorAt = [&](const QImage& image, QPoint offset, QColor expected)
+        {
+            for (int x = -3; x <= 3; ++x)
+                for (int y = -3; y <= 3; ++y)
+                {
+                    auto color = image.pixelColor(center + offset + QPoint(x, y));
+                    if (color.alpha() > 150 && std::abs(color.red() - expected.red()) < 8 &&
+                        std::abs(color.green() - expected.green()) < 8 && std::abs(color.blue() - expected.blue()) < 8)
+                        return true;
+                }
+            return false;
+        };
+        // Side view: radial X points up, Z points right and Y towards us. At the end, Z faces us.
+        QVERIFY(colorAt(side, {0, -21}, pf::ui::rapidColor()));
+        QVERIFY(colorAt(side, {21, 0}, pf::ui::contourColor()));
+        QVERIFY(colorAt(side, {0, 0}, pf::ui::feedColor()));
+        QVERIFY(colorAt(end, {0, 0}, pf::ui::contourColor()));
+        QVERIFY(colorAt(end, {-21, 0}, pf::ui::feedColor()));
+        for (const int angle : {0, 5, 45, 80, 90, 135, 180, 270})
+        {
+            const auto view = QQuaternion::fromAxisAndAngle(0, 1, 0, angle);
+            const auto image = pf::ui::ViewAxes(view).image(1.5, pf::ui::ViewAxes::Target{Qt::ZAxis, false, false});
+            QCOMPARE(image.deviceIndependentSize(), side.deviceIndependentSize());
+            const int last = image.width() - 1;
+            for (int k = 0; k <= last; ++k)
+                QVERIFY(!qAlpha(image.pixel(k, 0)) && !qAlpha(image.pixel(k, last)) &&
+                        !qAlpha(image.pixel(0, k)) && !qAlpha(image.pixel(last, k)));
+        }
+    }
+
+    void projectedAxesFollowModel()
+    {
+        pf::ui::ViewAxes axes;
+        const QVector3D mesh[] = {{0, 1, 0}, {0, 0, 1}, {1, 0, 0}};
+        QPointF previous[3];
+        for (int step = 0; step <= 1440; ++step)
+        {
+            const auto pose = QQuaternion::fromAxisAndAngle(0, 1, 0, .25f * step);
+            axes.turn(pose);
+            QMatrix4x4 model;
+            model.rotate(pose);
+            for (auto axis : {Qt::XAxis, Qt::YAxis, Qt::ZAxis})
+            {
+                const auto projected = model.mapVector(mesh[axis]);
+                const QPointF expected(projected.x() * 44., -projected.y() * 44.);
+                const auto tip = axes.tip(axis);
+                QVERIFY(QLineF(tip, expected).length() < .0001);
+                if (step)
+                    QVERIFY(QLineF(tip, previous[axis]).length() < .2);
+                previous[axis] = tip;
+            }
+        }
+        // Opposite views have the same overlap but a different front disc.
+        for (const auto angle : {45.f, 225.f})
+        {
+            axes.turn(QQuaternion::fromAxisAndAngle(0, 1, 0, angle));
+            const auto center = axes.tip(Qt::YAxis);
+            QVERIFY(QLineF(center, axes.tip(Qt::ZAxis)).length() < .0001);
+            const auto hit = axes.hit(center);
+            QVERIFY(hit && !hit->face);
+            QCOMPARE(hit->axis, angle == 45.f ? Qt::YAxis : Qt::ZAxis);
+        }
+    }
+
+    void solidEndCenters()
+    {
+        pf::ui::Part3D model;
+        model.setParameters(pf::importStep(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        model.resize(640, 480);
+        model.show();
+        QTRY_VERIFY(model.isVisible() && model.isValid());
+        for (bool reverse : {false, true})
+        {
+            model.alignToPlane(Qt::ZAxis, reverse);
+            QTRY_VERIFY(std::abs(model.viewRotation().rotatedVector({1, 0, 0}).z() - (reverse ? -1 : 1)) < .00001);
+            const auto frame = model.grabFramebuffer();
+            QVERIFY(!frame.isNull());
+            const auto center = frame.rect().center();
+            const int expected = qGray(frame.pixel(center + QPoint(8, 0)));
+            QVERIFY(std::abs(expected - qGray(frame.pixel(0, 0))) > 25);
+            for (int dy = -5; dy <= 5; ++dy)
+                for (int dx = -5; dx <= 5; ++dx)
+                    QVERIFY(std::abs(qGray(frame.pixel(center + QPoint(dx, dy))) - expected) <= 1);
+        }
+    }
+
+    void principalViews3D()
+    {
+        using namespace pf::ui;
+        Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        auto* part = w.findChild<ProfileView*>("profilePart");
+        auto* model = part->findChild<Part3D*>("profile3D");
+        auto* solid = part->findChild<QToolButton*>("profileview3D");
+        auto* snap = part->findChild<QAction*>("profilemodelSnap");
+        QVERIFY(solid && model && snap && snap->isChecked());
+        solid->click();
+        QTRY_VERIFY(model->isVisible() && model->isValid());
+        const auto arrow = QPoint(solid->width() - 7, solid->height() / 2);
+        QTest::mouseClick(solid, Qt::LeftButton, Qt::NoModifier, arrow);
+        auto* menu = solid->menu();
+        QTRY_VERIFY(menu && menu->isVisible());
+        auto* section = part->findChild<QAction*>("profilemodelSection");
+        QVERIFY(section && snap->toolTip().contains("Отпустите"));
+        for (auto* item : {snap, section, snap, section})
+        {
+            const auto checked = item->isChecked();
+            QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(item).center());
+            QVERIFY(item->isChecked() != checked && menu->isVisible());
+        }
+        QTest::mouseClick(solid, Qt::LeftButton, Qt::NoModifier, arrow);
+        QTRY_VERIFY(!menu->isVisible());
+        QTest::mouseClick(solid, Qt::LeftButton);
+        QTRY_VERIFY(menu->isVisible());
+        QTest::keyClick(menu, Qt::Key_Escape);
+        QTRY_VERIFY(!menu->isVisible());
+        QTest::keyClick(solid, Qt::Key_Down, Qt::AltModifier);
+        QTRY_VERIFY(menu->isVisible());
+        menu->close();
+        const auto pos = model->rect().center();
+        QContextMenuEvent ctx(QContextMenuEvent::Mouse, pos, model->mapToGlobal(pos));
+        QApplication::sendEvent(model, &ctx);
+        QTRY_VERIFY(menu->isVisible());
+        menu->close();
+        model->grabFramebuffer();
+        const auto initial = model->viewRotation();
+        QVERIFY(initial.isIdentity());
+        QVERIFY(!part->findChild<QAction*>("profilemodelReset"));
+        const QPoint origin(ViewAxes::extent / 2, model->height() - ViewAxes::extent / 2);
+        const auto eye = [model] { return model->viewRotation().conjugated().rotatedVector({0, 0, 1}); };
+        const auto z = [model] { return model->viewRotation().rotatedVector({1, 0, 0}); };
+        QSignalSpy picked(model, &Part3D::surfacePicked);
+        const auto xButton = origin + QPoint(0, -44);
+        QMouseEvent hover(QEvent::MouseMove, xButton, model->mapToGlobal(xButton),
+                          Qt::NoButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(model, &hover);
+        QVERIFY(model->toolTip().contains("YZ"));
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, xButton);
+        QTRY_VERIFY((eye() - QVector3D(0, 1, 0)).length() < 1.e-5f);
+        QVERIFY((z() - QVector3D(1, 0, 0)).length() < 1.e-5f);
+        screenshot(w, "plane-yz");
+        const auto sideView = model->viewRotation();
+        part->findChild<QToolButton*>("profileview2D")->click();
+        QTRY_VERIFY(!model->isVisible());
+        solid->click();
+        QTRY_VERIFY(model->isVisible());
+        QCOMPARE(model->viewRotation(), sideView);
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, origin);
+        QTRY_VERIFY((eye() - QVector3D(0, -1, 0)).length() < 1.e-5f);
+
+        const auto center = model->rect().center();
+        QWheelEvent wheel(center, model->mapToGlobal(center), {}, {0, 120}, Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(model, &wheel);
+        const auto diameter = [model]
+        {
+            const auto frame = model->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+            const int corner = model->axisImage().width();
+            int first = frame.height(), last = -1;
+            for (int y = 0; y < frame.height(); ++y)
+                for (int x = corner; x < frame.width(); x += 2)
+                    if (std::abs(qGray(frame.pixel(x, y)) - qGray(frame.pixel(0, 0))) > 25)
+                    {
+                        first = std::min(first, y);
+                        last = y;
+                        break;
+                    }
+            return last - first + 1;
+        };
+        const int side = diameter();
+        QVERIFY(side > 50);
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, origin + QPoint(39, 0));
+        QTRY_VERIFY((eye() - QVector3D(1, 0, 0)).length() < 1.e-5f);
+        // No perspective enlargement of the near end, and no loss of the wheel zoom.
+        QVERIFY(std::abs(diameter() - side) <= 2);
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, origin);
+        QTRY_VERIFY((eye() - QVector3D(-1, 0, 0)).length() < 1.e-5f);
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, origin + QPoint(39, 0));
+        QTRY_VERIFY((eye() - QVector3D(0, 0, 1)).length() < 1.e-5f);
+        QCOMPARE(picked.size(), 0);
+        const auto surface = model->surfaceAt(center);
+        QVERIFY(!surface.isEmpty());
+        const int shift = std::max(5, std::min(model->width(), model->height()) / 24);
+        const auto drag = [&]
+        {
+            QTest::mousePress(model, Qt::LeftButton, Qt::NoModifier, center);
+            QTest::mouseMove(model, center + QPoint(shift, 0));
+            QTest::mouseRelease(model, Qt::LeftButton, Qt::NoModifier, center + QPoint(shift, 0));
+        };
+        drag();
+        QTRY_VERIFY(std::abs(z().z()) < 1.e-5f);
+        snap->trigger();
+        drag();
+        QVERIFY(std::abs(z().z()) > .01f);
+        QCOMPARE(picked.size(), 0);
+        part->findChild<QAction*>("profilemodelViewXZ")->trigger();
+        QTRY_VERIFY(std::abs(z().z()) < 1.e-5f);
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, center);
+        QCOMPARE(picked.size(), 1);
+        QCOMPARE(picked.front().front().toString(), surface);
+        const auto shifted = center + QPoint(33, -21);
+        QTest::mousePress(model, Qt::MiddleButton, Qt::NoModifier, center);
+        QTest::mouseMove(model, shifted);
+        QTest::mouseRelease(model, Qt::MiddleButton, Qt::NoModifier, shifted);
+        QCOMPARE(picked.size(), 1);
+        QCOMPARE(model->surfaceAt(shifted), surface);
+        QCOMPARE(model->viewRotation(), initial);
+    }
+
+    void interruptViewAlignment()
+    {
+        pf::ui::Part3D model;
+        model.setParameters(pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        model.resize(640, 480);
+        model.show();
+        QTRY_VERIFY(model.isVisible() && model.isValid());
+        model.grabFramebuffer();
+        const auto x = [&] { return model.viewRotation().rotatedVector({0, 1, 0}); };
+        const auto z = [&] { return model.viewRotation().rotatedVector({1, 0, 0}); };
+        model.alignToPlane(Qt::XAxis);
+        // Even a full animation duration without a painted frame must
+        // leave visible intermediate poses when painting resumes.
+        QTest::qSleep(260);
+        model.grabFramebuffer();
+        QVERIFY(x().z() < .15f);
+        QTRY_VERIFY(x().z() > .15f);
+        const auto intermediate = model.viewRotation();
+        model.alignToPlane(Qt::ZAxis);
+        QCOMPARE(model.viewRotation(), intermediate);
+        QTRY_VERIFY((z() - QVector3D(0, 0, 1)).length() < 1.e-5f);
+        model.alignToPlane(Qt::ZAxis, true);
+        QTRY_VERIFY(z().z() < .8f);
+        QVERIFY(z().z() > -.99f);
+        QTRY_VERIFY((z() - QVector3D(0, 0, -1)).length() < 1.e-5f);
+    }
+
+    void profileTechnology3DNavigation()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        QVERIFY(tech);
+        auto* button = tech->findChild<QToolButton*>("processProfileview3D");
+        auto* model = tech->findChild<pf::ui::Part3D*>("profile3D");
+        QVERIFY(button && model);
+        button->click();
+        QTRY_VERIFY(model->isVisible() && model->isValid());
+        auto* yz = tech->findChild<QAction*>("processProfilemodelViewYZ");
+        QVERIFY(yz && button->menu()->actions().contains(yz));
+        yz->trigger();
+        QTRY_VERIFY((model->viewRotation().rotatedVector({0, 1, 0}) - QVector3D(0, 0, 1)).length() < 1.e-5f);
+        model->resetView();
+        const auto initialRotation = model->viewRotation();
+        const auto before = model->grabFramebuffer();
+        QVERIFY(!before.isNull());
+        const auto corner = [model](const QImage& frame)
+        {
+            const auto axes = model->axisImage();
+            const int edge = axes.width();
+            auto result = frame.copy(0, frame.height() - edge, edge, edge);
+            // Zoom may bring the part behind the overlay on a narrow display.
+            // Compare the actual rendered axes without those background pixels.
+            for (int y = 0; y < edge; ++y)
+                for (int x = 0; x < edge; ++x)
+                    if (qAlpha(axes.pixel(x, y)) != 255)
+                        result.setPixel(x, y, qRgb(0, 0, 0));
+            return result;
+        };
+        const auto initialAxes = corner(before);
+        auto edited = w.parameters();
+        auto shape = pf::profileOf(edited);
+        shape.cuts.first().feed += .01;
+        edited.set("turning", shape.json());
+        model->setParameters(edited);
+        QCOMPARE(model->grabFramebuffer(), before);
+        shape.outer.first().diameter.nominal += 8;
+        edited.set("turning", shape.json());
+        model->setParameters(edited);
+        QVERIFY(model->grabFramebuffer() != before);
+        model->setParameters(w.parameters());
+        QCOMPARE(model->grabFramebuffer(), before);
+        const auto center = model->rect().center();
+        const auto wheel = [&](QPoint pixels, QPoint angle) {
+            QWheelEvent input(center, model->mapToGlobal(center), pixels, angle, Qt::NoButton, Qt::NoModifier,
+                              Qt::NoScrollPhase, false);
+            QApplication::sendEvent(model, &input);
+        };
+        wheel({0, 40}, {});
+        const auto zoomed = model->grabFramebuffer();
+        QVERIFY(zoomed != before);
+        QCOMPARE(corner(zoomed), initialAxes);
+        model->resetView();
+        wheel({}, {0, 120});
+        QCOMPARE(model->grabFramebuffer(), zoomed);
+        wheel({40, 0}, {});
+        QCOMPARE(model->grabFramebuffer(), zoomed);
+        model->resetView();
+        QCOMPARE(model->grabFramebuffer(), before);
+        QTest::mousePress(model, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseMove(model, center + QPoint(1, 1));
+        QTest::mouseRelease(model, Qt::LeftButton, Qt::NoModifier, center + QPoint(1, 1));
+        QCOMPARE(model->grabFramebuffer(), before);
+        const auto drag = [&](QPoint start, QList<QPoint> moves) {
+            QTest::mousePress(model, Qt::LeftButton, Qt::NoModifier, start);
+            for (const auto point : moves)
+                QTest::mouseMove(model, point);
+            QTest::mouseRelease(model, Qt::LeftButton, Qt::NoModifier, moves.last());
+        };
+        const int span = std::min(model->width(), model->height());
+        const QPoint sideways(span / 5, 0), upward(0, -span / 3);
+        drag(center, {center + sideways});
+        const auto turned = model->grabFramebuffer();
+        QVERIFY(turned != before);
+        QVERIFY(corner(turned) != initialAxes);
+        const auto whole = w.grab().toImage();
+        const auto panel = whole.copy(QRect(model->mapTo(&w, QPoint()) * w.devicePixelRatioF(), turned.size()));
+        const auto legend = corner(panel);
+        int coloured = 0;
+        for (int y = 0; y < legend.height(); ++y)
+            for (int x = 0; x < legend.width(); ++x)
+                coloured += legend.pixelColor(x, y).saturation() > 60;
+        QVERIFY(coloured > 60);
+        model->setSection(true);
+        QCOMPARE(corner(model->grabFramebuffer()), corner(turned));
+        model->setSection(false);
+        screenshot(w, "turned-axes-3d");
+        model->resetView();
+        drag(center, {center + upward, center + upward + sideways, center + sideways});
+        QCOMPARE(model->grabFramebuffer(), turned);
+        const auto angle = model->viewRotation().scalar();
+        model->resetView();
+        const QPoint edge(12, center.y());
+        drag(edge, {edge + sideways});
+        QVERIFY(std::abs(model->viewRotation().scalar() - angle) < 1.e-5f);
+        model->resetView();
+        drag(center + upward, {center + upward + sideways});
+        QVERIFY(model->grabFramebuffer() != turned);
+        model->resetView();
+        drag(center, {center + upward, center + sideways, center});
+        // The drag should return all model axes to their original directions, within float rounding.
+        // Comparing raw GPU pixels here makes single triangle-edge samples decide camera equivalence.
+        for (const QVector3D axis : {QVector3D(1, 0, 0), QVector3D(0, 1, 0), QVector3D(0, 0, 1)})
+        {
+            const auto displacement = (model->viewRotation().rotatedVector(axis) - initialRotation.rotatedVector(axis)).length();
+            QVERIFY2(displacement < 1.e-6f, qPrintable(QString("Axis displacement %1").arg(displacement)));
+        }
+        drag(center, {center + sideways});
+        auto* flat = tech->findChild<QToolButton*>("processProfileview2D");
+        QVERIFY(flat && flat->isVisible());
+        QTest::mouseClick(flat, Qt::LeftButton);
+        QTRY_VERIFY(!model->isVisible() && flat->isChecked() && !button->isChecked());
+        QTest::mouseClick(button, Qt::LeftButton);
+        QTRY_VERIFY(model->isVisible() && model->isValid() && !flat->isChecked() && button->isChecked());
+        model->resetView();
+        QCOMPARE(model->grabFramebuffer(), before);
+    }
+    void accentMenuUpdatesOpenDrawing()
+    {
+        QSettings settings;
+        const auto previousAccent = settings.value("appearance/accent");
+        const auto previousTheme = settings.value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&]
+        {
+            if (previousAccent.isValid())
+                settings.setValue("appearance/accent", previousAccent);
+            else
+                settings.remove("appearance/accent");
+            pf::ui::applyTheme(previousTheme);
+        });
+        settings.remove("appearance/accent");
+        pf::ui::applyTheme("light");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        auto* menu = w.findChild<QMenu*>("accentMenu");
+        QVERIFY(menu);
+        QCOMPARE(menu->actions().size(), 2);
+        QCOMPARE(menu->actions().front()->text(), QString("Синий"));
+        auto* button = w.part->findChild<QToolButton*>("view2D");
+        QVERIFY(button && button->isVisible());
+        for (const bool dark : {false, true})
+        {
+            pf::ui::applyTheme(dark ? "dark" : "light");
+            for (const int index : {0, 1})
+            {
+                menu->popup(w.mapToGlobal(QPoint(50, 50)));
+                QTRY_VERIFY(menu->isVisible());
+                const auto image = menu->grab().toImage();
+                if (!output.isEmpty() && index == 1)
+                    screenshot(*menu, dark ? "accent-menu-dark" : "accent-menu-light");
+                for (int i = 0; i < 2; ++i)
+                {
+                    auto* action = menu->actions()[i];
+                    const auto row = menu->actionGeometry(action);
+                    const auto sample = QPointF(row.right() - 13, QRectF(row).center().y()) * image.devicePixelRatio();
+                    QCOMPARE(image.pixelColor(sample.toPoint()), pf::ui::accentSwatch(i ? pf::ui::Accent::Orange : pf::ui::Accent::Navi, dark));
+                }
+                QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(menu->actions()[index]).center());
+                const auto expected = index ? (dark ? QColor("#f78166") : QColor("#b95039"))
+                                            : (dark ? QColor("#6fa7e6") : QColor("#0063de"));
+                QCOMPARE(pf::ui::accentColor(), expected);
+                QCOMPARE(pf::ui::inactiveStripeColor(), dark ? QColor("#aaaaaa") : QColor("#cccccc"));
+                QCOMPARE(menu->actions()[index]->isChecked(), true);
+                QCOMPARE(menu->actions()[1 - index]->isChecked(), false);
+                QCOMPARE(settings.value("appearance/accent").toString(), index ? "orange" : "navi");
+                QVERIFY(markedPixelsIn(button->grab().toImage(), button->rect()) > 0);
+            }
+        }
     }
     void themeAnd3D()
     {
@@ -929,21 +8448,19 @@ class UiTests final : public QObject
         QVERIFY(w.part->model->isValid());
         QVERIFY(!w.part->model->grabFramebuffer().isNull());
         screenshot(w, "06-part-3d-dark");
-        w.findChild<QCheckBox*>("modelSection")->setChecked(true);
+        w.findChild<QAction*>("modelSection")->setChecked(true);
         QTest::qWait(200);
         screenshot(w, "07-part-3d-section-dark");
-        w.selectPage(1);
+        w.selectMachiningSection(1);
         w.process->setupChoice->setCurrentIndex(1);
         QTest::qWait(80);
         screenshot(w, "08-second-fixture-dark");
-        w.selectPage(2);
+        w.selectPage(1);
         QTest::qWait(80);
         QVERIFY(w.inspection->trajectory->isVisible());
         QVERIFY(w.inspection->trajectory->height() >= 180);
         QVERIFY(w.inspection->code->height() >= 220);
-        auto bottom = w.inspection->code->parentWidget();
-        auto split = qobject_cast<QSplitter*>(w.inspection->table->parentWidget());
-        QVERIFY(bottom->y() - w.inspection->table->geometry().bottom() <= split->handleWidth() + 2);
+        QCOMPARE(w.inspection->manager->height(), w.inspection->code->parentWidget()->height());
         const auto canvas = w.inspection->trajectory;
         QVERIFY2(canvas->parentWidget()->rect().contains(canvas->geometry()),
                  qPrintable(QString("Trajectory canvas %1,%2 %3x%4 exceeds its panel %5x%6")
@@ -988,22 +8505,19 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         w.editValue("gripLength", "30");
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
-        w.process->sections->setCurrentRow(pf::ui::ProcessView::Preparation);
+        w.selectMachiningSection(1);
         w.process->setupChoice->setCurrentIndex(1);
         QVERIFY(!w.findChild<pf::ui::ParameterRow*>("row_gripLength"));
+        const auto hint = w.process->setupChoice->button(1)->toolTip();
+        QVERIFY(hint.contains("117,5 мм") && hint.contains("115,5 мм"));
+        QVERIFY(!w.process->findChild<QLabel*>("secondStock"));
         auto facts = w.findChild<QListWidget*>("secondFixtureFacts");
         QVERIFY(facts->isVisible());
         QCOMPARE(facts->count(), 3);
-        QVERIFY(facts->item(0)->text().contains("Захват за Ø100"));
-        w.process->sections->setFocus();
-        QTest::keyClick(w.process->sections, Qt::Key_Right);
-        QCOMPARE(QApplication::focusWidget(), w.findChild<pf::ui::NumericEdit*>("parameter_trimAllowance"));
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), facts);
+        QCOMPARE(facts->item(0)->text(), QString("Захват за Ø100 × 25 мм"));
+        QVERIFY(facts->item(0)->toolTip().contains("14,2…39,2 мм"));
+        QTest::mouseClick(facts->viewport(), Qt::LeftButton, Qt::NoModifier, facts->visualItemRect(facts->item(0)).center());
         QCOMPARE(w.process->diagram->highlightedField(), QString("gripLength"));
-        QTest::keyClick(facts, Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), w.process->sections);
         screenshot(w, "10-second-fixture-context");
     }
     void dragCancellation()
@@ -1021,6 +8535,61 @@ class UiTests final : public QObject
         QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, start - QPoint(25, 0));
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.parameters(), original);
+        bool scaleReduced = false;
+        for (const auto size : {w.minimumSize(), w.size()})
+            for (const bool diameter : {false, true})
+            {
+                w.resize(size);
+                QApplication::processEvents();
+                const auto key = diameter ? QStringLiteral("flangeDiameter") : QStringLiteral("length");
+                const auto pos = canvas->edgePoint(key, -1).toPoint();
+                const QPoint delta = diameter ? QPoint(0, canvas->height()) : QPoint(-canvas->width(), 0);
+                const auto unit = [&] { return QLineF(canvas->projectPoint(0, 0), canvas->projectPoint(1, 0)).length(); };
+                const auto oldScale = unit();
+                const auto datum = canvas->projectPoint(0, 0);
+                QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, pos);
+                QTest::mouseMove(canvas, pos + delta);
+                QVERIFY(w.parameters().n(key) > original.n(key));
+                canvas->repaint();
+                QCOMPARE(unit(), oldScale);
+                QCOMPARE(canvas->projectPoint(0, 0), datum);
+                const auto edge = canvas->edgePoint(key, -1);
+                const auto travel = diameter ? edge.y() - pos.y() : pos.x() - edge.x();
+                const double change = w.parameters().n(key) - original.n(key);
+                QVERIFY(std::abs(travel - change * oldScale / (diameter ? 2 : 1)) <= .51);
+                QTest::mouseMove(canvas, pos);
+                QCOMPARE(w.parameters().n(key), original.n(key));
+                QCOMPARE(unit(), oldScale);
+                QTest::mouseMove(canvas, pos + delta);
+                QTest::keyClick(canvas, Qt::Key_Escape);
+                QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, pos + delta);
+                QTRY_VERIFY(w.isReady());
+                QCOMPARE(w.parameters(), original);
+                QCOMPARE(unit(), oldScale);
+                QCOMPARE(canvas->projectPoint(0, 0), datum);
+                QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, pos);
+                QTest::mouseMove(canvas, pos + delta);
+                QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, pos + delta);
+                canvas->repaint();
+                const double afterRelease = unit();
+                for (const auto& dimension : pf::dimensions())
+                    QVERIFY(QRectF(canvas->rect()).contains(canvas->dimensionBounds(dimension.nominal)));
+                canvas->resetView();
+                const double fitted = unit();
+                // The fresh fit uses a discrete bisection. A usable existing scale is
+                // kept on release, so compare projected edges within one physical pixel.
+                const auto extent = std::max(w.parameters().n("length"), w.parameters().n("flangeDiameter"));
+                QVERIFY(afterRelease <= oldScale + 1.e-9);
+                QVERIFY2(std::abs(afterRelease - std::min(oldScale, fitted)) * extent * canvas->devicePixelRatioF() < 1.,
+                         qPrintable(QString("%1 %2×%3, old %4, released %5, fitted %6")
+                             .arg(key).arg(size.width()).arg(size.height()).arg(oldScale,0,'g',12)
+                             .arg(afterRelease,0,'g',12).arg(fitted,0,'g',12)));
+                scaleReduced |= afterRelease < oldScale - .00001;
+                w.setParameters(original);
+                canvas->resetView();
+                QTRY_VERIFY(w.isReady());
+            }
+        QVERIFY(scaleReduced);
     }
     void directInputAndPopup()
     {
@@ -1030,7 +8599,7 @@ class UiTests final : public QObject
         auto input = nominalEditor(w);
         w.pageButtons[0]->setFocus();
         QTest::mousePress(input, Qt::LeftButton);
-        QVERIFY(!input->hasSelectedText()); // replacement is armed without visible selection
+        QCOMPARE(input->selectedText(), input->text());
         QTest::mouseRelease(input, Qt::LeftButton);
         QTest::keyClicks(input, "110");
         QCOMPARE(input->text(), QString("110"));
@@ -1038,19 +8607,19 @@ class UiTests final : public QObject
         QVERIFY(!input->hasSelectedText());
         QTRY_VERIFY(w.isReady());
         w.part->openDimension("boreDiameter");
-        QVERIFY(w.part->dimensionPane);
-        auto upper = w.part->dimensionPane->upper;
-        upper->setFocus();
+        QVERIFY(w.part->dimensionPane());
+        auto upper = w.part->dimensionPane()->upper;
+        w.part->dimensionPane()->focusField(upper);
         upper->selectAll();
         QTest::keyClicks(upper, "0,");
         QVERIFY(!w.isReady());
-        QTest::mouseClick(w.part->rows[0]->dimensionValue, Qt::LeftButton);
-        QVERIFY(w.part->dimensionPane);
-        QCOMPARE(QApplication::focusWidget(), w.part->dimensionPane->nominal);
-        QCOMPARE(w.part->dimensionPane->nominal->text(), QString("110"));
-        QVERIFY(!w.part->dimensionPane->nominal->hasSelectedText());
+        QTest::mouseClick(w.part->rows()[0]->dimensionValue, Qt::LeftButton);
+        QVERIFY(w.part->dimensionPane());
+        QCOMPARE(QApplication::focusWidget(), w.part->dimensionPane()->nominal);
+        QCOMPARE(w.part->dimensionPane()->nominal->text(), QString("110"));
+        QCOMPARE(w.part->dimensionPane()->nominal->selectedText(), QString("110"));
         w.part->openDimension("boreDiameter");
-        QCOMPARE(w.part->dimensionPane->upper->text(), QString("0,"));
+        QCOMPARE(w.part->dimensionPane()->upper->text(), QString("0,"));
         w.part->closeDimension();
         // An unfinished tolerance must survive an attempted drag and Escape elsewhere.
         auto canvas = w.part->canvas;
@@ -1062,13 +8631,13 @@ class UiTests final : public QObject
         QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, p - QPoint(30, 0));
         QCOMPARE(w.parameters(), old);
         w.part->openDimension("boreDiameter");
-        QCOMPARE(w.part->dimensionPane->upper->text(), QString("0,"));
+        QCOMPARE(w.part->dimensionPane()->upper->text(), QString("0,"));
     }
     void edgeDraggingAndFixedOrigin()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
-        auto collapse = w.findChild<QToolButton*>("collapseParameters");
+        auto collapse = w.findChild<QToolButton*>("sidebarToggle");
         QVERIFY(collapse);
         QTest::mouseClick(collapse, Qt::LeftButton);
         QTest::mouseClick(w.process->resetStock, Qt::LeftButton);
@@ -1096,19 +8665,27 @@ class UiTests final : public QObject
                 QTest::mousePress(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, canvas->mapTo(&w, start));
                 QTest::mouseMove(w.windowHandle(), canvas->mapTo(&w, start + delta));
                 const double change =
-                    (horizontal ? -delta.x() * (QString(key) == "length" ? 2 : 1) : -2 * side * delta.y()) / unit;
+                    (horizontal ? -delta.x() : -2 * side * delta.y()) / unit;
                 QTRY_COMPARE(w.parameters().n(key), defaults.n(key) + std::round(change));
-                QCOMPARE(canvas->projectPoint(0, 0).y(), origin.y());
-                QVERIFY(std::abs(canvas->projectPoint(-w.parameters().n("length") / 2, 0).x() - canvas->width() / 2.) <
-                        .01);
-                QCOMPARE(QLineF(canvas->projectPoint(0, 0), canvas->projectPoint(1, 0)).length(), unit);
-                QTest::mouseMove(w.windowHandle(), canvas->mapTo(&w, start + delta * 2));
-                QTRY_COMPARE(w.parameters().n(key), defaults.n(key) + std::round(change * 2));
+                QCOMPARE(canvas->projectPoint(0, 0), origin);
+                QCOMPARE(QLineF(origin, canvas->projectPoint(1, 0)).length(), unit);
+                const auto edge = canvas->edgePoint(key, side);
+                const auto cursor = start + delta;
+                QVERIFY(std::abs(horizontal ? edge.x() - cursor.x() : edge.y() - cursor.y()) <= unit / 2 + .51);
+                if (side > 0)
+                {
+                    QTest::mouseMove(w.windowHandle(), canvas->mapTo(&w, start + delta * 2));
+                    QTRY_COMPARE(w.parameters().n(key), defaults.n(key) + std::round(change * 2));
+                }
                 QTest::mouseRelease(w.windowHandle(), Qt::LeftButton, Qt::NoModifier,
                                     canvas->mapTo(&w, start + delta * 2));
                 QTRY_VERIFY(w.isReady());
-                QVERIFY(std::abs(canvas->projectPoint(-w.parameters().n("length") / 2, 0).x() - canvas->width() / 2.) <
-                        .01);
+                QCOMPARE(w.parameters().n(key), defaults.n(key) + std::round(change * 2));
+                if (horizontal)
+                {
+                    QCOMPARE(canvas->projectPoint(0, 0), origin);
+                    QVERIFY(std::abs(canvas->edgePoint(key, side).x() - (start.x() + 2 * delta.x())) <= unit / 2 + .51);
+                }
                 w.editValue(key, pf::number(defaults.n(key) + direction * 3));
                 QTRY_VERIFY(w.isReady());
                 QVERIFY(std::abs(canvas->projectPoint(-w.parameters().n("length") / 2, 0).x() - canvas->width() / 2.) <
@@ -1130,25 +8707,23 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
-        for (int section = 0; section < w.process->sections->count(); ++section)
+        w.selectMachiningSection(1);
+        for (int section = 0; section <= pf::ui::ProcessView::Regimes; ++section)
         {
-            w.process->sections->setCurrentRow(section);
+            w.selectMachiningSection(section + 1);
             for (int index : {0, 1})
             {
-                chooseFromList(w.process->setupChoice, index);
+                QTest::mouseClick(w.process->setupChoice->button(index), Qt::LeftButton);
                 QCOMPARE(w.process->setupChoice->currentIndex(), index);
-                QCOMPARE(w.inspection->setups->currentIndex(), index);
+                QCOMPARE(w.inspection->setupIndex(), index);
             }
         }
         w.process->focusField("depthInside");
         QCOMPARE(w.process->setupChoice->currentIndex(), 0);
         QVERIFY(w.findChild<pf::ui::NumericEdit*>("parameter_depthInside")->hasFocus());
-        w.selectPage(2);
+        w.selectPage(1);
         QApplication::processEvents();
-        auto table = w.inspection->table;
-        table->selectionModel()->select(w.inspection->transitions->index(2, 0),
-                                        QItemSelectionModel::Select | QItemSelectionModel::Rows);
+        clickBranch(w.inspection, 0, 2);
         auto selected = w.inspection->selectedTransitions();
         auto canvas = w.inspection->trajectory;
         canvas->repaint();
@@ -1169,8 +8744,8 @@ class UiTests final : public QObject
         QApplication::sendEvent(canvas, &wheel);
         QVERIFY(QLineF(before, canvas->projectPoint(-30, 10)).length() < .001);
         origin = canvas->projectPoint(0, 0) - QPointF(canvas->width() / 2., canvas->height() / 2.);
-        chooseFromList(w.inspection->setups, 1);
-        chooseFromList(w.inspection->setups, 0);
+        w.inspection->setSetup(1);
+        w.inspection->setSetup(0);
         QCOMPARE(w.inspection->selectedTransitions(), selected);
         QCOMPARE(canvas->projectPoint(0, 0) - QPointF(canvas->width() / 2., canvas->height() / 2.), origin);
         for (int index : {1, 0})
@@ -1188,15 +8763,14 @@ class UiTests final : public QObject
             QVERIFY(showActive(w));
             w.setController(controller);
             QTRY_VERIFY(w.isReady());
-            w.selectPage(2);
+            w.selectPage(1);
             QApplication::processEvents();
             auto canvas = w.inspection->trajectory;
             const auto length = w.currentProject()->calculations.targetLength;
             const auto contour = pf::axisContour(w.parameters(), true);
-            QCOMPARE(w.inspection->setups->itemText(0), QString("010"));
-            QCOMPARE(w.inspection->setups->itemText(1), QString("020"));
-            QCOMPARE(w.process->setupChoice->itemText(0), QString("010"));
-            QCOMPARE(w.process->setupChoice->itemText(1), QString("020"));
+            QCOMPARE(w.inspection->setupIds(), (QStringList{"010", "020"}));
+            QVERIFY(w.process->setupChoice->button(0)->text().startsWith("010"));
+            QVERIFY(w.process->setupChoice->button(1)->text().startsWith("020"));
             for (int gesture = 0; gesture < 2; ++gesture)
             {
                 canvas->repaint();
@@ -1211,27 +8785,2576 @@ class UiTests final : public QObject
                                       Qt::NoModifier, Qt::NoScrollPhase, false);
                     QApplication::sendEvent(canvas, &wheel);
                 }
+                const auto centerX = canvas->mapTo(&w, canvas->projectPoint(-length / 2, 0)).x();
                 QVector<QPointF> points;
                 for (auto point : contour)
-                    points.append(canvas->projectPoint(point.x(), point.y()));
-                const auto position = canvas->mapTo(&w, QPoint());
-                const auto size = canvas->size();
+                    points.append(canvas->mapTo(&w, canvas->projectPoint(point.x(), point.y())));
                 screenshot(w, QString("nc-stable-010-%1-%2").arg(controller).arg(gesture));
-                chooseFromList(w.inspection->setups, 1);
+                w.inspection->setSetup(1);
                 QApplication::processEvents();
                 canvas->repaint();
-                QCOMPARE(canvas->mapTo(&w, QPoint()), position);
-                QCOMPARE(canvas->size(), size);
                 for (int i = 0; i < contour.size(); ++i)
-                    QVERIFY(QLineF(canvas->projectPoint(-length - contour[i].x(), contour[i].y()), points[i]).length() <
-                            .001);
+                {
+                    const auto current = canvas->mapTo(&w, canvas->projectPoint(-length - contour[i].x(), contour[i].y()));
+                    QVERIFY(std::abs(current.x() + points[i].x() - 2 * centerX) < .001);
+                    QCOMPARE(current.y(), points[i].y());
+                }
                 screenshot(w, QString("nc-stable-020-%1-%2").arg(controller).arg(gesture));
-                chooseFromList(w.inspection->setups, 0);
+                w.inspection->setSetup(0);
                 QApplication::processEvents();
                 for (int i = 0; i < contour.size(); ++i)
-                    QVERIFY(QLineF(canvas->projectPoint(contour[i].x(), contour[i].y()), points[i]).length() < .001);
+                    QVERIFY(QLineF(canvas->mapTo(&w, canvas->projectPoint(contour[i].x(), contour[i].y())),
+                                   points[i]).length() < .001);
+            }
+            const auto middle = [&] { return canvas->projectPoint(-length / 2, w.parameters().n("stockDiameter") / 4); };
+            const auto scale = [&] { return QLineF(canvas->projectPoint(0, 0), canvas->projectPoint(1, 0)).length(); };
+            const auto zoom = scale();
+            QVERIFY(canvas->rect().contains(middle().toPoint()));
+            w.showMaximized();
+            QTRY_VERIFY(w.isMaximized() && canvas->rect().contains(middle().toPoint()));
+            QVERIFY(std::abs(scale() - zoom) < .001);
+            w.showNormal();
+            QTRY_VERIFY(!w.isMaximized() && canvas->rect().contains(middle().toPoint()));
+            QVERIFY(std::abs(scale() - zoom) < .001);
+        }
+    }
+    void drawingAxesAndOrigin()
+    {
+        testDrawingAxesAndOrigin();
+    }
+    void previewShouldersAndUndoDimensions()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        w.resize(1430, 900);
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        showDimensions(w);
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* panel = part->dimensionPanel();
+        auto* section = part->findChild<pf::ui::ProfileSection*>();
+        QTRY_VERIFY(section && section->isVisible() && panel->isVisible() && w.isReady());
+        const auto baseline = pf::profileOf(w.parameters());
+        const auto first = baseline.outer.first().id, last = baseline.outer.last().id, bore = baseline.inner.last().id;
+        const auto gesture = [&](QEvent::Type type, QPointF pos)
+        {
+            QMouseEvent event(type, pos, section->mapToGlobal(pos),
+                              type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton,
+                              type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton, Qt::NoModifier);
+            QApplication::sendEvent(section, &event);
+            section->grab();
+        };
+        const auto extent = [&](const QString& id, double z1, double z2)
+        {
+            const auto line = section->dimensionLine(id, false);
+            QVERIFY(!line.isNull());
+            const double a = section->projectPoint(z1, 0).x(), b = section->projectPoint(z2, 0).x();
+            QVERIFY(std::abs(std::min(line.x1(), line.x2()) - std::min(a, b)) < .1);
+            QVERIFY(std::abs(std::max(line.x1(), line.x2()) - std::max(a, b)) < .1);
+            const auto* row = panel->row(id == "total" ? id : id + "/length");
+            QVERIFY(row);
+            QCOMPARE(row->dimensionValue->text(), pf::localized(std::abs(z2 - z1)));
+        };
+        const auto datum = section->projectPoint(0, 0);
+        gesture(QEvent::MouseButtonPress, section->projectPoint(-116, 48));
+        gesture(QEvent::MouseMove, section->projectPoint(-155, 48));
+        QVERIFY(section->movingEdge());
+        extent("total", 0, -155);
+        extent(first, 0, -104);
+        extent(last, -104, -155);
+        extent(bore, -88, -155);
+        QCOMPARE(section->projectPoint(0, 0), datum);
+        QTest::keyClick(section, Qt::Key_Escape);
+        gesture(QEvent::MouseButtonRelease, section->projectPoint(-155, 48));
+        extent("total", 0, -116);
+        extent(bore, -88, -116);
+        gesture(QEvent::MouseButtonPress, section->projectPoint(-104, 55));
+        gesture(QEvent::MouseMove, section->projectPoint(-82, 55));
+        extent("total", 0, -116);
+        extent(first, 0, -82);
+        extent(last, -82, -116);
+        extent(bore, -88, -116);
+        gesture(QEvent::MouseButtonRelease, section->projectPoint(-82, 55));
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().length.nominal, 82.);
+        auto* pane = profileEditor(w, first + "/diameter");
+        QVERIFY(pane);
+        pane->nominal->selectAll();
+        QTest::keyClicks(pane->nominal, "100.5");
+        QTest::keyClick(pane->nominal, Qt::Key_Return);
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().diameter.nominal, 100.5);
+        w.selectMachiningSection(3);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        tech->selectCut(first);
+        auto* feed = tech->findChild<QDoubleSpinBox*>("profileFeed");
+        QTRY_VERIFY(feed && feed->isVisible());
+        const auto beforeFeed = w.parameters();
+        feed->setFocus();
+        feed->selectAll();
+        QTest::keyClicks(feed, "0.217");
+        QTest::keyClick(feed, Qt::Key_Return);
+        QCOMPARE(feed->value(), .217);
+        const auto afterFeed = w.parameters();
+        QVERIFY(beforeFeed != afterFeed);
+        const auto shortcut = [&](Qt::Key key, Qt::KeyboardModifiers keys = Qt::ControlModifier)
+        {
+            QTest::keyClick(w.windowHandle(), key, keys);
+            QApplication::processEvents();
+        };
+        shortcut(Qt::Key_Z);
+        QCOMPARE(w.parameters(), beforeFeed);
+        QCOMPARE(feed->value(), .2);
+        showDimensions(w);
+        shortcut(Qt::Key_Z);
+        const auto typed = pf::profileOf(w.parameters());
+        QCOMPARE(typed.outer.first().diameter.nominal, 100.);
+        QCOMPARE(typed.outer.first().length.nominal, 82.);
+        shortcut(Qt::Key_Z);
+        const auto restored = pf::profileOf(w.parameters());
+        QCOMPARE(restored.outer.first().length.nominal, 104.);
+        QCOMPARE(restored.outer.last().length.nominal, 12.);
+        QCOMPARE(restored.inner.last().length.nominal, 28.);
+        QCOMPARE(restored.cuts.size(), baseline.cuts.size());
+        shortcut(Qt::Key_Y);
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().length.nominal, 82.);
+        shortcut(Qt::Key_Z, Qt::ControlModifier | Qt::ShiftModifier);
+        QCOMPARE(pf::profileOf(w.parameters()).outer.first().diameter.nominal, 100.5);
+        shortcut(Qt::Key_Y);
+        QCOMPARE(w.parameters(), afterFeed);
+        w.setParameters(pf::importStep(root.filePath("Модели/Трёхступенчатый вал.step")), false);
+        const auto shaft = w.parameters();
+        shortcut(Qt::Key_Z);
+        QCOMPARE(w.parameters(), shaft);
+    }
+    void profileDragAnchorsEdgeThenFits_data()
+    {
+        QTest::addColumn<QSize>("size");
+        QTest::addColumn<bool>("diameter");
+        QTest::addColumn<bool>("left");
+        for (const QSize size : {QSize(540, 390), QSize(1016, 690)})
+            for (const bool diameter : {false, true})
+                for (const bool left : {false, true})
+                    QTest::newRow(qPrintable(QString("%1-%2-%3").arg(size.width()).arg(diameter ? "diameter" : "length")
+                                                 .arg(left ? "left" : "right"))) << size << diameter << left;
+    }
+    void profileDragAnchorsEdgeThenFits()
+    {
+        QFETCH(QSize, size);
+        QFETCH(bool, diameter);
+        QFETCH(bool, left);
+        pf::TurningProfile profile;
+        profile.outer = {{"od1", {82.}, {26.}}, {"od2", {94.}, {13.}},
+                         {"od3", {78.}, {23.}}, {"od4", {68.}, {20.}}};
+        profile.inner = {{"id1", {66.}, {16.}}, {"id2", {52.}, {46.}}, {"id3", {58.}, {20.}}};
+        profile.firstEndLeft = left;
+        pf::ui::ProfileSection section;
+        section.resize(size);
+        section.showProfile(profile);
+        const auto before = section.grab().toImage();
+        const auto axes = QRect(5, size.height() - 92, 83, 84);
+        const auto corner = [&](const QImage& image)
+        {
+            return image.copy(QRectF(axes.topLeft() * image.devicePixelRatio(),
+                                     axes.size() * image.devicePixelRatio()).toAlignedRect());
+        };
+        const auto checkFitted = [&]
+        {
+            const auto preview = section.grab().toImage();
+            QCOMPARE(corner(preview), corner(before));
+            const QRectF sheet(section.rect());
+            for (const auto* chain : {&profile.outer, &profile.inner})
+                for (const auto& land : *chain)
+                    for (bool dia : {false, true})
+                        if (dia || !profile.derivedBoreLength(land.id))
+                        {
+                            if (!sheet.contains(section.dimensionBounds(land.id, dia)))
+                            {
+                                section.setSelection({land.id}, land.id, dia);
+                                section.grab();
+                            }
+                            QVERIFY(sheet.contains(section.dimensionBounds(land.id, dia)));
+                        }
+            section.setSelection({}, "total", false);
+            section.grab();
+            QVERIFY(sheet.contains(section.dimensionBounds("total", false)));
+        };
+        const auto from = diameter ? section.projectPoint(-29, 47) : section.projectPoint(-82, -31.5);
+        const QPointF delta = diameter ? QPointF(0, -size.height()) : QPointF(-size.width(), 0);
+        auto send = [&](QEvent::Type type, QPointF pos)
+        {
+            const auto button = type == QEvent::MouseMove ? Qt::NoButton : Qt::LeftButton;
+            QMouseEvent event(type, pos, section.mapToGlobal(pos), button,
+                              type == QEvent::MouseButtonRelease ? Qt::NoButton : Qt::LeftButton,
+                              Qt::NoModifier);
+            QApplication::sendEvent(&section, &event);
+        };
+        const auto datum = section.projectPoint(0, 0);
+        const auto unit = QLineF(datum, section.projectPoint(1, 0)).length();
+        const auto checkEdge = [&](QPointF at)
+        {
+            section.grab();
+            const auto line = section.dimensionLine(diameter ? "od2" : "od4", diameter);
+            QVERIFY(!line.isNull());
+            const double error = diameter ? line.y1() - at.y() : line.x2() - at.x();
+            QVERIFY(std::abs(error) <= (diameter ? unit / 4 : unit / 2) + .01);
+            QCOMPARE(section.projectPoint(0, 0), datum);
+            QCOMPARE(QLineF(datum, section.projectPoint(1, 0)).length(), unit);
+        };
+        QSignalSpy commit(&section, &pf::ui::ProfileSection::sizeCommitted);
+        send(QEvent::MouseButtonPress, from);
+        const auto neighbouringLabel = section.dimensionBounds("id1", true);
+        send(QEvent::MouseMove, from + delta);
+        checkEdge(from + delta);
+        QCOMPARE(section.dimensionBounds("id1", true), neighbouringLabel);
+        send(QEvent::MouseMove, from);
+        QCOMPARE(section.grab().toImage(), before);
+        send(QEvent::MouseMove, from + delta);
+        QTest::keyClick(&section, Qt::Key_Escape);
+        send(QEvent::MouseButtonRelease, from + delta);
+        QCOMPARE(commit.size(), 0);
+        QCOMPARE(section.grab().toImage(), before);
+        send(QEvent::MouseButtonPress, from);
+        send(QEvent::MouseMove, from + delta);
+        QEvent deactivate(QEvent::WindowDeactivate);
+        QApplication::sendEvent(&section, &deactivate);
+        send(QEvent::MouseButtonRelease, from + delta);
+        QCOMPARE(commit.size(), 0);
+        QCOMPARE(section.grab().toImage(), before);
+        send(QEvent::MouseButtonPress, from);
+        const auto inset = diameter ? QPointF(0, 5) : QPointF(5, 0);
+        send(QEvent::MouseMove, from + inset);
+        checkEdge(from + inset);
+        send(QEvent::MouseButtonRelease, from + inset);
+        QCOMPARE(commit.size(), 1);
+        checkEdge(from + inset);
+        commit.clear();
+        section.showProfile(profile);
+        section.resetFit();
+        QCOMPARE(section.grab().toImage(), before);
+        send(QEvent::MouseButtonPress, from);
+        send(QEvent::MouseMove, from + delta * .5);
+        checkEdge(from + delta * .5);
+        send(QEvent::MouseButtonRelease, from + delta);
+        QCOMPARE(commit.size(), 1);
+        const auto value = commit.takeFirst();
+        QCOMPARE(value[0].toString(), diameter ? "od2" : "od4");
+        QCOMPARE(value[2].toDouble(), diameter ? 94 + std::round(-2 * delta.y() / unit)
+                                               : 20 + std::round(std::abs(delta.x()) / unit));
+        checkFitted();
+        QVERIFY(QLineF(section.projectPoint(0, 0), section.projectPoint(1, 0)).length() < unit);
+    }
+    void physicalEndAcrossCardsTrajectoryAndProgram_data()
+    {
+        QTest::addColumn<bool>("adapter");
+        QTest::addColumn<QString>("controller");
+        for (const bool adapter : {false, true})
+            for (const auto& controller : {QString("sinumerik840dsl"), QString("axioma")})
+                QTest::newRow(qPrintable((adapter ? "adapter82-" : "sleeve89-") + controller)) << adapter << controller;
+    }
+
+    void physicalEndAcrossCardsTrajectoryAndProgram()
+    {
+        QFETCH(bool, adapter);
+        QFETCH(QString, controller);
+        auto p = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto profile = pf::profileOf(p);
+        if (adapter)
+        {
+            profile.outer = {{"od1", {82.}, {26.}}, {"od2", {94.}, {13.}}, {"od3", {78.}, {23.}}, {"od4", {66.}, {20.}}};
+            profile.inner = {{"id1", {66.}, {16.}}, {"id2", {52.}, {46.}}, {"id3", {42.}, {20.}}};
+            pf::proposeRoute(profile, p);
+            // Select a bar that can retract inside the adapter's initial Ø40 opening.
+            for (auto& tool : profile.tools)
+                if (tool.internal)
+                {
+                    tool.name = "Оправка для входа от Ø32";
+                    tool.minBore = 32.;
+                }
+        }
+        else
+        {
+            profile.outer[0].length.nominal = 32.;
+            profile.outer[1].length.nominal = 57.;
+        }
+        profile.resolveSizes();
+        profile.leftFaceName = "Торец А";
+        profile.rightFaceName = "Торец Б";
+        p.set("controller", controller);
+        p.set("autoStock", true);
+        QCOMPARE(profile.total(), adapter ? 82. : 89.);
+        const auto rightDiameter = profile.outer.first().diameter.nominal;
+        const auto leftDiameter = profile.outer.last().diameter.nominal;
+        for (const bool firstLeft : {false, true})
+        {
+            if (firstLeft)
+                profile.changeFirstEnd(p);
+            p.set("turning", profile.json());
+            const auto generation = pf::generate(p);
+            if (adapter && firstLeft)
+            {
+                QVERIFY(!generation.project);
+                QVERIFY(std::any_of(generation.errors.cbegin(), generation.errors.cend(),
+                    [](const auto& e) { return e.field == "firstSetupDatum"; }));
+                continue;
+            }
+            QVERIFY2(generation.ok(), generation.errors.isEmpty() ? "No project" : qPrintable(generation.errors.first().message));
+            const auto& project = *generation.project;
+            const auto cards = pf::cardDocument(project);
+            QTemporaryDir directory;
+            QVERIFY(directory.isValid());
+            const auto files = pf::exportProject(project, directory.path());
+            QCOMPARE(files.size(), 4);
+            QStringList wordCards;
+            for (const auto& cardName : {QString("Маршрутная карта.docx"), QString("Операционная карта.docx")})
+            {
+                const auto cardPath = QFileInfo(files.first()).dir().filePath(cardName);
+                QVERIFY(files.contains(cardPath));
+                QFile file(cardPath);
+                QVERIFY(file.open(QIODevice::ReadOnly));
+                QXmlStreamReader xml(wordXml(file.readAll()));
+                QStringList text;
+                while (!xml.atEnd())
+                    if (xml.readNext() == QXmlStreamReader::StartElement && xml.name() == u"t")
+                    {
+                        const auto run = xml.readElementText().trimmed();
+                        // The form numbers every physical line, including word-wrapped continuations.
+                        static const QRegularExpression formLine(QStringLiteral("^[А-Я]?\\d{1,2}$"));
+                        if (!formLine.match(run).hasMatch())
+                            text.append(run);
+                    }
+                QVERIFY2(!xml.hasError(), qPrintable(xml.errorString()));
+                wordCards.append(text.join(' ').simplified());
+            }
+            QCOMPARE(project.programs.size(), 2);
+            for (const auto& program : project.programs)
+            {
+                const bool flipped = program.setupId == "020";
+                QCOMPARE(program.setup.flipped, flipped);
+                const bool left = firstLeft != flipped;
+                const QString name = left ? "Торец А" : "Торец Б";
+                const double diameter = left ? leftDiameter : rightDiameter;
+                const QString physical = (left ? QString("левый") : QString("правый")) +
+                                          " торец чертежа Ø" + pf::localized(diameter);
+                for (const auto& key : {"mk/" + program.setupId, "ok/setup/" + program.setupId})
+                {
+                    const auto row = std::find_if(cards.rows.cbegin(), cards.rows.cend(),
+                                                  [&](const auto& r) { return r.key == key; });
+                    QVERIFY(row != cards.rows.cend());
+                    QVERIFY2(row->text.contains(physical) && row->text.contains(name), qPrintable(row->text));
+                }
+                const QString heading = QString("Z0 %1 DRAWING END D%2").arg(left ? "LEFT" : "RIGHT", pf::number(diameter));
+                const auto ncPath = QFileInfo(files.first()).dir().filePath(program.fileName);
+                QVERIFY(files.contains(ncPath));
+                QFile ncFile(ncPath);
+                QVERIFY(ncFile.open(QIODevice::ReadOnly));
+                const auto releasedNc = QString::fromUtf8(ncFile.readAll());
+                QCOMPARE(releasedNc, program.text);
+                QVERIFY2(releasedNc.contains(heading), qPrintable(heading));
+                const auto published = pf::verify(releasedNc, project.parameters, program.setup);
+                QVERIFY(published.ok);
+                const auto datum = QString("Принять за базу «%1» (%2)").arg(name, physical);
+                for (const auto& card : wordCards)
+                {
+                    const auto position = card.indexOf(datum);
+                    QVERIFY2(position >= 0, qPrintable(datum));
+                    // Both forms list the initial setup before its turnover.
+                    QCOMPARE(position == card.indexOf("Принять за базу"), !flipped);
+                }
+                QVERIFY(program.verification.ok);
+                const auto mapping = pf::ui::fitSetup({0, 0, 850, 600}, project.parameters, program.setup, pf::ui::SetupView::FullPath, true);
+                // Each setup is presented in machine coordinates: its working face is to the
+                // right of the chuck. Which physical face occupies Z0 changes after turning over.
+                QVERIFY(mapping.map(0, 0).x() > mapping.map(-project.calculations.targetLength, 0).x());
+                QVERIFY(mapping.map(0, 0).x() > mapping.map(program.setup.jawsFrontZ, 0).x());
+                QVERIFY(!program.transitions.isEmpty());
+                const auto& first = program.transitions.first();
+                QCOMPARE(first.surface, flipped ? QString("back") : QString("front"));
+                QCOMPARE(first.diameter, diameter);
+                QVERIFY(first.title.contains(name));
+                const auto faceMove = std::find_if(program.moves.cbegin(), program.moves.cend(),
+                                                   [](const auto& m) { return m.mode == "G1"; });
+                QVERIFY(faceMove != program.moves.cend());
+                QCOMPARE(faceMove->transition, first.id);
+                QCOMPARE(faceMove->x, project.calculations.clearIn);
+                QVERIFY(faceMove->z >= 0 && faceMove->z <= program.setup.stockFrontZ);
+                // The finishing feed touches the chosen face at the actual Z0 of this setup.
+                const auto finish = std::find_if(program.transitions.cbegin(), program.transitions.cend(),
+                    [&](const auto& t) { return t.surface == first.surface && t.finishing; });
+                QVERIFY(finish != program.transitions.cend());
+                const auto faceZero = std::find_if(program.moves.cbegin(), program.moves.cend(),
+                    [&](const auto& m) { return m.transition == finish->id && m.mode == "G1" && m.z == 0; });
+                QVERIFY(faceZero != program.moves.cend());
+                for (const auto* expected : {&*faceMove, &*faceZero})
+                {
+                    const auto nc = std::find_if(published.moves.cbegin(), published.moves.cend(),
+                                                [&](const auto& m) { return m.line == expected->line; });
+                    QVERIFY(nc != published.moves.cend());
+                    QCOMPARE(nc->mode, expected->mode);
+                    QCOMPARE(nc->x, expected->x);
+                    QCOMPARE(nc->z, expected->z);
+                }
             }
         }
+    }
+
+    void boreDepthAndParallelShoulderClearance()
+    {
+        const auto parameters = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto profile = pf::profileOf(parameters);
+        profile.outer[0].length.nominal = 32.;
+        profile.outer[1].length.nominal = 57.;
+        profile.resolveSizes();
+        const auto bore = profile.inner.first();
+        const auto outer = profile.outer.first();
+        QCOMPARE(bore.length.nominal, 20.);
+        QCOMPARE(outer.diameter.nominal, 96.);
+        for (const bool mirrored : {false, true})
+        {
+            if (mirrored)
+                profile.changeFirstEnd(parameters);
+            for (const auto size : {QSize(1120, 780), QSize(580, 510)})
+            {
+                pf::ui::ProfileSection sheet;
+                sheet.showProfile(profile);
+                sheet.resize(size);
+                sheet.grab();
+                const auto depth = sheet.dimensionLine(bore.id, false);
+                const auto [start, end] = profile.span(bore.id);
+                const auto shoulder = sheet.projectPoint(mirrored ? -start : -end, -bore.diameter.nominal / 2);
+                QVERIFY(!depth.isNull());
+                QVERIFY(sheet.dimensionBounds(bore.id, false).top() > sheet.projectPoint(0, -48).y());
+                QVERIFY(depth.y1() < sheet.dimensionLine("total", false).y1());
+                QCOMPARE(depth.x1(), sheet.projectPoint(-start, 0).x());
+                QCOMPARE(depth.x2(), sheet.projectPoint(-end, 0).x());
+                const auto diameter = sheet.dimensionLine(outer.id, true);
+                const auto caption = sheet.dimensionBounds(outer.id, true);
+                QCOMPARE(caption.center().y(), diameter.center().y());
+                const double halfDigit = sheet.fontMetrics().capHeight() * sheet.annotationScale() / 2;
+                QVERIFY(std::abs(diameter.x1() - shoulder.x()) >= halfDigit);
+                if (!mirrored && size.width() == 1120)
+                    screenshot(sheet, "sleeve-89-bore-depth-20-diameter-96");
+            }
+        }
+    }
+
+    void narrowGrooveDiameter()
+    {
+        generatedProfiles::narrowGrooveDiameter();
+    }
+    void repeatedGrooveCallouts()
+    {
+        generatedProfiles::repeatedGrooveCallouts();
+    }
+    void commonLimitsOnlyForIdenticalValues()
+    {
+        generatedProfiles::commonLimitsOnlyForIdenticalValues();
+    }
+    void crowdedProfileByLand()
+    {
+        generatedProfiles::checkIndividualGrooves();
+    }
+    void denseDimensionsRemainSelectable()
+    {
+        pf::TurningProfile grooves;
+        grooves.outer = {{"right", {32}, {42}}, {"slot1", {27}, {2}}, {"rib", {32}, {4}},
+                         {"slot2", {25}, {2}}, {"mid", {35}, {27}}, {"left", {45}, {41}}};
+        const auto folder = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto bore = pf::profileOf(pf::importStep(folder.filePath("Модели/Втулка с расточками с двух торцов.step")));
+        for (auto shape : {grooves, bore})
+            for (const bool flip : {false, true})
+            {
+                if (flip)
+                    shape.reverseGeometry();
+                auto edited = shape;
+                for (auto* lands : {&edited.outer, &edited.inner})
+                    for (auto& land : *lands)
+                    {
+                        land.diameter.lower = -.019;
+                        land.length.lower = -.035;
+                        land.length.upper = .035;
+                    }
+                pf::ui::ProfileSection sheet;
+                sheet.resize(650, 540);
+                sheet.showProfile(shape);
+                sheet.grab();
+                const auto initial = QLineF(sheet.projectPoint(0, 0), sheet.projectPoint(-shape.total(), 0));
+                sheet.showProfile(edited);
+                sheet.grab();
+                QCOMPARE(QLineF(sheet.projectPoint(0, 0), sheet.projectPoint(-shape.total(), 0)), initial);
+                sheet.fitDimensions();
+                sheet.grab();
+                QSignalSpy edit(&sheet, &pf::ui::ProfileSection::dimensionRequested);
+                QList<QRectF> captions, strokes;
+                pf::ui::MeasureGroups shared;
+                pf::ui::profileMeasures(edited, shared);
+                const auto check = [&](const QString& id, bool diameter)
+                {
+                    const auto box = sheet.dimensionBounds(id, diameter);
+                    QVERIFY2(!box.isEmpty() && QRectF(sheet.contentsRect()).contains(box), qPrintable(id));
+                    const auto label = shared.displayed(id, diameter);
+                    if (label != id)
+                    {
+                        QCOMPARE(box, sheet.dimensionBounds(label, diameter));
+                        sheet.setSelection({id}, id, diameter);
+                        QTest::mouseClick(&sheet, Qt::LeftButton, Qt::NoModifier, box.center().toPoint());
+                        QCOMPARE(edit.takeFirst(), QVariantList({id, diameter}));
+                        sheet.setSelection({});
+                        return;
+                    }
+                    const auto line = sheet.dimensionLine(id, diameter);
+                    const auto shaft = diameter ? pf::ui::fullDiameterLine(line, box) : line;
+                    const auto ink = QRectF(shaft.p1(), shaft.p2()).normalized().adjusted(-.5, -.5, .5, .5);
+                    for (const auto& other : captions)
+                        QVERIFY2(!box.intersects(other) && !ink.intersects(other), qPrintable(id));
+                    for (const auto& other : strokes)
+                        QVERIFY2(!box.intersects(other), qPrintable(id));
+                    captions.append(box);
+                    strokes.append(ink);
+                    QTest::mouseClick(&sheet, Qt::LeftButton, Qt::NoModifier, box.center().toPoint());
+                    QCOMPARE(edit.count(), 1);
+                    QCOMPARE(edit.takeFirst(), QVariantList({id, diameter}));
+                };
+                check(edited.outer.size() == 1 ? edited.outer.first().id : QStringLiteral("total"), false);
+                for (const auto* chain : {&edited.outer, &edited.inner})
+                    for (const auto& land : *chain)
+                    {
+                        check(land.id, true);
+                        if (chain == &edited.outer ? chain->size() > 1 : !edited.derivedBoreLength(land.id))
+                            check(land.id, false);
+                    }
+            }
+    }
+    void sampleModelsHaveReadableDimensions()
+    {
+        const auto projectFile = QFINDTESTDATA("../CMakeLists.txt");
+        QVERIFY(!projectFile.isEmpty());
+        const QDir folder(QFileInfo(projectFile).dir().filePath(QStringLiteral("Модели")));
+        const auto files = folder.entryList({"*.step"}, QDir::Files, QDir::Name);
+        QVERIFY(files.contains("Втулка с расточками с двух торцов.step"));
+        QVERIFY(files.contains("Втулка с двумя внутренними уступами и канавкой.step"));
+        const QMap<QString, int> bevelCounts{
+            {"Проставочное кольцо 110×82×16.step", 4}, {"Приводной вал 148 с четырьмя шейками.step", 2},
+            {"Шкив 90 с двумя канавками.step", 3}};
+        for (const auto& file : bevelCounts.keys())
+            QVERIFY2(files.contains(file), qPrintable(file));
+        for (const auto& file : files)
+        {
+            const auto part = pf::importStep(folder.filePath(file));
+            auto profile = pf::profileOf(part);
+            QVERIFY2(!profile.outer.isEmpty(), qPrintable(file));
+            for (const bool flip : {false, true})
+            {
+                if (flip)
+                    profile.changeFirstEnd(part);
+                for (const QSize size : {QSize(470, 445), QSize(650, 540), QSize(1120, 780)})
+                {
+                    pf::ui::ProfileSection sheet;
+                    sheet.resize(size);
+                    sheet.showProfile(profile);
+                    sheet.grab();
+                    const auto overall = sheet.dimensionLine(profile.outer.size() == 1 ? profile.outer.first().id : "total", false);
+                    QVERIFY2(!overall.isNull(), qPrintable(file));
+                    const double left = sheet.projectPoint(-profile.total(), 0).x();
+                    const double right = sheet.projectPoint(0, 0).x();
+                    const bool hollow = std::any_of(profile.inner.cbegin(), profile.inner.cend(),
+                                                    [](const auto& l) { return l.diameter.nominal > 0; });
+                    int internalArrows = 0;
+                    int bevelCount = 0;
+                    QList<QRectF> bevelCaptions;
+                    for (const auto* chain : {&profile.outer, &profile.inner})
+                        for (const auto& land : *chain)
+                        {
+                            const auto line = sheet.dimensionLine(land.id, true);
+                            const auto box = sheet.dimensionBounds(land.id, true);
+                            const auto x = line.x1();
+                            const auto msg = QString("%1 %2, Ø%3, %4 px, reversed=%5")
+                                .arg(file, land.id).arg(land.diameter.nominal).arg(size.width()).arg(flip);
+                            if (chain == &profile.outer)
+                            {
+                                const auto label = sheet.dimensionBounds(land.id, false);
+                                QVERIFY2(!label.isEmpty() && QRectF(sheet.rect()).contains(label), qPrintable(msg));
+                            }
+                            QCOMPARE(line.y1(), sheet.projectPoint(0, land.diameter.nominal / 2).y());
+                            QCOMPARE(line.y2(), sheet.projectPoint(0, -land.diameter.nominal / 2).y());
+                            QVERIFY2(!box.isEmpty() && QRectF(sheet.rect()).contains(box),
+                                     qPrintable(msg + QString(" at (%1, %2) size %3 × %4")
+                                         .arg(box.x()).arg(box.y()).arg(box.width()).arg(box.height())));
+                            if (left < x && x < right)
+                                ++internalArrows;
+                            if (hollow)
+                            {
+                                QVERIFY2(x < left || x > right, qPrintable(msg));
+                                QVERIFY2(box.right() < left || box.left() > right, qPrintable(msg));
+                            }
+                            for (const bool front : {true, false})
+                            {
+                                const auto bevel = front ? land.frontChamfer : land.backChamfer;
+                                if (!bevel.present())
+                                    continue;
+                                ++bevelCount;
+                                const auto id = land.id + (front ? "/frontChamfer" : "/backChamfer");
+                                const auto caption = sheet.dimensionBounds(id, false);
+                                const auto chamferLine = sheet.dimensionLine(id, false);
+                                const auto [start, end] = profile.span(land.id);
+                                const double face = front ? -start : -end;
+                                const double tangent = face + (front ? -bevel.axial : bevel.axial);
+                                QVERIFY2(chamferLine.dy() == 0, qPrintable(id));
+                                QVERIFY2(qAbs(chamferLine.x1() - sheet.projectPoint(face, 0).x()) < .02, qPrintable(id));
+                                QVERIFY2(qAbs(chamferLine.x2() - sheet.projectPoint(tangent, 0).x()) < .02, qPrintable(id));
+                                if (chain == &profile.inner && size.width() == 1120 &&
+                                    file == QStringLiteral("Проставочное кольцо 110×82×16.step"))
+                                {
+                                    const double boreFloor = sheet.projectPoint(tangent, -land.diameter.nominal / 2).y();
+                                    QVERIFY2(chamferLine.y1() < boreFloor && caption.top() > sheet.projectPoint(face, 0).y(),
+                                             qPrintable(msg));
+                                }
+                                QVERIFY2(!caption.isEmpty() && QRectF(sheet.rect()).contains(caption), qPrintable(msg));
+                                for (const auto& other : bevelCaptions)
+                                    QVERIFY2(!other.intersects(caption), qPrintable(msg));
+                                bevelCaptions.append(caption);
+                            }
+                        }
+                    if (bevelCounts.contains(file))
+                        QCOMPARE(bevelCount, bevelCounts.value(file));
+                    if (!hollow)
+                        QVERIFY2(internalArrows > 0, qPrintable(file));
+                    QList<double> depths;
+                    for (const auto& bore : profile.inner)
+                    {
+                        if (profile.derivedBoreLength(bore.id))
+                            continue;
+                        depths.append(bore.length.nominal);
+                        const auto depth = sheet.dimensionLine(bore.id, false);
+                        const auto endpoints = profile.span(bore.id);
+                        const QString context = QString("%1, %2, %3 px, %4").arg(file, bore.id).arg(size.width()).arg(flip);
+                        QVERIFY2(!depth.isNull() && depth.y1() == depth.y2() && depth.y1() < overall.y1(), qPrintable(context));
+                        QVERIFY2(qAbs(depth.x1() - sheet.projectPoint(-endpoints.first, 0).x()) < .01, qPrintable(context));
+                        QVERIFY2(qAbs(depth.x2() - sheet.projectPoint(-endpoints.second, 0).x()) < .01, qPrintable(context));
+                        const double bottom = sheet.projectPoint(0, -profile.largestOuterLimit() / 2.).y();
+                        QVERIFY2(sheet.dimensionBounds(bore.id, false).top() > bottom, qPrintable(context));
+                    }
+                    std::sort(depths.begin(), depths.end());
+                    if (file == "Втулка с расточкой 28 мм.step")
+                        QCOMPARE(depths, QList<double>{28.});
+                    if (file == "Втулка с расточками с двух торцов.step")
+                        QCOMPARE(depths, (QList<double>{24., 28.}));
+                    if (!flip && size.width() == 1120 && !output.isEmpty())
+                        screenshot(sheet, "model-" + QFileInfo(file).completeBaseName());
+                    if (hollow && size.width() == 470)
+                    {
+                        auto edited = profile;
+                        edited.outer.first().diameter.lower = -.019;
+                        sheet.showProfile(edited);
+                        sheet.grab();
+                        QCOMPARE(sheet.projectPoint(-profile.total(), 0).x(), left);
+                        QCOMPARE(sheet.projectPoint(0, 0).x(), right);
+                        for (const auto* chain : {&edited.outer, &edited.inner})
+                            for (const auto& land : *chain)
+                            {
+                                const auto caption = sheet.dimensionBounds(land.id, true);
+                                QVERIFY2(QRectF(sheet.rect()).contains(caption), qPrintable(file + " " + land.id));
+                            }
+                    }
+                }
+            }
+        }
+    }
+
+    void generatedStepDimensions_data()
+    {
+        bool ok = false;
+        const auto text = qEnvironmentVariable("PARAMFORGE_SHAPE_SEED", "1346784561");
+        const auto seed = text.toUInt(&ok, 0);
+        QVERIFY2(ok, "PARAMFORGE_SHAPE_SEED must be a 32-bit unsigned integer");
+        QTest::addColumn<quint32>("seed");
+        QTest::addColumn<int>("variant");
+        for (int i = 0; i < 8; ++i)
+            QTest::newRow(qPrintable(QString("seed=%1,variant=%2").arg(seed).arg(i))) << seed << i;
+    }
+
+    void generatedStepDimensions()
+    {
+        QFETCH(quint32, seed);
+        QFETCH(int, variant);
+        generatedProfiles::checkDrawing(seed, variant);
+    }
+
+    void nativeChamferSampleViews()
+    {
+        if (QGuiApplication::platformName() == "offscreen")
+            QSKIP("A native OpenGL window is required");
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto folder = QDir(root.filePath(QStringLiteral("Модели")));
+        pf::ui::applyTheme("light");
+        pf::ui::Part3D view;
+        view.resize(740, 560);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        for (const auto& [file, image] : QList<QPair<QString, QString>>{
+                 {"Проставочное кольцо 110×82×16.step", "3d-ring.png"},
+                 {"Приводной вал 148 с четырьмя шейками.step", "3d-shaft.png"},
+                 {"Шкив 90 с двумя канавками.step", "3d-pulley.png"}})
+        {
+            view.setParameters(pf::importStep(folder.filePath(file)));
+            auto frame = view.grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+            QVERIFY(!frame.isNull());
+            qsizetype surface = 0;
+            const int background = qGray(frame.pixel(0, 0));
+            for (int y = 0; y < frame.height(); ++y)
+            {
+                const auto* row = reinterpret_cast<const QRgb*>(frame.constScanLine(y));
+                surface += std::count_if(row, row + frame.width(), [background](QRgb pixel) {
+                    return std::abs(qGray(pixel) - background) > 30;
+                });
+            }
+            QVERIFY2(surface > frame.width() * frame.height() / 30, qPrintable(file));
+            if (!output.isEmpty())
+                QVERIFY(frame.save(QDir(output).filePath(image)));
+        }
+    }
+
+    void importedCounterboresKeepDepthWhenLengthChanges()
+    {
+        const QDir root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto initial = pf::importStep(root.filePath(QStringLiteral("Модели/Втулка с расточками с двух торцов.step")));
+        QTemporaryDir directory;
+        const auto path = directory.filePath("counterbores.pfpart");
+        const auto original = pf::profileOf(initial);
+        QCOMPARE(original.derivedBoreIndex(), 1);
+        const auto through = original.inner[1].id;
+        for (const bool flip : {false, true})
+        {
+            auto profile = original;
+            if (flip)
+                profile.changeFirstEnd(initial);
+            auto actual = initial;
+            actual.set("turning", profile.json());
+            pf::ui::ProfileView view(false);
+            view.resize(1050, 670);
+            view.setParameters(actual);
+            view.show();
+            connect(&view, &pf::ui::ProfileView::changed, this, [&](const pf::Parameters& value) { actual = value; });
+            view.showDrawingSize("total", false);
+            auto* panel = view.dimensionPanel();
+            auto* target = panel->findChild<QLineEdit*>("newTotalLength");
+            auto* adjust = panel->window()->findChild<QComboBox*>("lengthLand");
+            auto* apply = panel->window()->findChild<QPushButton*>("applyTotalLength");
+            QVERIFY(target && adjust && apply);
+            adjust->setCurrentIndex(adjust->findData(profile.outer.first().id));
+            target->setText("110");
+            QVERIFY(apply->isEnabled());
+            apply->click();
+            auto updated = pf::profileOf(actual);
+            QCOMPARE(updated.total(), 110.);
+            QCOMPARE(updated.land(through)->length.nominal, 58.);
+            const auto pocket = profile.inner.first().id;
+            const auto opposite = profile.inner.last().id;
+            QCOMPARE(updated.land(pocket)->length.nominal, profile.land(pocket)->length.nominal);
+            QCOMPARE(updated.land(opposite)->length.nominal, profile.land(opposite)->length.nominal);
+            view.showDrawingSize(pocket, false);
+            auto* pane = panel->editor();
+            QVERIFY(pane && pane->isVisible());
+            QTest::keyClick(pane->nominal, Qt::Key_A, Qt::ControlModifier);
+            QTest::keyClicks(pane->nominal, "25");
+            QTest::keyClick(pane->nominal, Qt::Key_Return);
+            updated = pf::profileOf(actual);
+            QCOMPARE(updated.land(pocket)->length.nominal, 25.);
+            QCOMPARE(updated.land(opposite)->length.nominal, profile.land(opposite)->length.nominal);
+            QCOMPARE(updated.land(through)->length.nominal, 110. - 25. - profile.land(opposite)->length.nominal);
+            pf::writePartFile(path, {actual, {}});
+            const auto saved = pf::profileOf(pf::readPartFile(path).parameters);
+            QCOMPARE(saved.derivedBoreId, through);
+            QCOMPARE(saved.firstEndLeft, flip);
+            auto older = saved.json();
+            older.remove("derivedBoreId");
+            const auto legacy = pf::TurningProfile::fromJson(older);
+            QVERIFY(legacy.derivedBoreLength((flip ? legacy.inner.first() : legacy.inner.last()).id));
+        }
+    }
+
+    void chamferWitnessesReachVisibleEdges()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const QString shaft = QStringLiteral("Приводной вал 148 с четырьмя шейками");
+        const QString ring = QStringLiteral("Проставочное кольцо 110×82×16");
+        for (const auto& model : {shaft, ring})
+        {
+            const auto part = pf::importStep(root.filePath("Модели/" + model + ".step"));
+            const auto profile = pf::profileOf(part);
+            pf::ui::ProfileSection sheet;
+            sheet.resize(1120, 780);
+            sheet.showProfile(profile);
+            const auto image = sheet.grab().toImage();
+            const double dpr = image.devicePixelRatio();
+            const int background = qGray(image.pixel(0, 0));
+            const auto connected = [&](QPointF corner, QPoint direction)
+            {
+                const QPoint start = (corner * dpr - QPointF(.5, .5)).toPoint();
+                const QPoint normal(-direction.y(), direction.x());
+                for (int step = 1; step <= qRound(12 * dpr); ++step)
+                {
+                    bool ink = false;
+                    for (int cross = -1; cross <= 1; ++cross)
+                    {
+                        const QPoint p = start + step * direction + cross * normal;
+                        ink |= std::abs(qGray(image.pixel(p)) - background) > 12;
+                    }
+                    if (!ink)
+                        return false;
+                }
+                return true;
+            };
+            const auto& outer = profile.outer;
+            for (const bool front : {true, false})
+            {
+                const auto& land = front ? outer.first() : outer.last();
+                const auto bevel = front ? land.frontChamfer : land.backChamfer;
+                QVERIFY(bevel.present());
+                const double z = front ? 0 : -profile.total();
+                const double r = land.diameter.nominal / 2;
+                // Overall length below, land length and the chamfer above.
+                QVERIFY2(connected(sheet.projectPoint(z, -r + bevel.radial), {0, 1}), qPrintable(model));
+                QVERIFY2(connected(sheet.projectPoint(z, r - bevel.radial), {0, -1}), qPrintable(model));
+                const double tangent = z + (front ? -bevel.axial : bevel.axial);
+                QVERIFY2(connected(sheet.projectPoint(tangent, r), {0, -1}), qPrintable(model));
+            }
+            if (model == ring)
+            {
+                const auto& land = outer.first();
+                const auto line = sheet.dimensionLine(land.id, true);
+                const bool right = line.x1() > sheet.projectPoint(0, 0).x();
+                const auto bevel = right ? land.frontChamfer : land.backChamfer;
+                const double end = right ? -bevel.axial : -profile.total() + bevel.axial;
+                QVERIFY(connected(sheet.projectPoint(end, land.diameter.nominal / 2), {right ? 1 : -1, 0}));
+            }
+            screenshot(sheet, model == shaft ? "witness-shaft" : "witness-ring");
+        }
+    }
+
+    void chamferAtOtherAnglesShowsBothLegs()
+    {
+        using namespace pf::ui;
+        const QVector<SectionDimension> dims{
+            {"length", SectionMeasure::TotalLength, {-40, -20}, {0, -20}, 40, 0, 0},
+            {"od", SectionMeasure::OuterDiameter, {-40, 20}, {-2, 20}, 40, 0, 0},
+            {"od/frontChamfer", SectionMeasure::Chamfer, {0, 19}, {-2, 20}, 2, 0, 0},
+            {"od/backChamfer", SectionMeasure::Chamfer, {-40, 18}, {-38, 20}, 2, 0, 0}};
+        const SectionDimensions sheet(dims, QFontMetrics(QApplication::font()), true);
+        const QRectF viewport(0, 0, 640, 480);
+        const auto frame = sheet.fit(viewport);
+        QList<QRectF> labels;
+        QStringList values;
+        int angleLabels = 0;
+        for (const auto& mark : sheet.place(frame))
+        {
+            if (mark.id == "od/backChamfer")
+            {
+                ++angleLabels;
+                QCOMPARE(mark.text.nominal, QStringLiteral("2×45°"));
+                QCOMPARE(mark.line.dy(), 0.);
+                QVERIFY(qAbs(mark.line.length() / frame.scale - 2.) < 1.e-7);
+                QCOMPARE(mark.extensions.size(), 2);
+                QCOMPARE(mark.extensions[0].x1(), mark.line.x1());
+                QCOMPARE(mark.extensions[1].x1(), mark.line.x2());
+                QVERIFY(mark.caption.bottom() < mark.line.y1());
+                QVERIFY(viewport.contains(mark.caption));
+            }
+            if (mark.id != "od/frontChamfer")
+                continue;
+            values.append(mark.text.nominal);
+            labels.append(mark.caption);
+            const double trueLength = mark.line.length() / frame.scale;
+            QVERIFY(qAbs(trueLength - (mark.radialLength ? 1. : 2.)) < 1.e-7);
+            QVERIFY(mark.radialLength ? mark.line.dx() == 0 : mark.line.dy() == 0);
+            QCOMPARE(mark.extensions.size(), 2);
+            QCOMPARE(mark.extensions[0].p1(), frame.origin + QPointF(0, -19) * frame.scale);
+            QCOMPARE(mark.extensions[1].p1(), frame.origin + QPointF(-2, -20) * frame.scale);
+        }
+        values.sort();
+        QCOMPARE(angleLabels, 1);
+        QCOMPARE(values, (QStringList{"1", "2"}));
+        QVERIFY(!labels[0].intersects(labels[1]));
+    }
+
+    void exteriorDiameterChoosesFewestCrossingsThenNearestEnd()
+    {
+        pf::Parameters part;
+        for (const bool obstructShortRoute : {false, true})
+        {
+            // The Ø40 land is 11 mm from the right and 25 mm from the left.
+            // Two shoulders cross its short route when the adjacent diameters straddle Ø40.
+            pf::TurningProfile profile;
+            profile.outer = {{"end", {obstructShortRoute ? 34. : 52.}, {4.}}, {"collar", {50.}, {4.}},
+                             {"step", {obstructShortRoute ? 30. : 48.}, {3.}}, {"target", {40.}, {10.}},
+                             {"back", {70.}, {25.}}};
+            profile.inner = {{"opening", {16.}, {46.}}};
+            for (const bool flip : {false, true})
+            {
+                if (flip)
+                    profile.changeFirstEnd(part);
+                pf::ui::ProfileSection sheet;
+                sheet.resize(650, 540);
+                sheet.showProfile(profile);
+                sheet.grab();
+                const auto x = sheet.dimensionLine("target", true).x1();
+                if (obstructShortRoute != flip)
+                    QVERIFY(x < sheet.projectPoint(-profile.total(), 0).x());
+                else
+                    QVERIFY(x > sheet.projectPoint(0, 0).x());
+            }
+        }
+    }
+
+    void importedChamfersInPartAndCard()
+    {
+        pf::ui::Window window;
+        QVERIFY(showActive(window));
+        QVERIFY(window.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        auto* menu = window.findChild<QToolButton*>("section_0_1");
+        QVERIFY(menu && !menu->isVisible());
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(window.openProject(root.filePath("Модели/Приводной вал 148 с четырьмя шейками.step")));
+        QTRY_VERIFY(window.isReady());
+        auto* main = window.findChild<pf::ui::ProfileView*>("profilePart");
+        QVERIFY(main && menu->isVisible());
+        menu->click();
+        auto* edges = main->findChild<QTreeWidget*>("profileChamferEdges");
+        QVERIFY(edges && edges->isVisible());
+        QCOMPARE(edges->topLevelItemCount(), 2);
+        auto* bevel = edges->topLevelItem(1);
+        edges->setCurrentItem(bevel);
+        const auto key = bevel->data(0, Qt::UserRole).toString();
+        QVERIFY(bevel->text(0).contains("кромка") || bevel->text(0).contains("слева") || bevel->text(0).contains("справа"));
+        QVERIFY(bevel->text(1).contains("45°"));
+        const auto sizeCell = edges->visualRect(edges->indexFromItem(bevel, 1));
+        const auto firstDigitX = [&] {
+            const auto digits = edges->viewport()->grab(sizeCell.adjusted(0, 5, 0, -5)).toImage();
+            for (int x = 0; x < digits.width(); ++x)
+                for (int y = 0; y < digits.height(); ++y)
+                    if (qAbs(qGray(digits.pixel(x, y)) - qGray(pf::ui::ink().rgb())) < 40)
+                        return x;
+            return -1;
+        };
+        const int beforeEdit = firstDigitX();
+        QTest::mouseClick(edges->viewport(), Qt::LeftButton, Qt::NoModifier, sizeCell.center());
+        auto* sizeInput = edges->findChild<QLineEdit*>("chamferSizeInput");
+        QVERIFY(sizeInput && sizeInput->isVisible());
+        QCOMPARE(sizeInput->selectedText(), bevel->text(1));
+        sizeInput->deselect();
+        sizeInput->setCursorPosition(sizeInput->text().size());
+        const int duringEdit = firstDigitX();
+        QVERIFY2(beforeEdit >= 0 && qAbs(duringEdit - beforeEdit) <= 1,
+                 qPrintable(QString("First digit before %1, while editing %2").arg(beforeEdit).arg(duringEdit)));
+        sizeInput->selectAll();
+        QVERIFY(sizeCell.contains(sizeInput->geometry()));
+        QVERIFY(sizeInput->height() >= sizeInput->fontMetrics().height() + 6);
+        const QString legs("1,125 x 0,875");
+        QTest::keyClicks(sizeInput, legs);
+        const auto end = sizeInput->inputMethodQuery(Qt::ImCursorRectangle).toRect();
+        QVERIFY(sizeInput->rect().adjusted(2, 0, -2, 0).contains(end.center()));
+        QVERIFY(sizeInput->cursorPositionAt(QPoint(2, sizeInput->height() / 2)) == 0);
+        screenshot(*edges, "chamfer-full-input");
+        QTest::keyClick(sizeInput, Qt::Key_Escape);
+        QCOMPARE(bevel->text(1), QString("1×45°"));
+        const auto editBevel = [](QTreeWidget* tree, QTreeWidgetItem* item, const QString& text) {
+            const auto cell = tree->visualRect(tree->indexFromItem(item, 1));
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, cell.center());
+            for (auto* input : tree->findChildren<QLineEdit*>("chamferSizeInput"))
+                if (input->isVisible())
+                {
+                    QTest::keyClicks(input, text);
+                    QTest::keyClick(input, Qt::Key_Return);
+                    QApplication::processEvents();
+                    return true;
+                }
+            return false;
+        };
+        QVERIFY(editBevel(edges, bevel, "400"));
+        QVERIFY(main->findChild<QLabel*>("chamferSizeProblem")->isVisible());
+        QCOMPARE(bevel->text(1), QString("1×45°"));
+        QVERIFY(editBevel(edges, bevel, "2 x 45"));
+        QTRY_COMPARE(bevel->text(1), QString("2×45°"));
+        QVERIFY(editBevel(edges, bevel, "2x45 mm"));
+        QVERIFY(main->findChild<QLabel*>("chamferSizeProblem")->isVisible());
+        QCOMPARE(bevel->text(1), QString("2×45°"));
+        QVERIFY(editBevel(edges, bevel, "1,5"));
+        QTRY_COMPARE(bevel->text(1), QString("1,5×45°"));
+        QVERIFY(!main->findChild<QLabel*>("chamferSizeProblem")->isVisible());
+        QVERIFY(menu->isChecked());
+        auto* sizes = window.findChild<QToolButton*>("section_0_0");
+        sizes->click();
+        QVERIFY(!edges->isVisible());
+        const auto shape = pf::profileOf(window.parameters());
+        const auto& land = shape.outer.first();
+        main->focusSize(land.id, true);
+        auto* pane = main->dimensionPanel()->editor();
+        QVERIFY(pane && pane->nominal);
+        QVERIFY(!window.findChild<QToolButton*>("editChamfers"));
+        pane->nominal->setFocus();
+        pane->nominal->selectAll();
+        QTest::keyClicks(pane->nominal, QString::number(land.diameter.nominal + 1));
+        QTest::keyClick(pane->nominal, Qt::Key_Return);
+        QTRY_COMPARE(pf::profileOf(window.parameters()).outer.first().diameter.nominal, land.diameter.nominal + 1);
+        const auto changed = pf::profileOf(window.parameters());
+        QCOMPARE(changed.outer.first().frontChamfer.axial, land.frontChamfer.axial);
+        QCOMPARE(changed.outer.first().frontChamfer.radial, land.frontChamfer.radial);
+
+        window.selectDocumentationSection(0);
+        auto* docs = window.findChild<pf::ui::DocumentationView*>();
+        auto* open = docs->findChild<QPushButton*>("openCardDimensions");
+        QVERIFY(open);
+        open->click();
+        auto* detached = window.findChild<QWidget*>("cardDimensionsPane");
+        QVERIFY(detached);
+        auto* copy = detached->findChild<pf::ui::ProfileView*>();
+        QVERIFY(copy);
+        copy->showDrawingSize(key, false);
+        auto* detachedList = copy->findChild<QTreeWidget*>("profileChamferEdges");
+        QVERIFY(detachedList && detachedList->isVisible());
+        QCOMPARE(detachedList->currentItem()->data(0, Qt::UserRole).toString(), key);
+        QVERIFY(!copy->dimensionPanel()->isVisible());
+        QVERIFY(editBevel(detachedList, detachedList->currentItem(), "1,5x1"));
+        QTRY_COMPARE(bevel->text(1), QString("1,5 × 1"));
+        QCOMPARE(detachedList->currentItem()->text(1), bevel->text(1));
+        copy->findChild<QToolButton*>("closeChamferList")->click();
+        QVERIFY(copy->dimensionPanel()->isVisible());
+        open->click();
+
+        QTemporaryDir directory;
+        const auto file = directory.filePath("Вал.pfpart");
+        QVERIFY(window.saveProject(file));
+        QVERIFY(window.openProject(file));
+        QCOMPARE(pf::profileOf(window.parameters()).outer.first().frontChamfer.axial, land.frontChamfer.axial);
+        QCOMPARE(pf::profileOf(window.parameters()).outer.first().frontChamfer.radial, land.frontChamfer.radial);
+        const auto persisted = pf::profileOf(window.parameters()).outer.last().backChamfer;
+        QCOMPARE(persisted.axial, 1.5);
+        QCOMPARE(persisted.radial, 1.);
+        QTRY_VERIFY(window.isReady());
+        QVERIFY(window.exportTo(directory.path()));
+        window.selectPage(0);
+        menu->click();
+        QVERIFY(edges->isVisible());
+        screenshot(window, "shaft-chamfers");
+    }
+
+    void standardSleevePocketDepthOutside()
+    {
+        pf::Parameters p;
+        pf::ui::PartCanvas drawing;
+        QCOMPARE(p.n("length"), 116.);
+        QCOMPARE(p.n("counterboreDepth"), 28.);
+        QCOMPARE(p.n("counterboreDepthUpperDeviation"), .18);
+        drawing.setParameters(p);
+        drawing.setShowTolerances(true);
+        drawing.resize(1080, 780);
+        drawing.grab();
+        const auto depth = drawing.dimensionBounds("counterboreDepth");
+        const auto total = drawing.dimensionBounds("length");
+        QVERIFY(!depth.isEmpty() && !total.isEmpty());
+        QVERIFY(depth.top() > drawing.projectPoint(0, -p.n("flangeDiameter") / 2).y());
+        QVERIFY(total.top() > depth.bottom());
+        screenshot(drawing, "standard-sleeve-depth-28");
+    }
+
+    void exteriorBoreWitnessConnectsThroughSection()
+    {
+        using namespace pf::ui;
+        const QVector<SectionDimension> dimensions{
+            {"body", SectionMeasure::OuterDiameter, {0, -30}, {45, -30}, 60, 0, 0},
+            {"bore", SectionMeasure::BoreDiameter, {0, 15}, {2, 15}, 30, 0, 0},
+            {"depth", SectionMeasure::BoreLength, {0, -15}, {2, -15}, 2, 0, 0}};
+        const auto marks = SectionDimensions(dimensions, QFontMetrics(QApplication::font()), true).place({1., 3., {80, 120}});
+        const auto depth = std::find_if(marks.cbegin(), marks.cend(), [](const auto& m) { return m.id == "depth"; });
+        QVERIFY(depth != marks.cend() && depth->boreDepth);
+        QVERIFY(depth->line.y1() > 210);
+        QCOMPARE(depth->extensions.size(), 2);
+        QPainterPath material;
+        material.addRect(QRectF(80, 165, 135, 45));
+        QImage image(480, 340, QImage::Format_RGB32);
+        image.fill(Qt::white);
+        QPainter painter(&image);
+        auto highlighted = *depth;
+        highlighted.text.emphasis = DimensionEmphasis::Selected;
+        paintSectionDimensions(painter, {highlighted}, material, {}, QLineF(40, 120, 330, 120), 3.);
+        painter.end();
+        // Even a very short depth has a readable witness beneath its offset caption.
+        for (const auto y : {171, 188, 203, 218})
+        {
+            bool visible = false;
+            for (int x = 85; x <= 87; ++x)
+                visible |= image.pixelColor(x, y) != Qt::white;
+            QVERIFY2(visible, qPrintable(QString("Missing witness at y=%1, caption=%2..%3, arrow y=%4")
+                .arg(y).arg(depth->caption.top()).arg(depth->caption.bottom()).arg(depth->line.y1())));
+        }
+    }
+
+    void boringBarDimensionsSelectTheirOwnFields()
+    {
+        using Sketch = pf::ui::ToolSketch;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.selectMachiningSection(2);
+        // Let the tool panel settle before scrolling to its sketch and back to the selector.
+        QApplication::processEvents();
+        auto* sketch = static_cast<Sketch*>(w.process->findChild<QWidget*>("legacyBoringSketch"));
+        QVERIFY(sketch);
+        auto* card = sketch->parentWidget();
+        QVERIFY(card->toolTip().contains("Ø44 мм"));
+        for (auto* label : card->findChildren<QLabel*>())
+            QVERIFY(!label->text().contains("Вылет до"));
+        auto* tools = w.process->findChild<pf::ui::ChoiceList*>("boringTools");
+        QVERIFY(tools);
+        auto* area = w.process->findChild<QStackedWidget*>("processParameters");
+        QVERIFY(area);
+        auto* scroll = qobject_cast<QScrollArea*>(area->currentWidget());
+        QVERIFY(scroll);
+        const auto check = [&](Sketch::Measure m, const QString& key)
+        {
+            scroll->ensureWidgetVisible(sketch);
+            sketch->grab();
+            const auto label = sketch->labelRect(m);
+            QVERIFY(!label.isEmpty() && QRectF(sketch->rect()).contains(label));
+            const auto* editor = w.process->findChild<pf::ui::NumericEdit*>("parameter_" + key);
+            QVERIFY(editor && editor->isVisible());
+            QTest::mouseClick(sketch, Qt::LeftButton, Qt::NoModifier, label.center().toPoint());
+            QTRY_VERIFY2(editor->hasFocus(), qPrintable(key));
+            QVERIFY(editor->hasSelectedText());
+        };
+        check(Sketch::Overhang, "boringOverhang");
+        check(Sketch::Grip, "boringClamp");
+        QVERIFY(sketch->labelRect(Sketch::Reach).isEmpty());
+        chooseFromList(tools, tools->findData("custom"));
+        check(Sketch::Length, "customBoringLength");
+        check(Sketch::Diameter, "customBoringDiameter");
+        check(Sketch::Offset, "customBoringOffset");
+        check(Sketch::Opening, "customBoringMinBore");
+        check(Sketch::Overhang, "boringOverhang");
+        check(Sketch::Grip, "boringClamp");
+        scroll->ensureWidgetVisible(sketch);
+        screenshot(*sketch, "tool-mounting");
+    }
+    void grooveDepthStartsAtActualShoulder()
+    {
+        QWidget host;
+        auto* layout = new QVBoxLayout(&host);
+        auto* depth = new QDoubleSpinBox(&host);
+        auto* width = new QDoubleSpinBox(&host);
+        auto* sketch = new pf::ui::ToolSketch(&host);
+        sketch->setFixedSize(300, 172);
+        layout->addWidget(depth);
+        layout->addWidget(width);
+        layout->addWidget(sketch);
+        pf::ProfileTool tool;
+        tool.id = "groove";
+        tool.reach = 12;
+        tool.grooveWidth = 3;
+        tool.noseRadius = .1;
+        sketch->setTool(tool);
+        sketch->watchField(depth, pf::ui::ToolSketch::Reach);
+        sketch->watchField(width, pf::ui::ToolSketch::Width);
+        host.show();
+        host.activateWindow();
+        QTRY_VERIFY(host.isActiveWindow());
+        width->setFocus();
+        const auto inactive = sketch->grab().toImage();
+        auto* edit = depth->findChild<QLineEdit*>();
+        QVERIFY(edit);
+        QTest::mouseClick(edit, Qt::LeftButton);
+        QTRY_VERIFY(depth->hasFocus() || edit->hasFocus());
+        const auto active = sketch->grab().toImage();
+        const auto point = [&](double x, double y)
+        {
+            return (QPointF(x + 4, y + 13) * active.devicePixelRatio()).toPoint();
+        };
+        const auto differsNear = [&](double x, double y)
+        {
+            const auto center = point(x, y);
+            for (int dy = -1; dy <= 1; ++dy)
+                for (int dx = -1; dx <= 1; ++dx)
+                    if (active.pixel(center + QPoint(dx, dy)) != inactive.pixel(center + QPoint(dx, dy)))
+                        return true;
+            return false;
+        };
+        // Radial depth spans the stock face and groove bottom. Its extension changes
+        // emphasis while the edge of the insert itself stays visible.
+        QVERIFY(differsNear(247, 80));
+        QVERIFY(differsNear(226, 44.5));
+        QVERIFY(differsNear(226, 96));
+        QVERIFY(!differsNear(146, 96));
+        const auto select = [&](pf::ui::ToolSketch::Measure measure, QDoubleSpinBox* field)
+        {
+            const auto label = sketch->labelRect(measure);
+            QVERIFY(!label.isEmpty() && QRectF(sketch->rect()).contains(label));
+            QTest::mouseClick(sketch, Qt::LeftButton, Qt::NoModifier, label.center().toPoint());
+            QTRY_VERIFY(field->hasFocus());
+            QVERIFY(field->findChild<QLineEdit*>()->hasSelectedText());
+        };
+        select(pf::ui::ToolSketch::Width, width);
+        select(pf::ui::ToolSketch::Reach, depth);
+        auto* radius = new QDoubleSpinBox(&host);
+        layout->addWidget(radius);
+        sketch->watchField(radius, pf::ui::ToolSketch::Nose);
+        QTRY_VERIFY(radius->isVisible());
+        select(pf::ui::ToolSketch::Nose, radius);
+        tool.internal = true;
+        tool.minBore = 24.;
+        tool.grooveWidth = 0;
+        sketch->setTool(tool);
+        sketch->watchField(width, pf::ui::ToolSketch::Opening);
+        sketch->grab();
+        QVERIFY(sketch->labelRect(pf::ui::ToolSketch::Width).isEmpty());
+        select(pf::ui::ToolSketch::Opening, width);
+        select(pf::ui::ToolSketch::Nose, radius);
+        select(pf::ui::ToolSketch::Reach, depth);
+    }
+
+    void sectionFillAndDiameterLabels_data()
+    {
+        QTest::addColumn<bool>("hollow");
+        QTest::newRow("drum") << false;
+        QTest::newRow("adapter") << true;
+    }
+    void sectionFillAndDiameterLabels()
+    {
+        QFETCH(bool, hollow);
+        pf::TurningProfile profile;
+        if (hollow)
+        {
+            profile.outer = {{"od1", {82.}, {26.}}, {"od2", {94.}, {13.}}, {"od3", {78.}, {23.}}, {"od4", {66.}, {20.}}};
+            profile.inner = {{"id1", {66.}, {16.}}, {"id2", {52.}, {46.}}, {"id3", {42.}, {20.}}};
+        }
+        else
+            profile.outer = {{"od1", {54.}, {27.}}, {"od2", {70.}, {16.}}, {"od3", {60.}, {6.}},
+                             {"od4", {70.}, {17.}}, {"od5", {60.}, {29.}}};
+        const auto sample = qEnvironmentVariable(hollow ? "PARAMFORGE_CARD_SAMPLE" : "PARAMFORGE_DRUM_SAMPLE");
+        if (!sample.isEmpty())
+            profile = pf::profileOf(pf::readPartFile(sample).parameters);
+        pf::ui::ProfileSection sheet;
+        sheet.resize(hollow ? 1128 : 872, 820);
+        sheet.showProfile(profile);
+        sheet.show();
+        QApplication::processEvents();
+        const auto image = sheet.grab().toImage().convertToFormat(QImage::Format_RGB32);
+        const double dpr = image.devicePixelRatio();
+        if (!output.isEmpty())
+            QVERIFY(image.save(QDir(output).filePath(hollow ? "adapter-section.png" : "drum-section.png")));
+
+        // Sample material near the first face, including on saved parts with different bore sizes.
+        const auto background = image.pixelColor(0, 0);
+        const auto& outer = profile.outer.first();
+        const double innerDiameter = profile.inner.isEmpty() ? 0. : profile.inner.first().diameter.nominal;
+        const double commonLength = profile.inner.isEmpty() ? outer.length.nominal
+            : std::min(outer.length.nominal, profile.inner.first().length.nominal);
+        for (const int sign : {-1, 1})
+        {
+            const double r = sign * (outer.diameter.nominal + innerDiameter) / 4.;
+            const auto a = sheet.projectPoint(-commonLength * .7, r) * dpr;
+            const auto b = sheet.projectPoint(-commonLength * .05, r) * dpr;
+            QVERIFY(image.rect().contains(a.toPoint()) && image.rect().contains(b.toPoint()));
+            int runs = 0;
+            bool previous = false;
+            for (int x = qRound(std::min(a.x(), b.x())); x <= qRound(std::max(a.x(), b.x())); ++x)
+            {
+                const bool ink = std::abs(qGray(image.pixel(x, qRound(a.y()))) - qGray(background.rgb())) > 10;
+                runs += ink && !previous;
+                previous = ink;
+            }
+            QVERIFY2(runs >= 2, "The end of the section should contain diagonal hatch strokes on both halves.");
+        }
+
+        // The overall length extension must reach its arrow even below and to the right of the part.
+        const auto overall = sheet.dimensionLine("total", false);
+        const auto right = (overall.x1() > overall.x2() ? overall.p1() : overall.p2()) * dpr;
+        for (int step = 4; step <= 12; ++step)
+        {
+            bool visible = false;
+            for (int dx = -1; dx <= 1; ++dx)
+                visible |= std::abs(qGray(image.pixel(qRound(right.x()) + dx, qRound(right.y() - step * dpr))) -
+                                    qGray(background.rgb())) > 18;
+            QVERIFY2(visible, "The extension line stops before the overall length arrow.");
+        }
+        for (const auto* chain : {&profile.outer, &profile.inner})
+            for (const auto& land : *chain)
+            {
+                const auto number = sheet.dimensionBounds(land.id, true);
+                const auto arrows = sheet.dimensionLine(land.id, true);
+                QVERIFY(!number.isEmpty() && !arrows.isNull());
+                QCOMPARE(number.center().y(), arrows.center().y());
+                const auto face = sheet.projectPoint(0, 0).x();
+                const auto back = sheet.projectPoint(-profile.total(), 0).x();
+                const int towardPart = arrows.x1() < std::min(face, back) ? 1 :
+                                       arrows.x1() > std::max(face, back) ? -1 : 0;
+                if (towardPart)
+                    for (auto tip : {arrows.p1(), arrows.p2()})
+                    {
+                        const auto probe = (tip + QPointF(towardPart * 6, 0)) * dpr;
+                        bool reached = false;
+                        for (int dy = -1; dy <= 1; ++dy)
+                            reached |= std::abs(qGray(image.pixel(qRound(probe.x()), qRound(probe.y()) + dy)) -
+                                                qGray(background.rgb())) > 18;
+                        QVERIFY2(reached, "The diameter extension must reach the arrow at each end.");
+                    }
+            }
+    }
+    void adapterDrawingComparison()
+    {
+        const auto sample = qEnvironmentVariable("PARAMFORGE_CARD_SAMPLE");
+        pf::Parameters parameters;
+        if (sample.isEmpty())
+        {
+            const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+            const auto path = root.filePath(QStringLiteral("Модели/Фланцевый переходник 94×82.step"));
+            QVERIFY(QFileInfo::exists(path));
+            parameters = pf::importStep(path);
+        }
+        else
+            parameters = pf::readPartFile(sample).parameters;
+        auto model = pf::profileOf(parameters);
+        QCOMPARE(model.outer.size(), 4);
+        QCOMPARE(model.inner.size(), 3);
+        model.inner[0].length.nominal = 18;
+        model.inner[2].diameter.nominal = 56.001;
+        model.resolveSizes();
+        if (sample.isEmpty())
+        {
+            QCOMPARE(model.total(), 82.);
+            QCOMPARE(model.inner[1].diameter.nominal, 52.);
+            QVERIFY(model.derivedBoreLength(model.inner[1].id));
+            QCOMPARE(model.inner[1].length.nominal, model.total() - 18. - model.inner.last().length.nominal);
+        }
+        pf::ui::ProfileSection sheet;
+        sheet.resize(1120, 780);
+        sheet.showProfile(model);
+        sheet.setShowTolerances(false);
+        sheet.move(QGuiApplication::primaryScreen()->availableGeometry().center() - sheet.rect().center());
+        sheet.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&sheet));
+        screenshot(sheet, "adapter");
+        const auto innerLine = sheet.dimensionLine(model.inner[0].id, false);
+        QVERIFY(!innerLine.isNull());
+        const auto firstBore = model.inner.first();
+        QVERIFY(innerLine.y1() > sheet.projectPoint(0, -model.largestOuterLimit() / 2).y());
+        QCOMPARE(innerLine.x1(), sheet.projectPoint(0, 0).x());
+        QCOMPARE(innerLine.x2(), sheet.projectPoint(-firstBore.length.nominal, 0).x());
+        for (const auto* chain : {&model.outer, &model.inner})
+            for (const auto& land : *chain)
+            {
+                const auto line = sheet.dimensionLine(land.id, true);
+                const auto r = land.diameter.nominal / 2;
+                QCOMPARE(line.x1(), line.x2());
+                QCOMPARE(line.y1(), sheet.projectPoint(0, r).y());
+                QCOMPARE(line.y2(), sheet.projectPoint(0, -r).y());
+            }
+        QVector<QPair<QLineF, QRectF>> marks;
+        for (const auto* chain : {&model.outer, &model.inner})
+            for (const auto& land : *chain)
+                for (const bool diameter : {false, true})
+                    if (diameter || !model.derivedBoreLength(land.id))
+                        marks.append({sheet.dimensionLine(land.id, diameter), sheet.dimensionBounds(land.id, diameter)});
+        marks.append({sheet.dimensionLine("total", false), sheet.dimensionBounds("total", false)});
+        for (qsizetype i = 0; i < marks.size(); ++i)
+        {
+            const auto& [line, box] = marks[i];
+            QPainterPath stroke;
+            stroke.moveTo(line.p1());
+            stroke.lineTo(line.p2());
+            const auto band = QPainterPathStroker().createStroke(stroke);
+            for (qsizetype j = 0; j < marks.size(); ++j)
+                if (j != i)
+                {
+                    const auto& [other, text] = marks[j];
+                    QVERIFY(!text.intersects(box) && !band.intersects(text));
+                    QPointF cross;
+                    if (line.intersects(other, &cross) == QLineF::BoundedIntersection)
+                        QVERIFY(QLineF(cross, line.p1()).length() < 1 || QLineF(cross, line.p2()).length() < 1);
+                }
+        }
+        const QPoint onArrow = (innerLine.p1() + (innerLine.p2() - innerLine.p1()) * .06).toPoint();
+        QTest::mouseMove(sheet.windowHandle(), onArrow);
+        QTRY_VERIFY(markedPixelsIn(sheet.grab().toImage(), sheet.dimensionBounds(model.inner[0].id, false)) > 0);
+        QEvent leave(QEvent::Leave);
+        QApplication::sendEvent(&sheet, &leave);
+        QCOMPARE(markedPixelsIn(sheet.grab().toImage(), sheet.dimensionBounds(model.inner[0].id, false)), 0);
+    }
+    void dimensionsOfNewStepModel()
+    {
+        QTemporaryDir temp;
+        pf::Parameters parameters;
+        pf::TurningProfile seed;
+        seed.outer = {{"a", {48.}, {17.}}, {"b", {64.}, {3.5}}, {"c", {42.}, {26.}},
+                      {"d", {64.}, {5.5}}, {"e", {50.}, {28.}}};
+        seed.inner = {{"f", {36.}, {15.}}, {"g", {18.}, {55.}}, {"h", {30.}, {10.}}};
+        parameters.set("turning", seed.json());
+        const auto path = temp.filePath("test-geometry.step");
+        pf::exportStep(parameters, path);
+        const auto imported = pf::profileOf(pf::importStep(path));
+        QCOMPARE(imported.outer.size(), seed.outer.size());
+        QCOMPARE(imported.inner.size(), seed.inner.size());
+        pf::ui::ProfileSection sheet;
+        for (const auto size : {QSize(1120, 780), QSize(457, 430)})
+            for (bool left : {false, true})
+            {
+                auto profile = imported;
+                profile.firstEndLeft = left;
+                sheet.resize(size);
+                sheet.showProfile(profile);
+                const auto image = sheet.grab();
+                if (!left && !output.isEmpty())
+                    QVERIFY(image.save(QDir(output).filePath(QString("new-step-%1.png").arg(size.width()))));
+                QVector<QRectF> occupied;
+                QSignalSpy picked(&sheet, &pf::ui::ProfileSection::dimensionRequested);
+                for (const auto* chain : {&profile.outer, &profile.inner})
+                {
+                    double z = 0;
+                    for (const auto& land : *chain)
+                    {
+                        const double end = z - land.length.nominal;
+                        for (bool diameter : {true, false})
+                        {
+                            if (!diameter && profile.derivedBoreLength(land.id))
+                                continue;
+                            const auto line = sheet.dimensionLine(land.id, diameter);
+                            const auto box = sheet.dimensionBounds(land.id, diameter);
+                            const double r = land.diameter.nominal / 2;
+                            if (diameter)
+                            {
+                                QCOMPARE(line.x1(), line.x2());
+                                QCOMPARE(line.y1(), sheet.projectPoint(z, r).y());
+                                QCOMPARE(line.y2(), sheet.projectPoint(z, -r).y());
+                            }
+                            else
+                            {
+                                QCOMPARE(line.y1(), line.y2());
+                                QCOMPARE(line.x1(), sheet.projectPoint(z, 0).x());
+                                QCOMPARE(line.x2(), sheet.projectPoint(end, 0).x());
+                            }
+                            QVERIFY(!box.isEmpty() && QRectF(sheet.rect()).contains(box));
+                            for (const auto& other : occupied)
+                                QVERIFY2(!other.intersects(box), qPrintable(land.id));
+                            occupied.append(box);
+                            QTest::mouseClick(&sheet, Qt::LeftButton, Qt::NoModifier, box.center().toPoint());
+                            QCOMPARE(picked.count(), 1);
+                            QCOMPARE(picked.takeFirst(), QVariantList({land.id, diameter}));
+                        }
+                        z = end;
+                    }
+                }
+            }
+    }
+
+    void derivedBoreLengthFromList()
+    {
+        pf::Parameters params;
+        const auto sample = qEnvironmentVariable("PARAMFORGE_CARD_SAMPLE");
+        if (!sample.isEmpty())
+            params = pf::readPartFile(sample).parameters;
+        else
+        {
+            pf::TurningProfile adapter;
+            adapter.outer = {
+                {"od1", {82.}, {26.}}, {"od2", {94.}, {13.}}, {"od3", {78.}, {23.}}, {"od4", {68.}, {20.}}};
+            adapter.inner = {{"id1", {66.}, {16.}}, {"id2", {52.}, {46.}}, {"id3", {58.}, {20.}}};
+            params.set("autoStock", true);
+            pf::proposeRoute(adapter, params);
+            params.set("turning", adapter.json());
+        }
+        auto model = pf::profileOf(params);
+        QCOMPARE(model.total(), 82.);
+        const auto dependent = model.inner.last().id, other = model.inner[1].id;
+        for (const bool flip : {false, true})
+        {
+            if (flip)
+                model.changeFirstEnd(params);
+            params.set("turning", model.json());
+            pf::ui::Window w;
+            QVERIFY(showActive(w, false));
+            w.setParameters(params, false);
+            w.selectPage(0);
+            auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+            auto* panel = part->dimensionPanel();
+            part->showDrawingSize("total", false);
+            QCOMPARE(panel->editingRow()->key, QString("total"));
+            auto* row = panel->row(dependent + "/length");
+            QVERIFY(row && row->isEnabled());
+            panel->focusRow(row);
+            QTest::mouseClick(row->dimensionValue, Qt::LeftButton);
+            QCOMPARE(panel->editingRow(), row);
+            auto* target = panel->findChild<QLineEdit*>("newTotalLength");
+            auto* adjust = panel->window()->findChild<QComboBox*>("lengthLand");
+            auto* apply = panel->window()->findChild<QPushButton*>("applyTotalLength");
+            QCOMPARE(target->text(), QString("20"));
+            adjust->setCurrentIndex(adjust->findData(other));
+            target->setText("21");
+            QVERIFY(apply->isEnabled());
+            QCOMPARE(pf::profileOf(w.parameters()).land(dependent)->length.nominal, 20.);
+            if (!flip) screenshot(w, "derived-bore-length-preview");
+            apply->click();
+            const auto updated = pf::profileOf(w.parameters());
+            QCOMPARE(updated.land(dependent)->length.nominal, 21.);
+            QCOMPARE(updated.land(other)->length.nominal, 45.);
+            QCOMPARE(updated.total(), 82.);
+        }
+    }
+
+    void canvasOptionIndicators()
+    {
+        const auto saved = QSettings().value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&] { pf::ui::applyTheme(saved); });
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        for (const auto theme : {"light", "dark"})
+        {
+            pf::ui::applyTheme(theme);
+            w.selectPage(1);
+            for (const auto& name : {"showRapids", "showAllTransitions"})
+            {
+                const auto key = QString::fromLatin1(name);
+                auto* control = w.findChild<QToolButton*>(key);
+                QVERIFY(control && control->isVisible());
+                for (bool state : {false, true})
+                {
+                    control->setChecked(!state);
+                    QTest::mouseClick(control, Qt::LeftButton, Qt::NoModifier, QPoint(2, control->height() / 2));
+                    QCOMPARE(control->isChecked(), state);
+                    const auto img = control->grab().toImage();
+                    int pixels = 0;
+                    for (int x = 0; x < img.width(); ++x)
+                        pixels += img.pixelColor(x, 1) == pf::ui::accentColor();
+                    const auto span = control->fontMetrics().horizontalAdvance(control->text()) +
+                                      (control->icon().isNull() ? 0 : 21);
+                    QCOMPARE(pixels, state ? img.width() : 0);
+                    QVERIFY(control->width() >= span + 12);
+                }
+                if (key == "showRapids")
+                {
+                    const auto icon = control->icon().pixmap(QSize(16, 16), 2.).toImage();
+                    QVERIFY(!icon.isNull());
+                    QCOMPARE(icon.pixelColor(icon.width() / 4, icon.height() / 2), pf::ui::rapidColor());
+                    QCOMPARE(icon.pixelColor(icon.width() / 2, icon.height() / 2).alpha(), 0);
+                }
+            }
+        }
+    }
+
+    void dimensionSelectionAndDisclosures()
+    {
+        const auto previous = QSettings().value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard([&] { pf::ui::applyTheme(previous); });
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto sample = qEnvironmentVariable("PARAMFORGE_CARD_SAMPLE");
+        QVERIFY(w.openProject(sample.isEmpty() ? QFINDTESTDATA("data/step/flanged-shaft.step") : sample));
+        auto* view = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* panel = view->dimensionPanel();
+        const auto profile = pf::profileOf(w.parameters());
+        auto* row = panel->row(profile.outer.at(std::min(qsizetype(2), profile.outer.size() - 1)).id + "/diameter");
+        auto* nav = w.findChild<QWidget*>("navigationSidebar")->findChild<QScrollArea*>();
+        QVERIFY(row && nav);
+        for (const auto theme : {"dark", "light"})
+        {
+            pf::ui::applyTheme(theme);
+            w.resize(w.minimumSize());
+            w.selectPage(0);
+            view->showDrawingSize(profile.outer.first().id, true);
+            panel->focusRow(row);
+            QTest::mouseClick(row->dimensionValue, Qt::LeftButton);
+            QCOMPARE(panel->editingRow(), row);
+            auto* marker = panel->findChild<QWidget*>("dimensionSelectionMarker");
+            QVERIFY(marker && marker->isVisible());
+            QCOMPARE(marker->grab().toImage().pixelColor(1, marker->height() / 2), pf::ui::accentColor());
+            QCOMPARE(marker->geometry().left(), pf::ui::StateStripeGap);
+            const auto rowCenter = row->mapTo(marker->parentWidget(), row->rect().center()).y();
+            QVERIFY(marker->geometry().top() <= rowCenter && rowCenter <= marker->geometry().bottom());
+            // Moving from the value button to the name and scrolling with a stationary mouse
+            // must leave exactly one hover target in this list.
+            auto* scroll = row->parentWidget()->parentWidget();
+            auto pointAt = [&](QPoint point) {
+                QTest::mouseMove(w.windowHandle(), scroll->mapTo(&w, point));
+                QApplication::processEvents();
+                QWidget* at = scroll->childAt(point);
+                while (at && !qobject_cast<pf::ui::ParameterRow*>(at))
+                    at = at->parentWidget();
+                for (auto* candidate : panel->rows())
+                    QCOMPARE(candidate->property("dimensionHover").toBool(), candidate == at);
+            };
+            const QPoint anchor(8, scroll->height() / 2);
+            pointAt(anchor);
+            pointAt(QPoint(scroll->width() - 12, anchor.y()));
+            auto* listArea = panel->findChild<QScrollArea*>();
+            auto* bar = listArea->verticalScrollBar();
+            const int oldScroll = bar->value();
+            bar->setValue(std::min(oldScroll + 23, bar->maximum()));
+            pointAt(QPoint(scroll->width() - 12, anchor.y()));
+            bar->setValue(oldScroll);
+            qInfo("Rendered selection at DPR %.2f", panel->devicePixelRatioF());
+            const auto selectedPixels = panel->findChild<QWidget*>("partParameters")->grab().toImage();
+            const int markerY = qRound(rowCenter * selectedPixels.devicePixelRatio());
+            const int start = qRound(pf::ui::StateStripeGap * selectedPixels.devicePixelRatio());
+            for (int x = start; x < start + 3; ++x)
+                QCOMPARE(selectedPixels.pixelColor(x, markerY), pf::ui::accentColor());
+            QVERIFY(selectedPixels.pixelColor(start - 1, markerY) != pf::ui::accentColor());
+            QVERIFY(selectedPixels.pixelColor(start + 3, markerY) != pf::ui::accentColor());
+            chooseStandard(panel->editor(), "h8");
+            QTRY_VERIFY(w.isReady());
+            showGrades(panel->editor());
+            auto* grades = panel->editor()->standards;
+            const QRect grade = grades->visualItemRect(grades->currentItem());
+            const auto image = grades->viewport()->grab().toImage();
+            const auto gradePixel = grade.topLeft() + QPoint(1, 1);
+            QVERIFY(image.pixelColor(gradePixel * image.devicePixelRatio()) != pf::ui::selection());
+            QVERIFY(w.pageButtons[2]->isVisible());
+            QTRY_VERIFY(!nav->verticalScrollBar()->isVisible() && nav->verticalScrollBar()->maximum() == 0);
+            auto* flat = view->findChild<QToolButton*>("profileview2D");
+            auto* solid = view->findChild<QToolButton*>("profileview3D");
+            const auto line = [](QWidget* button) {
+                const auto image = button->grab().toImage();
+                return image.pixelColor(image.width() / 2, 0);
+            };
+            QCOMPARE(flat->geometry().right() + 1, solid->geometry().left());
+            for (auto* mode : {solid, flat})
+            {
+                QTest::mouseClick(mode, Qt::LeftButton);
+                QCOMPARE(line(mode), pf::ui::accentColor());
+                QCOMPARE(line(mode == solid ? flat : solid), pf::ui::inactiveStripeColor());
+            }
+            screenshot(w, QString("dimensions-compact-") + theme);
+            w.resize(1260, 800);
+            QApplication::processEvents();
+            screenshot(w, QString("dimensions-") + theme);
+            w.selectMachiningSection(3);
+            auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+            pf::ui::ChoiceList* choice = nullptr;
+            for (auto* candidate : tech->findChildren<pf::ui::ChoiceList*>())
+                if (candidate->isVisible() && candidate->isEnabled() && candidate->count() > 0)
+                {
+                    choice = candidate;
+                    break;
+                }
+            QVERIFY(choice);
+            auto arrowImage = [&]
+            {
+                return choice->grab(QRect(choice->width() - 22, choice->height() / 2 - 5, 20, 10)).toImage();
+            };
+            const auto closed = arrowImage();
+            QTest::mouseClick(choice, Qt::LeftButton);
+            QTRY_VERIFY(choice->popupWidget()->isVisible());
+            QTRY_VERIFY(arrowImage() != closed);
+            screenshot(w, QString("transition-list-open-") + theme);
+            QTest::keyClick(choice->popupWidget(), Qt::Key_Escape);
+            QTRY_VERIFY(!choice->popupWidget()->isVisible());
+            QTRY_COMPARE(arrowImage(), closed);
+        }
+    }
+
+    void cardPreviewMatchesProgram()
+    {
+        pf::ui::Window w;
+        w.resize(1110, 715);
+        QVERIFY(showActive(w));
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        w.setParameters(pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step")), false);
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(1);
+        auto* docs = w.findChild<pf::ui::DocumentationView*>();
+        auto* rows = docs->findChild<QTableWidget*>("cardRows");
+        auto* open = docs->findChild<QPushButton*>("openCardDimensions");
+        auto* show = docs->findChild<QPushButton*>("showCardFrames");
+        auto* frames = docs->findChild<QPlainTextEdit*>("cardFrames");
+        QVERIFY(rows && open && show && frames);
+        const auto fullWidth = rows->width();
+        open->click();
+        QTRY_VERIFY(rows->width() < fullWidth);
+        auto* drawing = docs->findChild<QWidget*>("cardDimensionsPane");
+        QVERIFY(drawing && drawing->isVisible() && !drawing->isWindow());
+        QVERIFY(rows->mapTo(docs, rows->rect().topRight()).x() < drawing->mapTo(docs, QPoint()).x());
+        bool several = false;
+        for (const auto& program : w.currentProject()->programs)
+            for (const auto& step : program.transitions)
+            {
+                const auto labels = rows->findItems(step.id + " ", Qt::MatchStartsWith);
+                QCOMPARE(labels.size(), 1);
+                const auto* label = labels.first();
+                QVERIFY(label->toolTip().contains("Операция " + program.setupId + " · переход "));
+                const auto extra = label->data(Qt::AccessibleDescriptionRole).toString();
+                if (step.passCount() > 1)
+                {
+                    several = true;
+                    QVERIFY(extra.contains("Проходов — " + QString::number(step.passCount())));
+                }
+                else
+                    QVERIFY(!extra.contains("Проходов"));
+            }
+        QVERIFY(several);
+        QSignalSpy selection(docs, &pf::ui::DocumentationView::surfacesChanged);
+        for (const auto& program : w.currentProject()->programs)
+        {
+            const auto& step = program.transitions.back();
+            int row = 0;
+            while (row < rows->rowCount() && !rows->item(row, 0)->text().startsWith(step.id + " "))
+                ++row;
+            QVERIFY(row < rows->rowCount());
+            rows->setCurrentCell(row, 0);
+            QVERIFY(!selection.isEmpty() && selection.last().first().toStringList().contains(step.surface));
+            QVERIFY(show->isVisible() && show->text().contains(program.setupId));
+            if (!frames->isVisible())
+                show->click();
+            QStringList expected;
+            const auto lines = program.text.split('\n');
+            for (const auto& move : program.verification.moves)
+                if (step.blocks.contains(move.line))
+                    expected << lines.at(move.physicalLine - 1).trimmed();
+            QVERIFY(!expected.isEmpty() && frames->isVisible());
+            QCOMPARE(frames->toPlainText(), expected.join('\n'));
+        }
+        w.selectDocumentationSection(0);
+        rows->setCurrentCell(0, 0);
+        QVERIFY(!show->isVisible() && !frames->isVisible() && frames->toPlainText().isEmpty());
+        QVERIFY(selection.last().first().toStringList().isEmpty());
+        rows->setCurrentCell(1, 0);
+        QVERIFY(selection.last().first().toStringList().size() > 1);
+        QCOMPARE(frames->toPlainText().trimmed(), w.currentProject()->programs.front().text.trimmed().replace("\r\n", "\n"));
+        open->click();
+        QTRY_COMPARE(rows->width(), fullWidth);
+    }
+
+    void cardDimensionsWindowLifecycle()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto sample = qEnvironmentVariable("PARAMFORGE_CARD_SAMPLE");
+        QVERIFY(w.openProject(sample.isEmpty() ? QFINDTESTDATA("data/step/flanged-shaft.step") : sample));
+        QTRY_VERIFY(w.isReady());
+        auto* main = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* owner = main->parentWidget();
+        auto* panelOwner = main->dimensionPanel()->parentWidget();
+        auto* docs = w.findChild<pf::ui::DocumentationView*>();
+        auto* button = docs->findChild<QPushButton*>("openCardDimensions");
+        const auto line = [](QPushButton* b)
+        {
+            const auto image = b->grab().toImage();
+            return image.pixelColor(image.width()/2, 0);
+        };
+        for (int card : {0, 1})
+        {
+            w.selectDocumentationSection(card);
+            for (bool byLink : {false, true})
+            {
+                QVERIFY(!button->isChecked());
+                QVERIFY(line(button) != pf::ui::inactiveStripeColor() && line(button) != pf::ui::accentColor());
+                auto* rows = docs->findChild<QTableWidget*>("cardRows");
+                QString missingSize;
+                auto clickSize = [&]
+                {
+                    const QString key = "geometry.length";
+                    for (int i = 0; i < rows->rowCount(); ++i)
+                    {
+                        if (!rows->item(i, 1)->data(Qt::UserRole + 1).toString().contains("href=\"" + key + "\""))
+                            continue;
+                        rows->scrollToItem(rows->item(i, 1));
+                        QApplication::processEvents();
+                        const auto pos = cardLinkPoint(rows, i, key);
+                        if (!rows->viewport()->rect().contains(pos))
+                        {
+                            missingSize = QString("Карта %1, строка %2: ссылка (%3, %4), видимая высота %5")
+                                .arg(card).arg(i).arg(pos.x()).arg(pos.y()).arg(rows->viewport()->height());
+                            return false;
+                        }
+                        QTest::mouseClick(rows->viewport(), Qt::LeftButton, {}, pos);
+                        return true;
+                    }
+                    missingSize = QString("Карта %1: среди %2 строк нет ссылки %3, проект готов: %4")
+                        .arg(card).arg(rows->rowCount()).arg(key).arg(w.isReady());
+                    return false;
+                };
+                if (byLink)
+                {
+                    QVERIFY2(clickSize(), qPrintable(missingSize));
+                    QTRY_VERIFY(w.findChild<QWidget*>("cardDimensionsPane"));
+                }
+                else
+                    QTest::mouseClick(button, Qt::LeftButton);
+                auto* dialog = w.findChild<QWidget*>("cardDimensionsPane");
+                QVERIFY(dialog && dialog->isVisible() && dialog->window() == &w);
+                QCOMPARE(line(button), pf::ui::accentColor());
+                auto* copy = dialog->findChild<pf::ui::ProfileView*>("cardProfile");
+            auto* toggleSizes = dialog->findChild<QToolButton*>("cardDimensionsTab");
+            QVERIFY(toggleSizes && toggleSizes->width() > toggleSizes->height());
+            QCOMPARE(toggleSizes->isChecked(), copy->dimensionPanel()->isVisible());
+            const bool wasOpen = toggleSizes->isChecked();
+                    QCoreApplication::processEvents();
+                    const auto tabPosition = toggleSizes->mapTo(&w, QPoint());
+                    QTest::mouseClick(toggleSizes, Qt::LeftButton);
+                    QCoreApplication::processEvents();
+                    QCOMPARE(toggleSizes->mapTo(&w, QPoint()), tabPosition);
+            QCOMPARE(copy->dimensionPanel()->isVisible(), !wasOpen);
+            QCOMPARE(toggleSizes->isChecked(), !wasOpen);
+                    QTest::mouseClick(toggleSizes, Qt::LeftButton);
+                    QCoreApplication::processEvents();
+                    QCOMPARE(toggleSizes->mapTo(&w, QPoint()), tabPosition);
+            QCOMPARE(copy->dimensionPanel()->isVisible(), wasOpen);
+                QVERIFY(copy && copy != main);
+                QCOMPARE(owner, main->parentWidget());
+                QCOMPARE(panelOwner, main->dimensionPanel()->parentWidget());
+                auto* flat = copy->findChild<QToolButton*>("profileview2D");
+                auto* solid = copy->findChild<QToolButton*>("profileview3D");
+                auto* model = copy->findChild<pf::ui::Part3D*>();
+                QVERIFY(flat && solid && model);
+                QTest::mouseClick(solid, Qt::LeftButton);
+                QTRY_VERIFY(model->isValid() && model->isVisible());
+                QVERIFY(!model->grabFramebuffer().isNull());
+                QTest::mouseClick(flat, Qt::LeftButton);
+                QVERIFY(!model->isVisible());
+                QVERIFY2(clickSize(), qPrintable(missingSize));
+                QTRY_VERIFY(copy->dimensionPanel()->editingRow());
+                QCOMPARE(w.findChild<QWidget*>("cardDimensionsPane"), dialog);
+                QCOMPARE(copy->dimensionPanel()->editingRow()->key, QString("total"));
+                if (card == 0 && byLink)
+                {
+                    const auto profile = pf::profileOf(w.parameters());
+                    const auto& land = profile.outer.first();
+                    copy->showDrawingSize(land.id, false);
+                    auto* nominal = copy->dimensionPanel()->editor()->nominal;
+                    nominal->selectAll();
+                    QTest::keyClicks(nominal, QString::number(land.length.nominal + 1));
+                    QTRY_VERIFY(w.isReady());
+                    QCOMPARE(pf::profileOf(w.parameters()).total(), profile.total() + 1);
+                    QVERIFY(rows->currentItem());
+                    QVERIFY(rows->item(rows->currentRow(), 1)->text().contains(pf::localized(profile.total() + 1)));
+                }
+                QPointer<QWidget> tolerancePanel;
+                const bool closeWithTolerance = card == 1 && byLink;
+                if (closeWithTolerance)
+                {
+                    const auto land = pf::profileOf(w.parameters()).outer.first();
+                    copy->showDrawingSize(land.id, false);
+                    auto* pane = copy->dimensionPanel()->editor();
+                    QTest::mouseClick(pane->toleranceToggle, Qt::LeftButton);
+                    for (auto* popup : w.findChildren<QFrame*>("dimensionTolerancePanel"))
+                        if (popup->isVisible())
+                            tolerancePanel = popup;
+                    QVERIFY(tolerancePanel && tolerancePanel->isVisible());
+                    QCOMPARE(tolerancePanel->window(), &w);
+                    QTest::mouseClick(pane->upper, Qt::LeftButton);
+                    QTest::keyClick(pane->upper, Qt::Key_A, Qt::ControlModifier);
+                    QTest::keyClicks(pane->upper, "0,025");
+                    QCOMPARE(pf::profileOf(w.parameters()).outer.first().length.upper, .025);
+                    QVERIFY(pane->upper->hasFocus());
+                }
+                QTest::mouseClick(button, Qt::LeftButton);
+                QTRY_VERIFY(!w.findChild<QWidget*>("cardDimensionsPane"));
+                if (closeWithTolerance)
+                {
+                    QTRY_VERIFY(tolerancePanel.isNull());
+                    QCOMPARE(pf::profileOf(w.parameters()).outer.first().length.upper, .025);
+                }
+                QVERIFY(!button->isChecked());
+            }
+        }
+    }
+
+    void cardZoomAndScrolling()
+    {
+        QSettings prefs;
+        const auto original = prefs.value("documentation/zoom");
+        const auto theme = prefs.value("appearance/theme", "system").toString();
+        const auto restore = qScopeGuard(
+            [&]
+            {
+                if (original.isValid())
+                    prefs.setValue("documentation/zoom", original);
+                else
+                    prefs.remove("documentation/zoom");
+                pf::ui::applyTheme(theme);
+            });
+        auto generated = pf::generate(pf::Parameters{});
+        QVERIFY(generated.ok());
+        for (const auto& palette : {"light", "dark"})
+        {
+            pf::ui::applyTheme(palette);
+            for (const bool large : {false, true})
+            {
+                pf::ui::DocumentationView view;
+                view.resize(650, 340);
+                if (large)
+                    view.showMaximized();
+                else
+                    view.show();
+                view.setProject(*generated.project);
+                view.setCard(1);
+                auto* rows = view.findChild<QTableWidget*>("cardRows");
+                auto* scale = view.findChild<QPushButton*>("cardZoom");
+                auto* bar = rows->verticalScrollBar();
+                auto roll = [&](int angle, int pixels, Qt::KeyboardModifiers keys = {})
+                {
+                    auto point = rows->viewport()->rect().center();
+                    QWheelEvent e(point, rows->viewport()->mapToGlobal(point), {0, pixels}, {0, angle}, Qt::NoButton,
+                                  keys, Qt::NoScrollPhase, false);
+                    QApplication::sendEvent(rows->viewport(), &e);
+                };
+                QTest::qWait(30);
+                QVERIFY(!view.findChild<QPushButton*>("resetCardZoom"));
+                auto* input = view.findChild<QLineEdit*>("cardZoomInput");
+                auto* strip = view.findChild<QWidget*>("cardToolbar");
+                QVERIFY(input && strip);
+                QCOMPARE(strip->height(), pf::ui::SidebarBandHeight + 1);
+                auto* menu = scale->menu();
+                QVERIFY(menu && menu->objectName() == "cardZoomMenu");
+                const auto openMenu = [&] {
+                    const auto previous = scale->text();
+                    QTest::mouseClick(scale, Qt::LeftButton);
+                    QTRY_VERIFY(menu->isVisible());
+                    QCOMPARE(scale->text(), previous);
+                };
+                const auto pick = [&](int percent) {
+                    openMenu();
+                    for (auto* action : menu->actions())
+                        if ((percent && action->data().toInt() == percent) ||
+                            (!percent && action->objectName() == "cardZoomCustom"))
+                        {
+                            QTest::mouseClick(menu, Qt::LeftButton, Qt::NoModifier, menu->actionGeometry(action).center());
+                            QTRY_VERIFY(!menu->isVisible());
+                            return;
+                        }
+                    QFAIL("Нет пункта в меню масштаба");
+                };
+                const auto standardZoom = [&] {
+                    pick(100);
+                    QCOMPARE(scale->text(), QString("100 %"));
+                    const auto pixels = scale->grab().toImage();
+                    const auto stripe = pixels.pixelColor(pixels.width() / 2, 0);
+                    QVERIFY(stripe != pf::ui::inactiveStripeColor() && stripe != pf::ui::accentColor());
+                    QVERIFY(scale->isVisible() && !input->isVisible());
+                };
+                standardZoom();
+                QCOMPARE(scale->cursor().shape(), Qt::PointingHandCursor);
+                const auto zoomSize = scale->size();
+                pick(0);
+                QTRY_VERIFY(input->isVisible());
+                QCOMPARE(input->selectedText(), QString("100"));
+                QTest::keyClicks(input, "125 %");
+                QTest::keyClick(input, Qt::Key_Return);
+                QCOMPARE(scale->text(), QString("125 %"));
+                QVERIFY(!scale->isChecked());
+                roll(120, 0, Qt::ControlModifier);
+                QCOMPARE(scale->text(), QString("135 %"));
+                QCOMPARE(scale->size(), zoomSize);
+                pick(0);
+                QTRY_VERIFY(input->isVisible());
+                QCOMPARE(input->selectedText(), QString("135"));
+                QTest::keyClicks(input, "87");
+                QTest::keyClick(input, Qt::Key_Escape);
+                QCOMPARE(scale->text(), QString("135 %"));
+                standardZoom();
+                QVERIFY(!scale->isChecked());
+                pick(110);
+                QCOMPARE(scale->text(), QString("110 %"));
+                const auto active = scale->grab().toImage();
+                QVERIFY(active.pixelColor(active.width() / 2, 0) != pf::ui::accentColor());
+                standardZoom();
+                openMenu();
+                QTest::keyClick(menu, Qt::Key_Escape);
+                QCOMPARE(scale->text(), QString("100 %"));
+                QTest::keyClick(scale, Qt::Key_F2);
+                QVERIFY(input->isVisible());
+                QTest::keyClicks(input, "300");
+                QTest::keyClick(input, Qt::Key_Return);
+                QVERIFY(input->isVisible());
+                QTest::keyClick(input, Qt::Key_Escape);
+                QCOMPARE(scale->text(), QString("100 %"));
+                roll(1200, 0, Qt::ControlModifier);
+                QCOMPARE(scale->text(), QString("200 %"));
+                pf::ui::DocumentationView reopened;
+                QCOMPARE(reopened.findChild<QPushButton*>("cardZoom")->text(), QString("200 %"));
+                roll(1200, 0, Qt::ControlModifier);
+                QCOMPARE(scale->text(), QString("250 %"));
+                roll(-3600, 0, Qt::ControlModifier);
+                QCOMPARE(scale->text(), QString("70 %"));
+                standardZoom();
+                if (large)
+                    continue;
+                bar->setValue(0);
+                roll(-120, 0);
+                QTRY_VERIFY_WITH_TIMEOUT(bar->value() > 0, 120);
+                const int moving = bar->value();
+                roll(-120, 0);
+                QTest::qWait(175);
+                QVERIFY(bar->value() > moving);
+                const int down = bar->value();
+                roll(120, 0);
+                QTest::qWait(175);
+                QVERIFY(bar->value() < down);
+                const int initial = bar->value();
+                roll(0, -7);
+                QCOMPARE(bar->value(), initial + 7);
+            }
+        }
+    }
+
+    void cardsAfterInvalidStock_data()
+    {
+        QTest::addColumn<QString>("partFile");
+        QTest::newRow("step") << QFINDTESTDATA("data/step/flanged-shaft.step");
+        const auto sample = qEnvironmentVariable("PARAMFORGE_CARD_SAMPLE");
+        if (!sample.isEmpty())
+            QTest::newRow("saved") << sample;
+    }
+    void cardsAfterInvalidStock()
+    {
+        QFETCH(QString, partFile);
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        QVERIFY(w.openProject(partFile));
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(1);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        auto* mode = tech->findChild<QCheckBox*>("profile_autoBlankLength");
+        auto* length = tech->findChild<QDoubleSpinBox*>("profile_blankLength");
+        auto* rows = w.findChild<QTableWidget*>("cardRows");
+        QVERIFY(mode && mode->isChecked() && length && rows);
+        mode->click();
+        length->setValue(1.);
+        QVERIFY(!w.isReady());
+        auto* notice = w.findChild<QLabel*>("cardCalculationState");
+        auto* fix = w.findChild<QPushButton*>("cardShowProblems");
+        auto* reset = w.findChild<QPushButton*>("resetCardEdits");
+        QVERIFY(notice && fix && reset);
+        for (int card : {0, 1})
+        {
+            w.selectDocumentationSection(card);
+            QTRY_VERIFY(rows->isVisible() && rows->rowCount() > 0);
+            QVERIFY(notice->isVisible() && notice->text().contains("предыдущего расчёта"));
+            QVERIFY(fix->isVisible() && rows->isEnabled() && !reset->isEnabled());
+            for (int i = 0; i < rows->rowCount(); ++i)
+                QVERIFY(!rows->item(i, 1)->data(Qt::UserRole + 1).toString().contains("href="));
+            QTest::mouseDClick(rows->viewport(), Qt::LeftButton, {}, rows->visualItemRect(rows->item(0, 1)).center());
+            QVERIFY(!rows->cellWidget(0, 1));
+            const auto name = card == 0 ? QStringLiteral("previous-route-card") : QStringLiteral("previous-operation-card");
+            screenshot(w, QString(QTest::currentDataTag()) == "step" ? name : name + "-saved");
+        }
+        QVERIFY(!w.exportTo(tmp.path()));
+        fix->click();
+        QTRY_VERIFY(length->isVisible() && length->hasFocus());
+        const auto invalidFile = tmp.filePath("Короткая заготовка.pfpart");
+        QVERIFY(w.saveProject(invalidFile));
+        QVERIFY(w.openProject(invalidFile));
+        w.selectDocumentationSection(1);
+        QTRY_VERIFY(notice->isVisible() && notice->text().contains("ещё не сформирована"));
+        QCOMPARE(rows->rowCount(), 0);
+        fix->click();
+        QTRY_VERIFY(length->hasFocus());
+        mode->click();
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(1);
+        QVERIFY(!notice->isVisible() && rows->rowCount() > 0 && reset->isEnabled());
+        QVERIFY(w.exportTo(tmp.path()));
+    }
+
+    void documentationBindings()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        testDocumentationEditor(w);
+    }
+    void kitMovePreservesOtherFiles()
+    {
+        QTemporaryDir tmp;
+        QDir root(tmp.path());
+        QVERIFY(root.mkpath("a/Комплект 3"));
+        QVERIFY(root.mkpath("b"));
+        const QDir origin(root.filePath("a/Комплект 3"));
+        QStringList files;
+        for (const auto& name : {QString("карта.docx"), QString("010.MPF"), QString("заметки.txt")})
+        {
+            QFile file(origin.filePath(name));
+            QVERIFY(file.open(QIODevice::NewOnly | QIODevice::WriteOnly));
+            QCOMPARE(file.write(name.toUtf8()), name.toUtf8().size());
+            if (!name.endsWith(".txt"))
+                files << file.fileName();
+        }
+        QCOMPARE(pf::moveExportedKit(files, root.filePath("a")), files);
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, pf::moveExportedKit(files, origin.path()));
+#ifdef Q_OS_WIN
+        const auto lockedPath = files.last().toStdWString();
+        HANDLE lock = CreateFileW(lockedPath.c_str(), GENERIC_READ, FILE_SHARE_READ, nullptr, OPEN_EXISTING, 0, nullptr);
+        QVERIFY(lock != INVALID_HANDLE_VALUE);
+        const auto unlock = qScopeGuard([&] { if (lock != INVALID_HANDLE_VALUE) CloseHandle(lock); });
+        QVERIFY_THROWS_EXCEPTION(std::runtime_error, pf::moveExportedKit(files, root.filePath("b")));
+        QVERIFY(QFileInfo::exists(files.first()) && QFileInfo::exists(files.last()));
+        QVERIFY(!root.exists("b/Комплект 3"));
+        CloseHandle(lock);
+        lock = INVALID_HANDLE_VALUE;
+#endif
+        const auto moved = pf::moveExportedKit(files, root.filePath("b"));
+        QCOMPARE(moved.size(), files.size());
+        for (int i = 0; i < files.size(); ++i)
+        {
+            QVERIFY(!QFileInfo::exists(files[i]));
+            QFile outputFile(moved[i]);
+            QVERIFY(outputFile.open(QIODevice::ReadOnly));
+            QCOMPARE(outputFile.readAll(), QFileInfo(files[i]).fileName().toUtf8());
+        }
+        QCOMPARE(origin.entryList(QDir::Files), QStringList{"заметки.txt"});
+    }
+    void insertAndMoveCardRows()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(0);
+        auto* rows = w.findChild<QTableWidget*>("cardRows");
+        auto* add = w.findChild<QPushButton*>("addCardRow");
+        auto* up = w.findChild<QPushButton*>("cardMoveUp");
+        auto* down = w.findChild<QPushButton*>("cardMoveDown");
+        QVERIFY(rows && add && up && down);
+        QTRY_VERIFY(rows->isVisible() && add->isVisible() && add->isEnabled());
+        const int standard = rows->rowCount();
+        const auto source = w.currentProject()->programs.first().text;
+        const auto focus = [&](const QString& key)
+        {
+            for (int i = 0; i < rows->rowCount(); ++i)
+                if (rows->item(i, 0)->data(Qt::UserRole).toString() == key)
+                {
+                    rows->setCurrentCell(i, 0);
+                    rows->scrollToItem(rows->item(i, 0));
+                    return i;
+                }
+            return -1;
+        };
+        QCOMPARE(focus("mk/010"), 1);
+        QVERIFY(up->isHidden() && down->isHidden());
+        const auto titleText = QStringLiteral("Промежуточный контроль");
+        const auto stepText = QStringLiteral("Измерить диаметр отверстия.\nЗаписать результат в журнал.");
+        const auto fill = [&](bool okCard, bool editing, bool cancel)
+        {
+            QTimer::singleShot(40, &w, [&, okCard, editing, cancel]
+            {
+                auto* dialog = w.findChild<QDialog*>("cardAdditionDialog");
+                QVERIFY(dialog);
+                const auto cleanup = qScopeGuard([&] { if (dialog->isVisible()) dialog->reject(); });
+                auto* title = dialog->findChild<QLineEdit*>("additionTitle");
+                auto* place = dialog->findChild<QLineEdit*>("additionWorkplace");
+                auto* steps = dialog->findChild<QPlainTextEdit*>("additionSteps");
+                auto* box = dialog->findChild<QDialogButtonBox*>();
+                auto* route = dialog->findChild<QListWidget*>("additionPosition");
+                auto* placement = dialog->findChild<QLabel*>("additionPlacement");
+                QVERIFY(title && steps && place && box && route && placement);
+                QVERIFY(!placement->text().isEmpty());
+                const auto before = route->currentItem()->text();
+                if (!okCard)
+                {
+                    QCOMPARE(route->count(), standard + 1);
+                    QCOMPARE(route->currentRow(), 2);
+                    QVERIFY(before.startsWith("010"));
+                    const QRect second = route->visualItemRect(route->item(2));
+                    const QString next = route->item(3)->text();
+                    QVERIFY(route->item(1)->text().startsWith("005"));
+                    const auto first = route->visualItemRect(route->item(0)).center();
+                    QTest::mouseClick(route->viewport(), Qt::LeftButton, Qt::NoModifier, first);
+                    QCOMPARE(route->currentRow(), 0);
+                    QCOMPARE(route->item(0)->text(), QString());
+                    QCOMPARE(placement->text(), QString("Перед 005"));
+                    QVERIFY(route->visualItemRect(route->item(0)).height() < route->fontMetrics().height());
+                    QVERIFY(route->item(1)->text().startsWith("005"));
+                    QCOMPARE(route->item(2)->text(), before);
+                    QCOMPARE(route->item(3)->text(), next);
+                    QCOMPARE(route->visualItemRect(route->item(2)), second);
+                    const auto line = route->viewport()->grab().toImage();
+                    const auto y = qRound((route->visualItemRect(route->item(0)).bottom()) * line.devicePixelRatio());
+                    QCOMPARE(line.pixelColor(line.width() / 2, y), pf::ui::accentColor());
+                    if (!editing)
+                    {
+                        const auto dest = route->visualItemRect(route->item(2)).center();
+                        QTest::mousePress(route->viewport(), Qt::LeftButton, Qt::NoModifier, first);
+                        QTest::mouseMove(route->viewport(), dest, 10);
+                        QTest::mouseRelease(route->viewport(), Qt::LeftButton, Qt::NoModifier, dest);
+                        QCOMPARE(route->currentRow(), 2);
+                        QTest::keyClick(route, Qt::Key_Up);
+                        QCOMPARE(route->currentRow(), 1);
+                        QTest::keyClick(route, Qt::Key_Down);
+                        QCOMPARE(route->currentRow(), 2);
+                    }
+                }
+                auto* confirm = box->button(QDialogButtonBox::Ok);
+                QCOMPARE(confirm->isEnabled(), editing);
+                QCOMPARE(place->isVisible(), !okCard);
+                if (editing)
+                {
+                    QCOMPARE(steps->toPlainText(), stepText);
+                    QCOMPARE(title->text(), titleText);
+                    QCOMPARE(place->text(), QString("Пост контроля"));
+                    place->setText("Измерительный пост");
+                }
+                else
+                {
+                    if (okCard)
+                        QVERIFY(before.contains("015"));
+                    title->setText(okCard ? "Визуальный контроль" : titleText);
+                    QCOMPARE(route->currentItem()->text(), before);
+                    QVERIFY(!confirm->isEnabled());
+                    if (!okCard)
+                        place->setText("Пост контроля");
+                    steps->setPlainText(okCard ? "Осмотреть поверхность." : stepText);
+                    QVERIFY(confirm->isEnabled());
+                }
+                if (cancel)
+                    dialog->reject();
+                else
+                    QTest::mouseClick(confirm, Qt::LeftButton);
+            });
+        };
+        fill(false, false, true);
+        QTest::mouseClick(add, Qt::LeftButton);
+        QVERIFY(pf::cardAdditions(w.parameters()).isEmpty());
+        QCOMPARE(rows->rowCount(), standard);
+        fill(false, false, false);
+        QTest::mouseClick(add, Qt::LeftButton);
+        QTRY_COMPARE(rows->rowCount(), standard + 1);
+        QCOMPARE(rows->currentRow(), 2);
+        const auto operationKey = rows->item(2, 0)->data(Qt::UserRole).toString();
+        QVERIFY(rows->item(2, 0)->text().startsWith("015"));
+        QVERIFY(rows->item(2, 0)->data(Qt::AccessibleDescriptionRole).toString().contains("Добавлено"));
+        QVERIFY(rows->item(2, 1)->text().contains("2. Записать"));
+        QVERIFY(up->isVisible() && down->isVisible());
+        screenshot(w, "inserted-operation");
+        QTest::mouseClick(down, Qt::LeftButton);
+        QCOMPARE(rows->currentRow(), 3);
+        QVERIFY(rows->item(3, 0)->text().startsWith("020"));
+        QTest::keyClick(rows, Qt::Key_Up, Qt::AltModifier);
+        QCOMPARE(rows->currentRow(), 2);
+        fill(false, true, false);
+        auto point = rows->visualItemRect(rows->item(2, 1)).center();
+        QTest::mouseDClick(rows->viewport(), Qt::LeftButton, Qt::NoModifier, point);
+        QCOMPARE(pf::cardAdditions(w.parameters()).first().workplace, QString("Измерительный пост"));
+        QCOMPARE(rows->currentRow(), 0);
+        QVERIFY(rows->item(0, 0)->text().startsWith("005"));
+        QCOMPARE(w.inspection->setupIds(), QStringList({"015", "025"}));
+        auto* selector = w.findChild<pf::ui::SetupSelector*>("fixturePreview");
+        QVERIFY(selector);
+        QCOMPARE(selector->button(0)->text(), "015");
+        QCOMPARE(selector->button(1)->text(), "025");
+        w.selectDocumentationSection(1);
+        rows->setCurrentCell(1, 0);
+        fill(true, false, false);
+        QTest::keyClick(rows, Qt::Key_Insert);
+        QTRY_COMPARE(pf::cardAdditions(w.parameters()).size(), 2);
+        QCOMPARE(rows->currentRow(), 2);
+        QVERIFY(rows->item(2, 1)->text().contains("Осмотреть поверхность."));
+        QVERIFY(w.isReady());
+        QCOMPARE(w.currentProject()->programs.first().setupId, "015");
+        QCOMPARE(pf::cardAdditions(w.parameters()).last().setup, "010");
+        QVERIFY(w.exportTo(tmp.filePath("Карты")));
+        w.selectPage(0);
+        const auto land = pf::profileOf(w.parameters()).outer.first();
+        auto* pane = profileEditor(w, land.id + "/diameter");
+        QVERIFY(pane && pane->nominal);
+        pane->nominal->setFocus();
+        pane->nominal->selectAll();
+        QTest::keyClicks(pane->nominal, "99");
+        QTest::keyClick(pane->nominal, Qt::Key_Return);
+        QTRY_VERIFY(w.isReady() && pf::profileOf(w.parameters()).outer.first().diameter.nominal == 99.);
+        QCOMPARE(pf::cardAdditions(w.parameters()).size(), 2);
+        const auto path = tmp.filePath("Втулка.pfpart");
+        QVERIFY(w.saveProject(path));
+        QVERIFY(w.openProject(path));
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(0);
+        QCOMPARE(focus(operationKey), 0);
+        QCOMPARE(w.inspection->setupIds(), QStringList({"015", "025"}));
+        QCOMPARE(rows->rowCount(), standard + 1);
+        QTimer::singleShot(30, &w, [] {
+            if (auto* message = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+            {
+                for (auto* b : message->buttons())
+                    if (message->buttonRole(b) == QMessageBox::DestructiveRole)
+                    {
+                        b->click();
+                        return;
+                    }
+                message->reject();
+            }
+        });
+        QTest::keyClick(rows, Qt::Key_Delete);
+        QCOMPARE(rows->rowCount(), standard);
+        QCOMPARE(pf::cardAdditions(w.parameters()).size(), 1);
+        QVERIFY(!pf::cardAdditions(w.parameters()).first().route());
+        QCOMPARE(w.inspection->setupIds(), QStringList({"010", "020"}));
+        QVERIFY(w.currentProject()->programs.first().text.contains("TR 010.01"));
+        QVERIFY(source.contains("TR 010.01"));
+        const auto withoutRoute = w.parameters();
+        QTest::keyClick(w.windowHandle(), Qt::Key_Z, Qt::ControlModifier);
+        QTRY_VERIFY(w.isReady() && rows->rowCount() == standard + 1);
+        QCOMPARE(pf::cardAdditions(w.parameters()).size(), 2);
+        QCOMPARE(w.inspection->setupIds(), QStringList({"015", "025"}));
+        QTest::keyClick(w.windowHandle(), Qt::Key_Y, Qt::ControlModifier);
+        QTRY_VERIFY(w.isReady() && rows->rowCount() == standard);
+        QCOMPARE(w.parameters(), withoutRoute);
+        QCOMPARE(w.inspection->setupIds(), QStringList({"010", "020"}));
+
+        // Losing a transition must not silently migrate an instruction to a
+        // different setup. Reattach the same instruction via the UI.
+        auto missing = w.parameters();
+        auto notes = pf::cardAdditions(missing);
+        const auto key = notes.first().key();
+        notes.first().after = "ok/absent";
+        missing.set("cardAdditions", pf::encodeCardAdditions(notes));
+        w.setParameters(missing, false);
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(1);
+        QTRY_VERIFY(focus(key) >= 0);
+        QVERIFY(rows->item(rows->currentRow(), 1)->toolTip().contains("отсутствует"));
+        QTimer::singleShot(40, &w, [&w]
+        {
+            auto* dialog = w.findChild<QDialog*>("cardAdditionDialog");
+            QVERIFY(dialog);
+            const auto cleanup = qScopeGuard([&] { if (dialog->isVisible()) dialog->reject(); });
+            auto* position = dialog->findChild<QListWidget*>("additionPosition");
+            auto* error = dialog->findChild<QLabel*>("additionPositionError");
+            auto* buttons = dialog->findChild<QDialogButtonBox*>();
+            QVERIFY(position && error && buttons);
+            QVERIFY(position->currentRow() < 0 && error->isVisible());
+            QVERIFY(!buttons->button(QDialogButtonBox::Ok)->isEnabled());
+            position->setCurrentRow(1);
+            QVERIFY(!error->isVisible() && buttons->button(QDialogButtonBox::Ok)->isEnabled());
+            QTest::mouseClick(buttons->button(QDialogButtonBox::Ok), Qt::LeftButton);
+        });
+        QTest::keyClick(rows, Qt::Key_F2);
+        QCOMPARE(focus(key), 2);
+        QVERIFY(rows->item(2, 1)->toolTip().isEmpty());
+        QCOMPARE(rows->item(2, 1)->text(), "Осмотреть поверхность.");
+        QVERIFY(w.exportTo(tmp.filePath("После привязки")));
+    }
+    void editedCardSurvivesReopenAndMove()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        pf::ui::Window w;
+        QVERIFY(showActive(w, false));
+        // A local acceptance run can supply a larger adapter; CI uses its shipped sleeve.
+        const auto step = qEnvironmentVariable("PARAMFORGE_CARD_STEP", QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        QVERIFY(w.openProject(step));
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(1);
+        auto* rows = w.findChild<QTableWidget*>("cardRows");
+        QVERIFY(rows && rows->rowCount() > 0);
+        const auto surface = pf::profileOf(w.parameters()).outer.first();
+        const auto binding = pf::cardDimensionKey(surface.id, true, true) + ".specified";
+        const auto cardsBefore = pf::cardDocument(*w.currentProject());
+        const auto target = std::find_if(cardsBefore.rows.cbegin(), cardsBefore.rows.cend(), [&](const auto& row)
+        {
+            return row.card == "ОК" && row.source.contains("{{" + binding + "}}");
+        });
+        QVERIFY(target != cardsBefore.rows.cend());
+        const auto key = target->key;
+        for (int i = 0; i < rows->rowCount(); ++i)
+            if (rows->item(i, 0)->data(Qt::UserRole) == key)
+                rows->selectRow(i);
+        const QString note = " После обработки измерить наружную поверхность со стороны первого торца. "
+                             "Записать результат измерения в карту контроля и осмотреть переход "
+                             "от цилиндрической поверхности к уступу.";
+        const auto source = target->source + note;
+        auto* cell = rows->item(rows->currentRow(), 1);
+        rows->scrollToItem(cell);
+        QTest::mouseDClick(rows->viewport(), Qt::LeftButton, {}, rows->visualItemRect(cell).center());
+        auto* editor = rows->cellWidget(rows->currentRow(), 1)->findChild<QTextEdit*>("cardText");
+        QVERIFY(editor);
+        editor->moveCursor(QTextCursor::End);
+        editor->insertPlainText(note);
+        QTest::keyClick(editor, Qt::Key_Return);
+        QCOMPARE(pf::cardOverrides(w.parameters()).value(key).toString(), source);
+        const auto partPath = tmp.filePath("adapter.pfpart");
+        QVERIFY(w.saveProject(partPath));
+        auto* save = w.findChild<QAction*>("saveProject");
+        QVERIFY(save && !save->isEnabled() && w.findChild<QAction*>("saveProjectAs")->isEnabled());
+        w.selectPage(0);
+        auto* pane = profileEditor(w, surface.id + "/diameter");
+        QVERIFY(pane);
+        pane->nominal->setFocus();
+        pane->nominal->selectAll();
+        QTest::keyClicks(pane->nominal, QString::number(surface.diameter.nominal + 1));
+        QTest::keyClick(pane->nominal, Qt::Key_Return);
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(save->isEnabled());
+        save->trigger();
+        QCOMPARE(w.windowFilePath(), partPath);
+        QVERIFY(!save->isEnabled());
+        QVERIFY(w.openProject(partPath));
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(pf::cardOverrides(w.parameters()).value(key).toString(), source);
+        const auto cards = pf::cardDocument(*w.currentProject());
+        const auto row = std::find_if(cards.rows.cbegin(), cards.rows.cend(), [&](const auto& r) { return r.key == key; });
+        QVERIFY(row != cards.rows.cend());
+        QVERIFY2(row->error.isEmpty(), qPrintable(row->error));
+        QVERIFY2(row->text.contains(pf::localized(surface.diameter.nominal + 1)), qPrintable(row->text));
+        const auto issued = tmp.filePath("До переноса");
+        const auto destination = tmp.filePath("После переноса/Каталог выполненных заказов с длинным именем");
+        QVERIFY(QDir().mkpath(QDir(destination).filePath("Комплект 1")));
+        QVERIFY(w.exportTo(issued));
+        const bool previousDialogs = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restore = qScopeGuard([&] { QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previousDialogs); });
+        bool moved = false, cancelled = false, pathUpdated = false, fullPathShown = false;
+        QTimer::singleShot(0, &w, [&]
+        {
+            auto* result = w.findChild<QDialog*>("exportResult");
+            if (!result)
+                return;
+            auto* move = result->findChild<QPushButton*>("moveExportedKit");
+            if (move)
+            {
+                auto* address = result->findChild<QPushButton*>("kitLocation");
+                const QString original = address ? address->accessibleDescription() : QString();
+                QTimer::singleShot(0, result, [] {
+                    if (auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget()))
+                        dialog->reject();
+                });
+                move->click();
+                cancelled = address && !original.isEmpty() && address->accessibleDescription() == original &&
+                            move->text().isEmpty() && move->width() == move->height() &&
+                            move->height() == address->height() && move->y() == address->y() &&
+                            move->accessibleName() == move->toolTip();
+                QTimer::singleShot(0, result, [&]
+                {
+                    if (auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget()))
+                    {
+                        dialog->setDirectory(destination);
+                        QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+                    }
+                });
+                move->click();
+                auto* files = result->findChild<QListWidget*>("exportedFiles");
+                auto* location = result->findChild<QPushButton*>("kitLocation");
+                const auto expected = QDir::toNativeSeparators(QDir(destination).filePath("Комплект 2"));
+                if (location)
+                {
+                    pathUpdated = location->accessibleDescription() == expected &&
+                                  location->fontMetrics().horizontalAdvance(expected) > location->width();
+                    if (!output.isEmpty())
+                        screenshot(*result, "short-kit-location");
+                    QTimer::singleShot(0, result, [&, expected]
+                    {
+                        auto* menu = qobject_cast<QMenu*>(QApplication::activePopupWidget());
+                        if (!menu)
+                            return;
+                        auto* address = menu->findChild<QTextEdit*>("fullKitLocation");
+                        fullPathShown = address && address->toPlainText() == expected && address->isReadOnly() &&
+                                        !address->verticalScrollBar()->isVisible() &&
+                                        qAbs(address->height() - qCeil(address->document()->size().height())) <= 12 &&
+                                        menu->actions().last()->text() == "Копировать путь";
+                        if (!output.isEmpty())
+                            screenshot(*menu, "full-kit-location");
+                        menu->close();
+                    });
+                    location->click();
+                }
+                moved = files && files->count() == 4;
+                for (int i = 0; files && i < files->count(); ++i)
+                {
+                    const QFileInfo file(files->item(i)->data(Qt::UserRole).toString());
+                    moved &= file.isFile() && file.absoluteDir() == QDir(QDir(destination).filePath("Комплект 2"));
+                }
+            }
+            result->accept();
+        });
+        w.showExportResult();
+        QVERIFY(cancelled);
+        QVERIFY(moved);
+        QVERIFY(pathUpdated);
+        QVERIFY(fullPathShown);
+        QCOMPARE(QSettings().value("files/exportDirectory").toString(), destination);
+        QVERIFY(!QDir(issued).exists("Комплект 1"));
+        // Keep the tested Office documents for the optional visual review.
+        if (!output.isEmpty())
+        {
+            const QDir movedKit(QDir(destination).filePath("Комплект 2"));
+            const QDir report(QDir(output).filePath("edited-card"));
+            QVERIFY(QDir().mkpath(report.path()));
+            for (const auto& file : movedKit.entryList(QDir::Files))
+                QVERIFY(QFile::copy(movedKit.filePath(file), report.filePath(file)));
+        }
+    }
+    void typeKitDestination()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto initial = tmp.filePath("Выпуск"), other = tmp.filePath("Приёмка & контроль");
+        QVERIFY(QDir().mkpath(other + "/Комплект 1"));
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(w.exportTo(initial));
+        const auto preference = [] { return QSettings().value("files/exportDirectory").toString(); };
+        bool moved = false;
+        QTimer::singleShot(30, &w, [&]
+        {
+            auto* dialog = w.findChild<QDialog*>("exportResult");
+            QVERIFY(dialog);
+            const auto close = qScopeGuard([&] { dialog->reject(); });
+            auto* location = dialog->findChild<QPushButton*>("kitLocation");
+            auto* target = dialog->findChild<QLineEdit*>("kitDestination");
+            auto* transfer = dialog->findChild<QPushButton*>("confirmKitMove");
+            auto* files = dialog->findChild<QListWidget*>("exportedFiles");
+            QVERIFY(location && target && transfer && files);
+            const auto current = location->accessibleDescription();
+            const auto pt = location->mapTo(dialog, location->rect().center());
+            QTest::mouseClick(dialog->windowHandle(), Qt::LeftButton, Qt::NoModifier, pt);
+            QTest::mouseDClick(dialog->windowHandle(), Qt::LeftButton, Qt::NoModifier, pt, 20);
+            QVERIFY(target->isVisible() && target->hasSelectedText());
+            QCOMPARE(target->selectedText(), QDir::toNativeSeparators(initial));
+            target->insert(other);
+            QVERIFY(transfer->isVisible() && transfer->isEnabled());
+            QTest::keyClick(target, Qt::Key_Escape);
+            QCOMPARE(location->accessibleDescription(), current);
+            QVERIFY(target->isHidden() && dialog->isVisible() && QDir(current).exists());
+            QCOMPARE(preference(), initial);
+
+            QTest::keyClick(files, Qt::Key_F2);
+            QVERIFY(target->isVisible());
+            target->insert(tmp.filePath("Нет такой папки"));
+            bool rejected = false;
+            QTimer::singleShot(0, dialog, [&]
+            {
+                if (auto* warning = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                {
+                    rejected = true;
+                    warning->accept();
+                }
+            });
+            QTest::mouseClick(transfer, Qt::LeftButton);
+            QVERIFY(rejected && target->isVisible());
+            QCOMPARE(preference(), initial);
+            QVERIFY(QDir(current).exists());
+            target->selectAll();
+            target->insert('"' + QDir::toNativeSeparators(other) + '"');
+            QCOMPARE(preference(), initial);
+            QTest::keyClick(target, Qt::Key_Return);
+            QVERIFY(location->isVisible() && target->isHidden());
+            QCOMPARE(preference(), other);
+            const auto expected = other + "/Комплект 2";
+            QCOMPARE(location->accessibleDescription(), QDir::toNativeSeparators(expected));
+            QVERIFY(!QDir(current).exists() && QDir(other + "/Комплект 1").isEmpty());
+            QCOMPARE(files->count(), 4);
+            for (int i = 0; i < files->count(); ++i)
+            {
+                const auto* item = files->item(i);
+                const QFileInfo file(item->data(Qt::UserRole).toString());
+                QVERIFY(file.isFile() && file.absoluteDir() == QDir(expected));
+                QCOMPARE(item->toolTip(), file.filePath());
+            }
+            moved = true;
+        });
+        w.showExportResult();
+        QVERIFY(moved);
+        QTimer::singleShot(20, &w, [&]
+        {
+            if (auto* dialog = w.findChild<QDialog*>("exportResult"))
+                dialog->reject();
+        });
+        w.exportButton->click();
+        QVERIFY(QDir(other + "/Комплект 3").exists());
     }
     void exportDialogAndImmediateSave()
     {
@@ -1251,7 +11374,9 @@ class UiTests final : public QObject
                                if (!dialog)
                                    return;
                                auto files = dialog->findChild<QListWidget*>("exportedFiles");
-                               inspected = files && files->count() == 4;
+                               inspected = files && files->count() == 4 &&
+                                           files->item(1)->text().contains("010 и 020") &&
+                                           files->item(1)->data(Qt::UserRole).toString().endsWith("Операционная карта.docx");
                                if (files)
                                    for (int i = 0; i < files->count(); ++i)
                                        inspected &= QFileInfo::exists(files->item(i)->data(Qt::UserRole).toString());
@@ -1307,6 +11432,8 @@ class UiTests final : public QObject
             pf::ui::Window w;
             QVERIFY(showActive(w));
             QTRY_VERIFY(w.isReady());
+            QTemporaryDir fixture;
+            QVERIFY(w.saveProject(fixture.filePath("prompt.pfpart")));
             w.editValue("feedFinish", "0,09");
             for (int state = 0; state < 7; ++state)
             {
@@ -1322,29 +11449,41 @@ class UiTests final : public QObject
                     bool inspected = false;
                     QRect bounds, parentBounds;
                     QScreen* screen = nullptr;
-                    QTimer::singleShot(100, &w, [&]
-                    {
-                        if (const auto dialog = w.findChild<QMessageBox*>())
+                    QTimer::singleShot(
+                        100, &w,
+                        [&]
                         {
-                            inspected = dialog->isVisible();
-                            bounds = dialog->frameGeometry();
-                            parentBounds = w.isMinimized() ? w.normalGeometry() : w.frameGeometry();
-                            screen = dialog->screen();
-                            if (!output.isEmpty())
-                                dialog->grab().save(QDir(output).filePath(
-                                    QString("save-prompt-%1-%2-%3.png").arg(theme).arg(state).arg(trigger)));
-                            dialog->reject();
-                        }
-                    });
+                            if (const auto dialog = w.findChild<QMessageBox*>())
+                            {
+                                inspected = dialog->isVisible();
+                                bounds = dialog->frameGeometry();
+                                parentBounds = w.isMinimized() ? w.normalGeometry() : w.frameGeometry();
+                                screen = dialog->screen();
+                                if (!output.isEmpty())
+                                    dialog->grab().save(QDir(output).filePath(
+                                        QString("save-prompt-%1-%2-%3.png").arg(theme).arg(state).arg(trigger)));
+                                dialog->reject();
+                            }
+                        });
                     if (trigger == 0)
                         QVERIFY(!w.close());
                     else
-                        w.findChild<QMenu*>("fileMenu")->actions().first()->trigger();
+                    {
+                        // Switching to a recent project must prompt just as closing does.
+                        auto* recent = w.findChild<QMenu*>("recentParts");
+                        QMetaObject::invokeMethod(recent, "aboutToShow");
+                        recent->actions().first()->trigger();
+                    }
                     QVERIFY(inspected);
                     qInfo() << theme << state << trigger << "dialog" << bounds << "parent" << parentBounds;
                     QCOMPARE(screen, w.screen());
                     QVERIFY(screen->availableGeometry().contains(bounds));
-                    QVERIFY(QLineF(bounds.center(), parentBounds.center()).length() < 60);
+                    auto expected = bounds;
+                    expected.moveCenter(parentBounds.center());
+                    const auto room = screen->availableGeometry();
+                    expected.moveLeft(qBound(room.left(), expected.left(), room.right() - expected.width() + 1));
+                    expected.moveTop(qBound(room.top(), expected.top(), room.bottom() - expected.height() + 1));
+                    QVERIFY(QLineF(bounds.center(), expected.center()).length() <= 3);
                     QVERIFY(w.isVisible());
                     QVERIFY(!w.isMinimized());
                     QCOMPARE(w.isMaximized(), state == 1 || state == 5 || state == 6);
@@ -1383,48 +11522,54 @@ class UiTests final : public QObject
         w.showMaximized();
         QApplication::processEvents();
         w.part->openDimension("bodyDiameter");
-        QVERIFY(w.part->dimensionPane);
+        QVERIFY(w.part->dimensionPane());
         w.showNormal();
         w.resize(w.minimumSize());
         QApplication::processEvents();
-        QVERIFY(!w.part->dimensionPane);
-        w.part->openDimension("bodyDiameter");
-        auto pane = w.part->dimensionPane;
+        auto pane = w.part->dimensionPane();
         QVERIFY(pane);
-        QVERIFY2(w.part->rect().contains(pane->geometry()), qPrintable(QString("popup %1x%2 at %3,%4 in %5x%6")
-                                                                           .arg(pane->width())
-                                                                           .arg(pane->height())
-                                                                           .arg(pane->x())
-                                                                           .arg(pane->y())
-                                                                           .arg(w.part->width())
-                                                                           .arg(w.part->height())));
-        QVERIFY(pane->rect().contains(QRect(pane->lower->mapTo(pane, QPoint()), pane->lower->size())));
+        auto* panel = w.part->dimensionPanel();
+        const auto* sourceRow = panel->editingRow();
+        QCOMPARE(sourceRow->key, QString("bodyDiameter"));
+        QVERIFY(w.part->dimensionPanel()->findChild<QFrame*>("dimensionEditorCard")->isAncestorOf(pane));
+        QVERIFY(sourceRow->isVisible());
+        const auto* list = panel->findChild<QWidget*>("partParameters");
+        const auto* card = panel->findChild<QFrame*>("dimensionEditorCard");
+        QVERIFY(list->isAncestorOf(card) && sourceRow->isAncestorOf(card));
+        showGrades(pane);
+        QVERIFY(pane->mapTo(&w, pane->rect().topRight()).x() < w.part->canvas->mapTo(&w, QPoint()).x());
+        QVERIFY(w.rect().contains(QRect(pane->lower->mapTo(&w, QPoint()), pane->lower->size())));
         chooseStandard(pane, "h7");
         QCOMPARE(w.parameters().s("bodyTolerance"), QString("h7"));
-        for (int row = 0; row < pane->standards->count(); ++row)
-        {
-            QVERIFY(pane->standards->item(row)->data(Qt::UserRole).toString() != "m");
-            QVERIFY(pane->standards->item(row)->text() != "Общий");
-        }
+        showGrades(pane);
+        pane->standards->setFocus();
+        QTest::keyClick(pane->standards, Qt::Key_End, Qt::ControlModifier);
+        auto* last = pane->standards->currentItem();
+        QCOMPARE(last, pane->standards->item(pane->standards->rowCount() - 1, pane->standards->columnCount() - 1));
+        QVERIFY(pane->standards->viewport()->visibleRegion().contains(pane->standards->visualItemRect(last).center()));
+        chooseStandard(pane, "h7");
+        QVERIFY(pane->standards->findItems("m", Qt::MatchExactly).isEmpty());
+        QVERIFY(pane->standards->findItems("Общий", Qt::MatchExactly).isEmpty());
         QTest::mouseClick(pane->upper, Qt::LeftButton);
         QTest::keyClick(pane->upper, Qt::Key_Escape);
         QCOMPARE(w.parameters().s("bodyTolerance"), QString("h7"));
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(w.part->dimensionPane() && !pane->upper->isVisible());
         QTRY_VERIFY(w.isReady());
         w.editValue("length", "-");
-        w.selectPage(2);
-        chooseFromList(w.inspection->setups, 1);
-        QVERIFY(w.inspection->table->isEnabled());
+        w.selectPage(1);
+        w.inspection->setSetup(1);
+        QVERIFY(w.inspection->manager->isEnabled());
         QVERIFY(w.inspection->trajectory->isEnabled());
-        QCOMPARE(w.findChild<QLabel*>("ncSelectionSummary")->text(),
-                 QString("Показана предыдущая УП: параметры изменены."));
+        const auto notice = w.findChild<QLabel*>("ncProgramNotice")->text();
+        QVERIFY(notice.contains("Показана предыдущая УП") && notice.contains("Запуск недоступен"));
+        QVERIFY(notice.contains("Длина") && notice.contains("Перейти к ошибке"));
         w.selectPage(0);
         auto input = nominalEditor(w);
         input->setFocus();
         pf::Parameters other;
         other.set("length", 110);
         w.setParameters(other, false);
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         input = nominalEditor(w);
         QCOMPARE(input->text(), QString("110"));
         QTest::mouseClick(input, Qt::LeftButton);
@@ -1438,39 +11583,56 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        for (auto row : w.part->rows)
+        for (auto row : w.part->rows())
             QVERIFY(!row->input && row->dimensionValue);
         QCOMPARE(pf::ui::toleranceText(-11, 0), QString("0\n−11"));
         QCOMPARE(pf::ui::toleranceText(0, .22), QString("+0,22\n0"));
         QCOMPARE(pf::ui::toleranceText(-.22, .22), QString("±0,22"));
+        using pf::ui::DeviationLayout;
+        QCOMPARE(pf::ui::toleranceText(-.019, 0, DeviationLayout::Drawing), QString("\n−0,019"));
+        QCOMPARE(pf::ui::toleranceText(0, .22, DeviationLayout::Drawing), QString("+0,22\n"));
+        QCOMPARE(pf::ui::toleranceText(-.22, .22, DeviationLayout::Drawing), QString("±0,22"));
+        QCOMPARE(pf::ui::toleranceText(-.125, 1, DeviationLayout::Drawing), QString("+1,000\n−0,125"));
         w.part->openDimension("length");
-        auto pane = w.part->dimensionPane;
+        auto pane = w.part->dimensionPane();
         QVERIFY(!pane->findChild<QComboBox*>());
-        pane->standards->setCurrentRow(0);
-        pane->standards->setFocus();
-        QTest::keyClick(pane->standards, Qt::Key_Up);
+        showGrades(pane);
+        const auto it6 = pane->standards->visualItemRect(pane->standards->item(0, 0));
+        auto* viewport = pane->standards->viewport();
+        QTest::mouseClick(viewport, Qt::LeftButton, Qt::NoModifier, QPoint(it6.right() - 3, it6.center().y()));
+        QCOMPARE(pane->standards->currentItem()->text(), QString("IT6"));
+        QCOMPARE(pane->standards->item(0, 0)->data(Qt::UserRole + 3).toString(), QString("±0,011"));
+        QCOMPARE(pane->upper->text(), QString("0,011"));
+        QCOMPARE(pane->lower->text(), QString("-0,011"));
+        showGrades(pane);
+        const auto selectedLength = renderedArea(viewport, it6);
+        QVERIFY(selectedLength.pixelColor(3, selectedLength.height() / 2) != pf::ui::selection());
+        const int left = qRound(pf::ui::StateStripeGap * selectedLength.devicePixelRatio()) + 1;
+        QCOMPARE(selectedLength.pixelColor(left, selectedLength.height() / 2), pf::ui::accentColor());
+        QTest::mouseClick(pane->nominal, Qt::LeftButton);
+        QTest::keyClick(pane->nominal, Qt::Key_Up);
         QCOMPARE(QApplication::focusWidget(), pane->nominal);
         chooseStandard(pane, "IT12");
-        QCOMPARE(pane->standards->item(6)->text(), QString("IT12"));
-        QCOMPARE(pane->standards->item(6)->data(Qt::UserRole + 2).toDouble(), pf::toleranceWidth(116, 12) / 2);
+        QCOMPARE(pane->standards->item(6, 0)->text(), QString("IT12"));
+        QCOMPARE(pane->standards->item(6, 0)->data(Qt::UserRole + 2).toDouble(), pf::toleranceWidth(116, 12) / 2);
         QVERIFY(!pane->upper->isReadOnly());
         QVERIFY(!pane->lower->isReadOnly());
         QTest::mouseClick(pane->upper, Qt::LeftButton);
-        QVERIFY(!pane->upper->hasSelectedText());
+        QCOMPARE(pane->upper->selectedText(), pane->upper->text());
         QTest::keyClicks(pane->upper, "-");
         QCOMPARE(w.parameters().s("lengthTolerance"), QString());
         QVERIFY(!w.isReady());
         QTest::keyClick(pane->upper, Qt::Key_Escape);
-        QVERIFY(!w.part->dimensionPane);
-        w.part->openDimension("length");
-        QCOMPARE(w.part->dimensionPane->upper->text(), QString("-"));
-        chooseStandard(w.part->dimensionPane, "IT12");
+        QVERIFY(w.part->dimensionPane() && !pane->upper->isVisible());
+        QCOMPARE(w.parameters().s("lengthTolerance"), QString("IT12"));
         QTRY_VERIFY(w.isReady());
-        chooseStandard(w.part->dimensionPane, "IT16");
+        chooseStandard(w.part->dimensionPane(), "IT12");
+        QTRY_VERIFY(w.isReady());
+        chooseStandard(w.part->dimensionPane(), "IT16");
         QCOMPARE(w.parameters().s("lengthTolerance"), QString("IT16"));
         w.part->closeDimension();
         w.part->openDimension("flangeDiameter");
-        pane = w.part->dimensionPane;
+        pane = w.part->dimensionPane();
         chooseStandard(pane, "h7");
         QTest::mouseClick(pane->lower, Qt::LeftButton);
         QTest::keyClicks(pane->lower, "-0.11");
@@ -1484,7 +11646,7 @@ class UiTests final : public QObject
         pf::ui::applyTheme("dark");
         screenshot(w, "13-tolerance-direct-dark");
         w.part->closeDimension();
-        w.findChild<QCheckBox*>("drawingTolerances")->setChecked(true);
+        w.findChild<QAction*>("drawingTolerances")->setChecked(true);
         screenshot(w, "14-drawing-deviations");
         pf::ui::applyTheme("light");
     }
@@ -1494,28 +11656,60 @@ class UiTests final : public QObject
         QVERIFY(showActive(w));
         QTest::mouseClick(w.process->resetStock, Qt::LeftButton);
         QTRY_VERIFY(w.isReady());
-        auto row = w.part->rows[1];
+        showDimensions(w);
+        auto row = w.part->rows()[1];
         QVERIFY(row->dimensionValue && !row->input);
-        const auto unchangedDrawing = w.part->canvas->grab().toImage();
+        auto* canvas = w.part->canvas;
+        const auto& base = w.parameters();
+        const auto wall = canvas->projectPoint(-base.n("length") / 3, (base.n("bodyDiameter") + base.n("boreDiameter")) / 4);
+        for (const auto* theme : {"dark", "light"})
+        {
+            pf::ui::applyTheme(theme);
+            const auto before = canvas->grab().toImage();
+            QTest::mouseClick(canvas, Qt::LeftButton, Qt::NoModifier, wall.toPoint());
+            QVERIFY(!w.part->dimensionPane());
+            QCOMPARE(canvas->grab().toImage(), before);
+            screenshot(w, QString("sleeve-dimensions-") + theme);
+        }
+        const int fullWidth = canvas->width();
         QTest::mouseClick(row->dimensionValue, Qt::LeftButton);
-        auto pane = w.part->dimensionPane;
+        auto pane = w.part->dimensionPane();
         QVERIFY(pane);
         QCOMPARE(QApplication::focusWidget(), pane->nominal);
-        QCOMPARE(w.part->canvas->grab().toImage(), unchangedDrawing);
+        auto* card = w.part->dimensionPanel()->findChild<QFrame*>("dimensionEditorCard");
+        QVERIFY(card && card->isVisible());
+        QTRY_COMPARE(canvas->width(), fullWidth);
+        auto fittedDrawing = canvas->grab().toImage();
+        QTRY_VERIFY([&]
+        {
+            auto frame = canvas->grab().toImage();
+            const bool settled = frame == fittedDrawing;
+            fittedDrawing = std::move(frame);
+            return settled;
+        }());
+        const auto fittedEdge = canvas->edgePoint("flangeDiameter");
+        QVERIFY(canvas->rect().contains(fittedEdge.toPoint()));
         const auto unchangedParameters = w.parameters();
-        for (auto target : {static_cast<QWidget*>(pane->upper), static_cast<QWidget*>(pane->lower),
-                            static_cast<QWidget*>(pane->standards)})
+        QTest::keyClick(w.windowHandle(), Qt::Key_Tab);
+        QCOMPARE(QApplication::focusWidget(), pane->toleranceToggle);
+        QTest::keyClick(w.windowHandle(), Qt::Key_Space);
+        QVERIFY(pane->upper->isVisible());
+        QCOMPARE(QApplication::focusWidget(), pane->upper);
+        for (QWidget* target : QList<QWidget*>{pane->lower, pane->standards})
         {
             QTest::keyClick(w.windowHandle(), Qt::Key_Tab);
             QCOMPARE(QApplication::focusWidget(), target);
             QCOMPARE(w.parameters(), unchangedParameters);
+            QCOMPARE(canvas->grab().toImage(), fittedDrawing);
+            QCOMPARE(canvas->edgePoint("flangeDiameter"), fittedEdge);
         }
+        QCOMPARE(QApplication::focusWidget(), pane->standards);
         chooseStandard(pane, "h7");
         w.part->focusField("flangeUpperDeviation");
-        QCOMPARE(w.part->dimensionPane, pane);
+        QCOMPARE(w.part->dimensionPane(), pane);
         QCOMPARE(QApplication::focusWidget(), pane->upper);
         w.part->focusField("flangeDiameter");
-        QCOMPARE(w.part->dimensionPane, pane);
+        QCOMPARE(w.part->dimensionPane(), pane);
         QCOMPARE(QApplication::focusWidget(), pane->nominal);
         QTest::mouseClick(pane->nominal, Qt::LeftButton);
         QTest::keyClicks(pane->nominal, "200");
@@ -1527,19 +11721,19 @@ class UiTests final : public QObject
         if (!output.isEmpty())
             QVERIFY(pane->grab().save(QDir(output).filePath("18-compact-dimension-editor.png")));
         QTest::keyClick(pane->nominal, Qt::Key_Escape);
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         QTest::keyClick(w.windowHandle(), Qt::Key_1);
         QTest::keyClick(w.windowHandle(), Qt::Key_3);
         QTest::keyClick(w.windowHandle(), Qt::Key_0);
-        QVERIFY(w.part->dimensionPane);
-        QCOMPARE(w.part->dimensionPane->nominal->text(), QString("130"));
+        QVERIFY(w.part->dimensionPane());
+        QCOMPARE(w.part->dimensionPane()->nominal->text(), QString("130"));
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.parameters().n("flangeLowerDeviation"), -.040);
         w.editValue("flangeDiameter", "-");
         QCOMPARE(row->dimensionValue->text().section(' ', 0, 0), QString("-"));
         w.part->closeDimension();
         QTest::mouseClick(row->dimensionValue, Qt::LeftButton);
-        QCOMPARE(w.part->dimensionPane->nominal->text(), QString("-"));
+        QCOMPARE(w.part->dimensionPane()->nominal->text(), QString("-"));
         QVERIFY(!w.exportTo(output + "/invalid-unified-dimension"));
         screenshot(w, "17-unified-dimension-editor");
     }
@@ -1581,7 +11775,7 @@ class UiTests final : public QObject
             w.pageButtons[0]->setFocus();
             QTRY_VERIFY_WITH_TIMEOUT(prepareClipboard(), 3000);
             QTest::mouseClick(input, Qt::LeftButton);
-            QVERIFY(!input->hasSelectedText());
+            QCOMPARE(input->selectedText(), input->text());
             QSignalSpy edits(input, &QLineEdit::textEdited);
             QTest::keySequence(input, shortcut);
             QCOMPARE(input->text(), QString("110"));
@@ -1622,6 +11816,40 @@ class UiTests final : public QObject
         QCOMPARE(input->text(), QString("109"));
         QTRY_VERIFY(w.isReady());
     }
+    void focusedStockDraftWhenClosingWindow()
+    {
+        auto window = std::make_unique<pf::ui::Window>();
+        QVERIFY(showActive(*window));
+        QTRY_VERIFY(window->isReady());
+        window->selectMachiningSection(1);
+        QTemporaryDir dir;
+        QVERIFY(window->saveProject(dir.filePath("closing.pfpart")));
+        auto* input = window->findChild<pf::ui::NumericEdit*>("parameter_stockDiameter");
+        QVERIFY(input);
+        input->setFocus();
+        QTRY_VERIFY(input->hasFocus());
+        QTest::keyClick(input, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClicks(input, "126");
+        QVERIFY(input->isModified());
+        QTimer::singleShot(0, [] {
+            if (auto* box = qobject_cast<QMessageBox*>(QApplication::activeModalWidget()))
+                box->reject();
+        });
+        QVERIFY(!window->close());
+        QCOMPARE(window->parameters().n("stockDiameter"), 126.);
+        QVERIFY(showActive(*window, false));
+        input->setFocus();
+        QTRY_VERIFY(input->hasFocus());
+        QTest::keyClick(input, Qt::Key_A, Qt::ControlModifier);
+        QTest::keyClicks(input, "127");
+        QVERIFY(input->isModified());
+        // Direct deletion still delivers focus-out before Qt destroys the focused child.
+        QSignalSpy finished(input, &QLineEdit::editingFinished);
+        QPointer<QWidget> guarded(input);
+        window.reset();
+        QVERIFY(guarded.isNull());
+        QCOMPARE(finished.count(), 1);
+    }
     void rapidClicksAndHoverInput()
     {
         pf::ui::Window w;
@@ -1629,15 +11857,17 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         for (int page : {0, 1})
         {
-            w.selectPage(page);
-            w.process->sections->setCurrentRow(0);
+            if (page == 1)
+                w.selectMachiningSection(1);
+            else
+                w.selectPage(0);
             auto input = page == 0 ? nominalEditor(w) : w.findChild<pf::ui::NumericEdit*>("parameter_stockDiameter");
             w.pageButtons[page]->setFocus();
             auto native = input->window()->windowHandle();
             const auto point = input->mapTo(input->window(), input->rect().center());
             QTest::mouseClick(native, Qt::LeftButton, Qt::NoModifier, point, 1);
             QTest::mouseMove(native, point + QPoint(20, 0), 1);
-            QVERIFY(!input->hasSelectedText());
+            QCOMPARE(input->hasSelectedText(), page == 0);
             QTest::keyClicks(input, page == 0 ? "110" : "126");
             QCOMPARE(input->text(), page == 0 ? QString("110") : QString("126"));
             QTest::mouseDClick(native, Qt::LeftButton, Qt::NoModifier, point, 1);
@@ -1651,68 +11881,40 @@ class UiTests final : public QObject
             QTRY_VERIFY(w.isReady());
         }
     }
-    void replacementHasNoCaretOrSelectionFlash()
+    void deviationsSelectOnFirstClick()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
         w.part->openDimension("length");
-        const auto pane = w.part->dimensionPane;
-        const QVector<pf::ui::NumericEdit*> inputs = {pane->nominal, pane->upper, pane->lower};
-        const QStringList values = {"110", "0.22", "-0.22"};
-        for (int index = 0; index < inputs.size(); ++index)
+        auto* pane = w.part->dimensionPane();
+        QTest::mouseClick(pane->toleranceToggle, Qt::LeftButton);
+        QVERIFY(pane->standards->isVisible());
+        QCOMPARE(QApplication::focusWidget(), pane->upper);
+        const QVector<pf::ui::NumericEdit*> inputs = {pane->upper, pane->lower};
+        const QStringList values = {"0.22", "-0.22"};
+        for (int i = 0; i < inputs.size(); ++i)
         {
-            auto input = inputs[index];
-            bool unexpectedSelection = false;
-            auto monitor = connect(input, &QLineEdit::selectionChanged, this,
-                                   [&] { unexpectedSelection |= input->hasSelectedText(); });
-            w.pageButtons[0]->setFocus();
+            auto* input = inputs[i];
+            const auto click = input->mapTo(&w, input->rect().center());
             const auto original = input->text();
-            const auto point = input->mapTo(&w, QPoint(input->width() / 2, input->height() / 2));
-            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, point, 1);
-            QVERIFY(input->replacementArmed());
-            QVERIFY(!unexpectedSelection);
-            auto armed = input->grab();
-            QTest::qWait(qApp->styleHints()->cursorFlashTime() / 2 + 60);
-            QCOMPARE(input->grab().toImage(), armed.toImage()); // No caret may blink in the replacement state.
-            if (!output.isEmpty())
-                QVERIFY(armed.save(QDir(output).filePath(QString("cursor-%1-replacement.png").arg(index))));
-            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, point, 1);
-            QVERIFY(!input->replacementArmed());
-            QVERIFY(!unexpectedSelection);
-            const auto position = input->cursorPosition();
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, click);
+            QCOMPARE(input->selectedText(), original);
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, click);
+            QVERIFY(!input->hasSelectedText());
             auto expected = original;
-            expected.insert(position, "7");
+            expected.insert(input->cursorPosition(), "7");
             QTest::keyClicks(input, "7");
             QCOMPARE(input->text(), expected);
-            QVERIFY(!unexpectedSelection);
-            if (!output.isEmpty())
-                QVERIFY(input->grab().save(QDir(output).filePath(QString("cursor-%1-editing.png").arg(index))));
-            w.pageButtons[0]->setFocus();
-            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, point, 1);
-            QVERIFY(input->replacementArmed());
-            QSignalSpy edits(input, &QLineEdit::textEdited);
-            QTest::keyClicks(input, values[index].left(1));
-            QCOMPARE(edits.size(), 1);
-            QCOMPARE(input->text(), values[index].left(1));
-            QVERIFY(!input->replacementArmed());
-            QVERIFY(!unexpectedSelection);
             QTest::keyClick(input, Qt::Key_Z, Qt::ControlModifier);
-            QCOMPARE(input->text(), expected);
-            disconnect(monitor);
-            QTest::keyClick(input, Qt::Key_A, Qt::ControlModifier);
-            QTest::keyClicks(input, values[index]);
+            QCOMPARE(input->text(), original);
+            w.pageButtons[0]->setFocus();
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier, click);
+            QCOMPARE(input->selectedText(), original);
+            QTest::keyClicks(input, values[i]);
+            QCOMPARE(input->text(), values[i]);
             QTRY_VERIFY(w.isReady());
         }
-        // Tab focus must enter replacement without QLineEdit's default select-all.
-        bool selectedOnTab = false;
-        connect(pane->upper, &QLineEdit::selectionChanged, this,
-                [&] { selectedOnTab |= pane->upper->hasSelectedText(); });
-        pane->nominal->setFocus();
-        QTest::keyClick(w.windowHandle(), Qt::Key_Tab);
-        QCOMPARE(QApplication::focusWidget(), pane->upper);
-        QVERIFY(pane->upper->replacementArmed());
-        QVERIFY(!selectedOnTab);
     }
     void replacementAfterDoubleClickFocusReturn()
     {
@@ -1720,13 +11922,14 @@ class UiTests final : public QObject
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
         w.part->openDimension("length");
-        auto input = w.part->dimensionPane->nominal;
+        auto input = w.part->dimensionPane()->nominal;
         auto native = w.windowHandle();
+        QTRY_COMPARE(w.childAt(input->mapTo(&w, input->rect().center())), input);
         const auto point = input->mapTo(&w, input->rect().center());
         QTest::mouseClick(native, Qt::LeftButton, Qt::NoModifier, point); // Clear prior native double-click timing.
         w.pageButtons[0]->setFocus();
         QTest::mouseClick(native, Qt::LeftButton, Qt::NoModifier, point, 1);
-        QVERIFY(input->replacementArmed());
+        QCOMPARE(input->selectedText(), input->text());
         struct Counter final : QObject
         {
             int doubles = 0;
@@ -1741,8 +11944,7 @@ class UiTests final : public QObject
         w.pageButtons[0]->setFocus();
         QTest::mouseClick(native, Qt::LeftButton, Qt::NoModifier, point, 1);
         QCOMPARE(counter.doubles, 1);
-        QVERIFY(input->replacementArmed());
-        QVERIFY(!input->hasSelectedText());
+        QCOMPARE(input->selectedText(), input->text());
         QTest::keyClicks(input, "110");
         QCOMPARE(input->text(), QString("110"));
         QTRY_VERIFY(w.isReady());
@@ -1754,7 +11956,7 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         auto two = w.findChild<QToolButton*>("view2D");
         auto three = w.findChild<QToolButton*>("view3D");
-        auto section = w.findChild<QCheckBox*>("modelSection");
+        auto section = w.findChild<QAction*>("modelSection");
         const auto twoPosition = two->mapTo(&w, QPoint());
         const auto threePosition = three->mapTo(&w, QPoint());
         for (int repeat = 0; repeat < 3; ++repeat)
@@ -1763,14 +11965,17 @@ class UiTests final : public QObject
             QApplication::processEvents();
             QCOMPARE(two->mapTo(&w, QPoint()), twoPosition);
             QCOMPARE(three->mapTo(&w, QPoint()), threePosition);
-            QVERIFY(section->mapTo(&w, QPoint()).x() < twoPosition.x());
-            const auto sectionRight = section->mapTo(&w, QPoint(section->width(), 0)).x();
-            QVERIFY(twoPosition.x() - sectionRight >= 0);
-            QVERIFY(twoPosition.x() - sectionRight <= 40);
-            QVERIFY(section->isVisible());
+            QVERIFY2(three->isChecked() && !two->menu(), qPrintable(QString("Cycle %1, 3D geometry %2 x %3, active %4")
+                .arg(repeat).arg(three->width()).arg(three->height()).arg(three->isChecked())));
+            QVERIFY(three->menu() && three->menu()->actions().contains(section));
             if (repeat == 0)
             {
-                QTest::mouseClick(section, Qt::LeftButton);
+                auto* menu = three->menu();
+                QTest::mouseClick(three, Qt::LeftButton, {}, {three->width() - 3, three->height() / 2});
+                QTRY_VERIFY(menu->isVisible());
+                screenshot(*menu, "view-options-3d");
+                QTest::mouseClick(menu, Qt::LeftButton, {}, menu->actionGeometry(section).center());
+                QTRY_VERIFY(section->isChecked());
                 screenshot(w, "section-toolbar-3d");
             }
             QTest::mouseClick(two, Qt::LeftButton);
@@ -1779,12 +11984,12 @@ class UiTests final : public QObject
             QCOMPARE(three->mapTo(&w, QPoint()), threePosition);
         }
         w.editValue("partName", "Long part name with a deliberately hidden ending");
-        w.selectPage(1);
+        w.selectDocumentationSection(2);
         w.process->focusField("partName");
         auto name = w.findChild<pf::ui::NumericEdit*>("parameter_partName");
         QVERIFY(name->width() >= 200);
         QTest::keyClick(name, Qt::Key_End);
-        w.process->sections->setFocus();
+        w.pageButtons[0]->setFocus();
         QCOMPARE(name->cursorPosition(), 0);
         QVERIFY(!name->hasSelectedText());
         screenshot(w, "metadata-prefix-and-width");
@@ -1799,39 +12004,39 @@ class UiTests final : public QObject
         auto button = w.findChild<QToolButton*>("dimension_length");
         QVERIFY(button);
         QTest::mousePress(button, Qt::LeftButton);
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         QTest::mouseRelease(button, Qt::LeftButton);
-        QVERIFY(w.part->dimensionPane);
+        QVERIFY(w.part->dimensionPane());
         w.part->closeDimension();
         QTest::mousePress(button, Qt::LeftButton);
         QTest::mouseRelease(button, Qt::LeftButton, Qt::NoModifier, QPoint(-5, -5));
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         const auto canvas = w.part->canvas;
         const auto hit = canvas->dimensionBounds("length").center().toPoint();
         QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, hit);
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, hit);
-        QVERIFY(w.part->dimensionPane);
+        QVERIFY(w.part->dimensionPane());
         w.part->closeDimension();
         const auto outside = QPoint(2, 2);
         QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, hit);
         QTest::mouseMove(canvas, outside);
         QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, outside);
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         QTest::mousePress(canvas, Qt::LeftButton, Qt::NoModifier, hit);
         QTest::mouseMove(canvas, outside);
         QTest::mouseMove(canvas, hit);
         QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, hit);
-        QVERIFY(!w.part->dimensionPane);
+        QVERIFY(!w.part->dimensionPane());
         QTest::mouseClick(button, Qt::LeftButton);
-        QVERIFY(w.part->dimensionPane);
+        QVERIFY(w.part->dimensionPane());
         w.part->closeDimension();
-        w.selectPage(1);
+        w.selectDocumentationSection(2);
         w.process->focusField("organization");
         const auto organization = w.findChild<pf::ui::NumericEdit*>("parameter_organization");
         QCOMPARE(organization->text(), QString("МГТУ «СТАНКИН»"));
         QVERIFY(organization->property("preset").toBool());
-        w.process->sections->setFocus();
+        w.pageButtons[0]->setFocus();
         screenshot(w, "personal-default-metadata");
         for (auto input : w.findChildren<pf::ui::NumericEdit*>())
             QVERIFY(input->alignment().testFlag(Qt::AlignLeft));
@@ -1895,7 +12100,9 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         const auto checkPopup = [this](pf::ui::ChoiceList* choice, const QString& name)
         {
-            const auto point = choice->mapTo(choice->window(), QPoint(choice->width() - 12, choice->height() / 2));
+            const auto hit = choice->isEditable() ? QPoint(choice->width() - 12, choice->height() / 2)
+                                                  : choice->rect().center();
+            const auto point = choice->mapTo(choice->window(), hit);
             QTest::mouseClick(choice->window()->windowHandle(), Qt::LeftButton, Qt::NoModifier, point);
             QTRY_VERIFY(choice->view()->isVisible());
             QRect previous;
@@ -1916,15 +12123,13 @@ class UiTests final : public QObject
             QTRY_VERIFY(!choice->view()->isVisible());
         };
         checkPopup(w.controller, "choice-controller");
-        w.selectPage(1);
-        checkPopup(w.process->setupChoice, "choice-process-setup");
-        w.selectPage(2);
-        checkPopup(w.inspection->setups, "choice-nc-setup");
-        w.selectPage(1);
+        w.selectMachiningSection(1);
+        QVERIFY(w.process->setupChoice->button(0)->isVisible());
+        w.selectDocumentationSection(2);
         w.process->focusField("material");
         checkPopup(w.findChild<pf::ui::ChoiceList*>("materialChoices"), "choice-steel");
     }
-    void allStandardTolerancesVisible()
+    void allStandardTolerancesReachable()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
@@ -1932,20 +12137,47 @@ class UiTests final : public QObject
         for (const auto& descriptor : pf::dimensions())
         {
             w.part->openDimension(descriptor.key);
-            auto pane = w.part->dimensionPane;
-            QApplication::processEvents();
-            QVERIFY(w.part->rect().contains(pane->geometry()));
-            QVERIFY(!pane->standards->verticalScrollBar()->isVisible());
+            auto pane = w.part->dimensionPane();
+            showGrades(pane);
+            QVERIFY(w.part->dimensionPanel()->findChild<QFrame*>("dimensionEditorCard")->isAncestorOf(pane));
             QVERIFY(!pane->standards->horizontalScrollBar()->isVisible());
-            for (int row = 0; row < pane->standards->count(); ++row)
-                QVERIFY(pane->standards->viewport()->rect().contains(
-                    pane->standards->visualItemRect(pane->standards->item(row))));
+            if (descriptor.key == "boreDiameter")
+            {
+                QCOMPARE(pane->standards->item(0, 0)->text(), QString("H6"));
+                QCOMPARE(pane->standards->item(0, 0)->data(Qt::UserRole + 3).toString(), QString("0…+0,016"));
+                chooseStandard(pane, "H6");
+                QCOMPARE(pane->upper->text(), QString("0,016"));
+                QCOMPARE(pane->lower->text(), QString("0"));
+                chooseStandard(pane, "JS6");
+                QCOMPARE(pane->standards->item(0, 1)->data(Qt::UserRole + 3).toString(), QString("±0,008"));
+                QCOMPARE(pane->upper->text(), QString("0,008"));
+                QCOMPARE(pane->lower->text(), QString("-0,008"));
+            }
+            for (int row = 0; row < pane->standards->rowCount(); ++row)
+                for (int col = 0; col < pane->standards->columnCount(); ++col)
+                {
+                    auto* item = pane->standards->item(row, col);
+                    pane->standards->scrollToItem(item);
+                    QVERIFY(pane->standards->viewport()->rect().contains(pane->standards->visualItemRect(item)));
+                }
             chooseStandard(pane, descriptor.positions.last() + "16");
             QCOMPARE(w.parameters().s(descriptor.designation), descriptor.positions.last() + "16");
             if (!output.isEmpty())
                 QVERIFY(pane->grab().save(QDir(output).filePath("all-tolerances-" + descriptor.key + ".png")));
             w.part->closeDimension();
         }
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        const auto shaft = pf::profileOf(w.parameters());
+        auto* diameter = profileEditor(w, shaft.outer.last().id + "/diameter");
+        QVERIFY(diameter);
+        QCOMPARE(diameter->nominal->text(), QString("64"));
+        QCOMPARE(diameter->standards->item(0, 0)->data(Qt::UserRole + 3).toString(), QString("−0,019…0"));
+        QCOMPARE(diameter->standards->item(0, 1)->data(Qt::UserRole + 3).toString(), QString("±0,0095"));
+        chooseStandard(diameter, "js14");
+        QCOMPARE(diameter->upper->text(), QString("0,37"));
+        QCOMPARE(diameter->lower->text(), QString("-0,37"));
+        if (!output.isEmpty())
+            QVERIFY(diameter->parentWidget()->grab().save(QDir(output).filePath("shaft-64-options.png")));
     }
     void editableStockAndReadablePreviousNc()
     {
@@ -1954,27 +12186,29 @@ class UiTests final : public QObject
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
         QVERIFY(w.parameters().b("autoStock"));
-        QVERIFY(w.part->findChild<QCheckBox*>("drawingTolerances")->isChecked());
-        w.selectPage(1);
+        QVERIFY(w.part->findChild<QAction*>("drawingTolerances")->isChecked());
+        w.selectMachiningSection(1);
         auto bore = w.findChild<pf::ui::NumericEdit*>("parameter_stockBore");
         QVERIFY(bore->isEnabled());
         QTest::mouseClick(bore, Qt::LeftButton);
         QTest::keyClicks(bore, "44");
+        QVERIFY(w.parameters().b("autoStock"));
+        QTest::keyClick(bore, Qt::Key_Return);
         QTRY_VERIFY(w.isReady());
         QVERIFY(!w.parameters().b("autoStock"));
         QCOMPARE(w.parameters().n("stockBore"), 44.);
         w.editValue("stockBore", "-");
         QVERIFY(!w.isReady());
         QVERIFY(!w.parameters().b("autoStock"));
-        w.selectPage(2);
+        w.selectPage(1);
         QVERIFY(w.inspection->code->isReadOnly());
         QVERIFY(w.inspection->code->isEnabled());
-        QVERIFY(w.inspection->table->isEnabled());
+        QVERIFY(w.inspection->manager->isEnabled());
         QVERIFY(w.inspection->trajectory->isEnabled());
         QCOMPARE(w.inspection->code->palette().color(QPalette::Text), pf::ui::ink());
         for (int setup : {1, 0})
         {
-            chooseFromList(w.inspection->setups, setup);
+            w.inspection->setSetup(setup);
             QVERIFY(!w.inspection->code->toPlainText().isEmpty());
             QCOMPARE(w.process->setupChoice->currentIndex(), setup);
         }
@@ -1992,12 +12226,12 @@ class UiTests final : public QObject
         const auto errors = pf::validate(w.parameters());
         QVERIFY(std::any_of(errors.begin(), errors.end(), [](const auto& error)
                             { return error.field == "clearanceX" && error.message.contains("44"); }));
-        w.selectPage(1);
-        w.process->sections->setCurrentRow(0);
+        w.selectMachiningSection(1);
         const auto before = w.process->diagram->grab().toImage();
-        w.process->sections->setFocus();
+        w.pageButtons[0]->setFocus();
         QTest::mouseClick(bore, Qt::LeftButton);
         QTest::keyClicks(bore, "20");
+        QTest::keyClick(bore, Qt::Key_Return);
         QCOMPARE(w.parameters().n("stockBore"), 20.);
         QCOMPARE(bore->text(), QString("20"));
         QVERIFY(!w.parameters().b("autoStock"));
@@ -2020,7 +12254,7 @@ class UiTests final : public QObject
         QTemporaryDir folder;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
+        w.selectDocumentationSection(2);
         w.process->focusField("material");
         auto choices = w.findChild<pf::ui::ChoiceList*>("materialChoices");
         QVERIFY(choices && choices->isEditable());
@@ -2033,7 +12267,7 @@ class UiTests final : public QObject
         expected.set("material", "Сталь 40Х");
         QCOMPARE(w.parameters(), expected); // Selecting a grade does not silently alter cutting modes.
         auto input = choices->lineEdit();
-        w.process->sections->setFocus();
+        w.pageButtons[0]->setFocus();
         QTest::mouseClick(input, Qt::LeftButton);
         QTest::keyClicks(input, "Custom steel 17");
         QTRY_VERIFY(w.isReady());
@@ -2041,6 +12275,9 @@ class UiTests final : public QObject
         QVERIFY(w.saveProject(folder.filePath("material.json")));
         QVERIFY(w.openProject(folder.filePath("material.json")));
         QTRY_VERIFY(w.isReady());
+        QVERIFY(atNavigationSection(w, 0, 0));
+        w.selectDocumentationSection(2);
+        w.process->focusField("material");
         QCOMPARE(choices->currentText(), QString("Custom steel 17"));
         chooseFromList(choices, 5);
         QTRY_VERIFY(w.isReady());
@@ -2058,11 +12295,30 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         QVERIFY(!w.findChild<QToolButton*>("fitPart"));
         auto canvas = w.part->canvas;
-        const auto origin = canvas->projectPoint(0, 0);
-        const auto originalScale = QLineF(origin, canvas->projectPoint(1, 0)).length();
+        const auto pixelsPerMm = [&] { return QLineF(canvas->projectPoint(0, 0), canvas->projectPoint(1, 0)).length(); };
+        const auto originalScale = pixelsPerMm();
+        const auto originalWidth = canvas->width();
+        showDimensions(w);
+        QTRY_VERIFY(canvas->width() < originalWidth);
+        const auto widthWithList = canvas->width();
         w.part->openDimension("length");
-        QCOMPARE(QLineF(origin, canvas->projectPoint(1, 0)).length(), originalScale);
+        QTRY_VERIFY(w.part->dimensionPane()->isVisible() && canvas->width() <= widthWithList);
+        // Render the resized canvas even if another window covers it during the suite.
+        QVERIFY(!canvas->grab().isNull());
+        QVERIFY(pixelsPerMm() > 0 && pixelsPerMm() <= originalScale + 1e-9);
+        QVERIFY(canvas->rect().contains(canvas->edgePoint("length").toPoint()));
+        QVERIFY2(canvas->rect().contains(canvas->edgePoint("flangeDiameter").toPoint()),
+                 qPrintable(QString("Canvas %1, flange %2")
+                                .arg(QDebug::toString(canvas->rect()), QDebug::toString(canvas->edgePoint("flangeDiameter")))));
         w.part->closeDimension();
+        QTRY_COMPARE(canvas->width(), widthWithList);
+        auto* closeList = w.part->dimensionPanel()->findChild<QToolButton*>("hideDimensions");
+        QVERIFY(w.part->dimensionPanel()->findChild<QLabel*>("dimensionListTitle"));
+        QVERIFY(closeList && closeList->isVisible());
+        QTest::mouseClick(closeList, Qt::LeftButton);
+        QTRY_COMPARE(canvas->width(), originalWidth);
+        canvas->repaint();
+        QCOMPARE(pixelsPerMm(), originalScale);
         w.editValue("flangeDiameter", "200");
         QVERIFY(w.exportButton->isEnabled());
         QVERIFY(!w.isReady());
@@ -2083,42 +12339,886 @@ class UiTests final : public QObject
         QVERIFY(!w.exportTo(folder.filePath("invalid")));
         QVERIFY(!QDir(folder.filePath("invalid")).exists());
     }
+    void ncAutomaticBranchesStayCompact()
+    {
+        const auto result = pf::generate(pf::importStep(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        QVERIFY(result.ok());
+        const auto& steps = result.project->programs.first().transitions;
+        pf::ui::MachiningTree tree(nullptr);
+        tree.rebuild(*result.project, 0);
+        auto* setup = tree.topLevelItem(0);
+        QVERIFY(setup && steps.size() >= 3);
+        const auto follow = [&](int row)
+        {
+            const auto& step = steps[row];
+            QVERIFY(!step.blocks.isEmpty());
+            tree.follow(0, {step.id}, step.blocks.first());
+            QVERIFY(setup->child(row)->isExpanded());
+            QCOMPARE(tree.currentItem()->parent()->parent(), setup->child(row));
+        };
+        auto* manual = setup->child(0);
+        manual->setExpanded(true);
+        auto* passes = manual->child(manual->childCount() - 1);
+        QVERIFY(passes && !passes->isExpanded());
+        follow(0);
+        QVERIFY(passes->isExpanded());
+        follow(1);
+        QVERIFY(manual->isExpanded() && !passes->isExpanded());
+        follow(2);
+        QVERIFY(!setup->child(1)->isExpanded() && manual->isExpanded());
+        setup->child(2)->setExpanded(false);
+        setup->child(2)->setExpanded(true);
+        follow(1);
+        QVERIFY(setup->child(2)->isExpanded() && manual->isExpanded());
+        tree.rebuild(*result.project, 0);
+        setup = tree.topLevelItem(0);
+        follow(0);
+        follow(2);
+        QVERIFY(!setup->child(0)->isExpanded() && !setup->child(1)->isExpanded());
+    }
+
+    void ncMachiningTreeAndProjection()
+    {
+        auto parameters = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        parameters.set("autoStockDiameter", false);
+        parameters.set("stockDiameter", pf::profileOf(parameters).largestOuterLimit() + 12.);
+        const auto result = pf::generate(parameters);
+        QVERIFY(result.ok());
+        auto project = *result.project;
+        auto& program = project.programs.front();
+        int row = -1;
+        for (int i = 0; i < program.transitions.size(); ++i)
+            if (program.transitions[i].kind == "outer" && program.transitions[i].strokes.size() >= 2)
+                row = i;
+        QVERIFY(row >= 0);
+        auto& step = program.transitions[row];
+        // Changing the caption or using identical feed values cannot change a stage.
+        step.title = "Наружный диаметр";
+        pf::ui::InspectionView view;
+        // Choose the monitor before sizing the stand-alone inspector. With mixed
+        // DPIs, Windows can otherwise rescale the first 1260 px resize to 840.
+        auto* screen = QGuiApplication::primaryScreen();
+        view.winId();
+        view.windowHandle()->setScreen(screen);
+        view.move(screen->availableGeometry().topLeft() + QPoint(8, 24));
+        view.resize(1260, 810);
+        view.show();
+        QVERIFY(QTest::qWaitForWindowExposed(&view));
+        view.setProject(project);
+        auto* path = view.trajectory;
+        auto* tree = view.findChild<QTreeWidget*>("machiningTree");
+        QVERIFY(!view.findChild<QCheckBox*>("halfSection"));
+        auto* rough = view.findChild<QToolButton*>("showRoughing");
+        auto* finish = view.findChild<QToolButton*>("showFinishing");
+        auto* summary = view.findChild<QLabel*>("ncProgramTitle");
+        auto* solid = view.findChild<pf::ui::Part3D*>("trajectory3D");
+        const auto button = [&](const char* id) { return view.findChild<QToolButton*>(id); };
+        QVERIFY(tree && rough && finish && summary && solid);
+        QTRY_VERIFY2(path->isVisible() && path->width() > 350,
+                     qPrintable(QString("View %1, tree %2, trajectory %3, program %4, scale %5")
+                                   .arg(view.width()).arg(tree->width()).arg(path->width())
+                                   .arg(view.code->width()).arg(view.devicePixelRatioF())));
+        const auto zero = [&] { return path->projectPoint(0, 0); };
+        const auto radius = parameters.n("stockDiameter") / 2;
+        QVERIFY(path->rect().contains(path->projectPoint(0, radius).toPoint()));
+        QVERIFY(path->rect().contains(path->projectPoint(0, -radius).toPoint()));
+        QVERIFY(!rough->icon().isNull() && !finish->icon().isNull());
+        QVERIFY(pf::ui::stageColor(pf::ui::PathStage::Rough) != pf::ui::stageColor(pf::ui::PathStage::Finish));
+        const auto stages = pf::ui::pathStages(project.parameters, program.transitions);
+        QCOMPARE(stages[row], pf::ui::PathStage::Rough);
+        QVERIFY(stages.contains(pf::ui::PathStage::Finish));
+        QTRY_VERIFY(tree->isVisible());
+        QVERIFY(!button("showMachiningTree") && !button("showTransitionTable"));
+        QCOMPARE(tree->topLevelItemCount(), project.programs.size());
+        auto* operation = tree->topLevelItem(0);
+        QCOMPARE(operation->childCount(), program.transitions.size());
+        auto* branch = operation->child(row);
+        QVERIFY(branch && branch->childCount() >= 4);
+        branch->setExpanded(true);
+        QVERIFY(branch->child(0)->text(0).contains(step.tool + " D"));
+        auto* passes = branch->child(branch->childCount() - 1);
+        passes->setExpanded(true);
+        QCOMPARE(passes->childCount(), step.strokes.size());
+        auto* pass = passes->child(0);
+        tree->scrollToItem(pass);
+        QApplication::processEvents();
+        const auto click = [&](QTreeWidgetItem* item)
+        {
+            tree->scrollToItem(item);
+            QTest::mouseClick(tree->viewport(), Qt::LeftButton, Qt::NoModifier, tree->visualItemRect(item).center());
+        };
+        const auto point = zero();
+        click(pass);
+        QCOMPARE(view.selectedTransitions(), QSet<QString>{step.id});
+        QCOMPARE(view.code->extraSelections().size(), step.strokes[0].moveCount);
+        QCOMPARE(zero(), point);
+        {
+            const auto saved = QSettings().value("appearance/theme", "system").toString();
+            const auto restore = qScopeGuard([&] { pf::ui::applyTheme(saved); });
+            const QPersistentModelIndex current(tree->currentIndex());
+            pf::ui::applyTheme(pf::ui::dark() ? "light" : "dark");
+            QApplication::processEvents();
+            QVERIFY(current.isValid() && current == tree->currentIndex());
+            QVERIFY(branch->isExpanded() && passes->isExpanded());
+            const auto icon = branch->icon(0).pixmap(QSize(16, 16), 2.).toImage();
+            QVERIFY(!icon.isNull());
+            QCOMPARE(icon.pixelColor(icon.width() / 2, icon.height() / 2), pf::ui::stageColor(stages[row]));
+            QCOMPARE(view.selectedTransitions(), QSet<QString>{step.id});
+            QCOMPARE(view.code->extraSelections().size(), step.strokes[0].moveCount);
+        }
+        const auto& moves = program.verification.moves;
+        const auto it = std::find_if(moves.cbegin(), moves.cend(), [&](const auto& m)
+                                     { return m.physicalLine == view.code->textCursor().blockNumber() + 1; });
+        QVERIFY(it != moves.cend() && it != moves.cbegin() && it->mode == "G1");
+        QVERIFY(step.blocks.contains(it->line));
+        const auto frame = it->line;
+        const auto middle = QPointF(((it - 1)->z + it->z) * .5, ((it - 1)->x + it->x) * .25);
+        const auto active = "N" + QString::number(frame) + " ";
+        QVERIFY(summary->toolTip().startsWith(active));
+        const auto scale = [&] { return QLineF(zero(), path->projectPoint(-1, 0)).length(); };
+        const double originalScale = scale();
+        QVERIFY(button("fitSelection")->isEnabled());
+        button("fitSelection")->click();
+        QVERIFY(scale() > originalScale);
+        QVERIFY(path->rect().contains(path->projectPoint(it->z, it->x / 2).toPoint()));
+        QVERIFY(path->rect().contains(path->projectPoint((it - 1)->z, (it - 1)->x / 2).toPoint()));
+        button("fitTrajectory")->click();
+        QCOMPARE(zero(), point);
+        QCOMPARE(view.code->textCursor().blockNumber() + 1, it->physicalLine);
+        auto* viewButton = button("trajectoryView3D");
+        QTest::mouseClick(viewButton, Qt::RightButton);
+        QTRY_VERIFY(solid->isVisible() && solid->isValid());
+        QTRY_VERIFY(viewButton->menu() && viewButton->menu()->isVisible());
+        viewButton->menu()->close();
+        auto* section = view.findChild<QAction*>("trajectorymodelSection");
+        QVERIFY(section && section->isChecked());
+        section->setChecked(false);
+        button("trajectoryView2D")->click();
+        button("trajectoryView3D")->click();
+        QVERIFY(!section->isChecked());
+        section->setChecked(true);
+        const auto center = solid->rect().center();
+        QTest::mousePress(solid, Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseMove(solid, center + QPoint(-70, 53), 15);
+        QTest::mouseRelease(solid, Qt::LeftButton, Qt::NoModifier, center + QPoint(-70, 53));
+        const auto image = solid->grabFramebuffer();
+        const auto at = solid->setupProjection().map(middle);
+        QVERIFY(solid->rect().contains(at.toPoint()));
+        const auto target = pf::ui::stageColor(pf::ui::PathStage::Rough);
+        bool hasStroke = false;
+        for (int dx = -4; dx <= 4; ++dx)
+            for (int dy = -4; dy <= 4; ++dy)
+            {
+                const auto px = (at * solid->devicePixelRatioF()).toPoint() + QPoint(dx, dy);
+                if (!image.valid(px))
+                    continue;
+                const auto sample = image.pixelColor(px);
+                hasStroke |= std::abs(sample.red() - target.red()) + std::abs(sample.green() - target.green()) +
+                                 std::abs(sample.blue() - target.blue()) < 50;
+            }
+        QVERIFY(hasStroke);
+        button("fitSelection")->click();
+        QVERIFY(QLineF(solid->setupProjection().map(middle), QRectF(solid->rect()).center()).length() < .01);
+        QCOMPARE(view.code->textCursor().blockNumber() + 1, it->physicalLine);
+        button("fitTrajectory")->click();
+        QVERIFY(QLineF(solid->setupProjection().map(middle), at).length() < .01);
+        QSignalSpy picked(path, &pf::ui::TrajectoryCanvas::blockClicked);
+        const QPoint offset(-41, 28);
+        const auto pose = solid->viewRotation();
+        QTest::mousePress(solid, Qt::MiddleButton, Qt::NoModifier, center);
+        QTest::mouseMove(solid, center + offset, 10);
+        QTest::mouseRelease(solid, Qt::MiddleButton, Qt::NoModifier, center + offset);
+        const auto shifted = solid->setupProjection().map(middle);
+        QVERIFY(QLineF(shifted, at + offset).length() < .01);
+        QWheelEvent wheel(shifted, solid->mapToGlobal(shifted), {}, {0, 240}, Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(solid, &wheel);
+        QVERIFY(QLineF(solid->setupProjection().map(middle), shifted).length() < .01);
+        QCOMPARE(solid->viewRotation(), pose);
+        QCOMPARE(picked.size(), 0);
+        solid->grabFramebuffer();
+        QTest::mouseClick(solid, Qt::LeftButton, Qt::NoModifier, shifted.toPoint());
+        QTest::mouseDClick(solid, Qt::MiddleButton, Qt::NoModifier, center);
+        QVERIFY(QLineF(solid->setupProjection().map(middle), at).length() < .01);
+        QCOMPARE(picked.size(), 1);
+        QCOMPARE(picked.first().at(0).toInt(), frame);
+        button("trajectoryView2D")->click();
+        QTRY_VERIFY(!solid->isVisible());
+        QCOMPARE(zero(), point);
+        QVERIFY(summary->toolTip().startsWith(active));
+        QCOMPARE(tree->currentItem(), pass);
+        rough->click();
+        QVERIFY(view.selectedTransitions().isEmpty() && !path->visibleMove(*it));
+        QVERIFY(finish->isChecked());
+        view.code->setTextCursor(QTextCursor(view.code->document()->findBlockByNumber(it->physicalLine)));
+        view.code->setTextCursor(QTextCursor(view.code->document()->findBlockByNumber(it->physicalLine - 1)));
+        QVERIFY(rough->isChecked() && path->visibleMove(*it));
+        QCOMPARE(tree->currentItem(), pass);
+        click(pass);
+        QCOMPARE(view.code->extraSelections().size(), step.strokes[0].moveCount);
+        QVERIFY(tree->topLevelItemCount() > 1);
+        click(tree->topLevelItem(1));
+        QCOMPARE(view.setupIndex(), 1);
+        view.setSetup(0);
+        QCOMPARE(view.code->extraSelections().size(), step.strokes[0].moveCount);
+        QCOMPARE(tree->currentItem(), pass);
+        // A paused block near the end should remain visible when the pane
+        // gets shorter and the tree labels wrap to multiple lines.
+        const auto& last = moves.last();
+        view.code->setTextCursor(QTextCursor(view.code->document()->findBlockByNumber(last.physicalLine - 1)));
+        auto* current = tree->currentItem();
+        QVERIFY(current);
+        view.resize(790, 415);
+        QTRY_VERIFY(tree->viewport()->rect().contains(tree->visualItemRect(current).center()));
+        QTRY_VERIFY(view.code->viewport()->rect().contains(view.code->cursorRect().center()));
+        QCOMPARE(view.code->textCursor().blockNumber(), last.physicalLine - 1);
+        QCOMPARE(tree->currentItem(), current);
+        click(pass);
+        QCOMPARE(view.code->extraSelections().size(), step.strokes[0].moveCount);
+    }
+    void ncCompactPlaybackBar()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
+        auto profile = pf::profileOf(p);
+        p.set("autoStockBore", false);
+        p.set("stockBore", 0.);
+        profile.tools.append({"axial", "Сверло", false, 5, 1, 0, 150., .4, 0, pf::ProfileTool::DrillPoint{45., 118.}});
+        profile.drilling = {"axial", .12, 340};
+        p.set("turning", profile.json());
+        const auto result = pf::generate(p);
+        QVERIFY(result.ok());
+        pf::ui::InspectionView view;
+        // 960 px window with the main navigation expanded.
+        view.resize(807, 475);
+        view.show();
+        view.setProject(*result.project);
+        auto* bar = view.findChild<QWidget*>("inspectionModes");
+        auto* playback = view.findChild<QWidget*>("ncPlayback");
+        auto* drill = view.findChild<QToolButton*>("showDrilling");
+        auto* scope = view.findChild<QWidget*>("trajectoryScope");
+        auto* stages = view.findChild<QWidget*>("trajectoryStages");
+        auto* actions = view.findChild<QWidget*>("trajectoryToolbar");
+        auto* title = view.findChild<QLabel*>("ncProgramTitle");
+        QVERIFY(bar && playback && drill && scope && stages && actions && title);
+        const auto bounds = [bar](QWidget* group) { return QRect(group->mapTo(bar, QPoint()), group->size()); };
+        const auto fits = [&]
+        {
+            QVector<QRect> occupied;
+            for (auto* group : {playback, scope, stages, actions})
+            {
+                const auto box = bounds(group);
+                if (!group->isVisible() || box.isEmpty() || !bar->rect().contains(box))
+                    return false;
+                for (const auto& other : occupied)
+                    if (other.intersects(box))
+                        return false;
+                occupied.append(box);
+            }
+            const auto* tree = view.manager;
+            const int treeEnd = tree->mapTo(&view, tree->rect().topRight()).x() - bar->x();
+            const int codeStart = view.code->mapTo(&view, QPoint()).x() - bar->x();
+            if (bounds(title).left() < codeStart || bounds(title).left() - codeStart > 8 ||
+                bounds(playback).right() > treeEnd || bounds(actions).left() <= treeEnd ||
+                bounds(actions).right() >= codeStart || bounds(actions).left() - treeEnd > 14 ||
+                bounds(actions).center().y() != bounds(playback).center().y())
+                return false;
+            QVector<QRect> filters;
+            for (auto* filter : bar->findChildren<QToolButton*>())
+            {
+                if (!filter->isVisible() || !filter->objectName().startsWith("show"))
+                    continue;
+                const auto box = bounds(filter);
+                if (!bar->rect().contains(box) || box.width() < filter->sizeHint().width() ||
+                    (box.top() <= bounds(actions).bottom() &&
+                     (box.left() <= treeEnd || box.right() >= codeStart)))
+                    return false;
+                for (const auto& other : filters)
+                    if (other.intersects(box))
+                        return false;
+                filters.append(box);
+            }
+            return true;
+        };
+        QTRY_VERIFY(drill->isVisible() && drill->isEnabled() && fits());
+        const auto original = bounds(playback);
+        QVERIFY(title->text().contains("010"));
+        QCOMPARE(title->toolTip(), result.project->programs.front().fileName);
+        view.setSetup(1);
+        QVERIFY(title->text().contains("020"));
+        QTRY_VERIFY(!drill->isEnabled() && drill->isVisible() && fits());
+        QCOMPARE(bounds(playback), original);
+        view.setSetup(0);
+        auto* canvas = view.findChild<QWidget*>("trajectoryPanel");
+        auto* manager = view.findChild<QTreeWidget*>("machiningTree");
+        auto* expand = view.findChild<QToolButton*>("ncExpandAll");
+        QVERIFY(canvas && manager && expand && expand->isVisible());
+        const int block = view.code->textCursor().blockNumber();
+        QTest::mouseClick(expand, Qt::LeftButton);
+        QVERIFY(view.manager->fullyExpanded());
+        for (int i = 0; i < manager->topLevelItemCount(); ++i)
+        {
+            auto* operation = manager->topLevelItem(i);
+            const auto& steps = result.project->programs[i].transitions;
+            for (int n = 0; n < steps.size(); ++n)
+            {
+                auto* step = operation->child(n);
+                auto* group = step->child(step->childCount() - 1);
+                if (group && group->isExpanded())
+                    QVERIFY(group->childCount() > 0);
+            }
+        }
+        QTest::mouseClick(expand, Qt::LeftButton);
+        for (int i = 0; i < manager->topLevelItemCount(); ++i)
+            QVERIFY(!manager->topLevelItem(i)->isExpanded());
+        QCOMPARE(view.code->textCursor().blockNumber(), block);
+        QTRY_VERIFY(canvas->width() > manager->width() && canvas->width() > view.code->width());
+        view.resize(1330, 650);
+        QTRY_VERIFY(fits() && bounds(stages).center().y() == bounds(scope).center().y());
+        QTRY_VERIFY(canvas->width() >= view.width() / 2);
+        QCOMPARE(bounds(playback), original);
+        QTRY_COMPARE(bar->height(), pf::ui::SidebarBandHeight + 1);
+        const auto sideWidths = QSize(manager->width(), view.code->width());
+        view.resize(1820, 690);
+        QTRY_VERIFY(canvas->width() > 1120);
+        QTRY_COMPARE(bar->height(), pf::ui::SidebarBandHeight + 1);
+        QTRY_VERIFY(fits());
+        QCOMPARE(QSize(manager->width(), view.code->width()), sideWidths);
+        QCOMPARE(bounds(playback), original);
+        view.resize(807, 475);
+        QTRY_VERIFY(fits() && bounds(playback) == original);
+        const auto fontSize = pf::ui::interfaceFontSize();
+        const auto restoreFont = qScopeGuard([&] { pf::ui::setInterfaceFontSize(fontSize); });
+        auto* rate = view.findChild<QSpinBox*>("ncRate");
+        auto* play = view.findChild<QToolButton*>("ncPlay");
+        QVERIFY(rate && play);
+        rate->setValue(rate->maximum());
+        const auto* editor = rate->findChild<QLineEdit*>();
+        pf::ui::setInterfaceFontSize(11);
+        view.resize(753, 475);
+        QTRY_VERIFY(editor->width() >= editor->fontMetrics().horizontalAdvance(rate->text()) + 5);
+        QTRY_COMPARE(rate->height(), play->height());
+        QTRY_VERIFY(fits());
+        // Below the width of two filter columns, the whole legend moves
+        // below the transport and view buttons, including the drill label.
+        const auto transport = bounds(playback);
+        view.resize(632, 475);
+        QTRY_VERIFY(bounds(stages).top() > bounds(actions).bottom() &&
+                    bounds(scope).top() > bounds(playback).bottom());
+        QVERIFY(bounds(scope).right() < bounds(stages).left());
+        QVERIFY(bar->rect().contains(bounds(stages)));
+        QVERIFY(bounds(stages).contains(bounds(drill)));
+        QCOMPARE(bounds(playback), transport);
+        QTRY_COMPARE(view.trajectory->width(), canvas->width());
+        view.resize(1330, 650);
+        QTRY_VERIFY(fits());
+        QCOMPARE(bounds(playback).x(), original.x());
+        pf::ui::setInterfaceFontSize(fontSize);
+        view.resize(807, 475);
+        QTRY_VERIFY(fits() && bounds(playback) == original);
+    }
+    void ncPlayback()
+    {
+        auto parameters = pf::importStep(QFINDTESTDATA("data/step/three-land-shaft.step"));
+        for (const auto* controller : {"axioma", "sinumerik840dsl"})
+        {
+            parameters.set("controller", controller);
+            const auto result = pf::generate(parameters);
+            QVERIFY(result.ok());
+            pf::ui::InspectionView view;
+            view.resize(1120, 770);
+            view.show();
+            view.setProject(*result.project);
+            QTRY_VERIFY(view.trajectory->isVisible());
+            const auto& program = result.project->programs.front();
+            const auto& step = program.transitions.at(2);
+            const auto button = [&](const char* id) { return view.findChild<QToolButton*>(id); };
+            auto* next = button("ncNext");
+            auto* prev = button("ncPrevious");
+            auto* play = button("ncPlay");
+            auto* stop = button("ncStop");
+            auto* speed = view.findChild<QSpinBox*>("ncRate");
+            auto* text = view.code;
+            QVERIFY(play && next && prev && stop && speed && text);
+            const auto current = [&] { return view.code->textCursor().block().text(); };
+            clickBranch(&view, 0, 2);
+            auto* setup = view.manager->topLevelItem(0);
+            auto* manual = setup->child(0);
+            manual->setExpanded(true);
+            auto* openGroup = manual->child(manual->childCount() - 1);
+            openGroup->setExpanded(true);
+            const auto stableTree = [&]
+            {
+                if (!manual->isExpanded() || !openGroup->isExpanded())
+                    return false;
+                for (int i = 1; i < setup->childCount(); ++i)
+                    if (setup->child(i)->isExpanded())
+                        return false;
+                return true;
+            };
+            bool measured = false;
+            for (int line : step.blocks)
+            {
+                next->click();
+                QVERIFY(current().startsWith("N" + QString::number(line) + " "));
+                QVERIFY(text->accessibleDescription().startsWith("N" + QString::number(line) + " "));
+                QCOMPARE(view.manager->currentItem(), setup->child(2));
+                QVERIFY(stableTree());
+                measured |= text->accessibleDescription().contains("Отвод 2 мм на сторону");
+            }
+            QVERIFY(measured);
+            const auto last = current();
+            next->click();
+            QCOMPARE(current(), last);
+            prev->click();
+            QVERIFY(current() != last);
+            stop->click();
+            QCOMPARE(view.selectedTransitions(), QSet<QString>{step.id});
+            speed->setValue(12);
+            play->click();
+            QVERIFY(play->isChecked());
+            QTRY_VERIFY_WITH_TIMEOUT(!current().startsWith("N" + QString::number(step.blocks.first()) + " "), 900);
+            if (play->isChecked())
+                play->click();
+            QVERIFY(stableTree());
+            const auto paused = current();
+            QTest::qWait(160);
+            QCOMPARE(current(), paused);
+            button("trajectoryView3D")->click();
+            QCOMPARE(current(), paused);
+            next->click();
+            QVERIFY(current() != paused);
+            button("trajectoryView2D")->click();
+            view.clearSelection();
+            // The whole program includes tool calls and spindle settings. A
+            // motion selected by a tick must not shrink this playback scope.
+            bool tool = false, spindle = false;
+            const auto& moves = program.verification.moves;
+            auto move = moves.cbegin();
+            int previousTool = -1;
+            for (const auto& line : program.text.split('\n'))
+            {
+                if (!line.startsWith('N'))
+                    continue;
+                auto* lastRow = view.manager->currentItem();
+                next->click();
+                QCOMPARE(current(), line.trimmed());
+                QVERIFY(stableTree());
+                if (view.selectedTransitions().isEmpty())
+                    QCOMPARE(view.manager->currentItem(), lastRow);
+                else
+                {
+                    auto* selected = view.manager->currentItem();
+                    QCOMPARE(selected->parent(), setup);
+                    QVERIFY(selected->text(0).startsWith(*view.selectedTransitions().cbegin()));
+                }
+                if (move != moves.cend() && move->physicalLine == view.code->textCursor().blockNumber() + 1)
+                {
+                    if (move->tool != previousTool)
+                    {
+                        const auto label = text->accessibleDescription().simplified();
+                        const auto target = QString("N%1 %2 T%3 X %4 Z %5")
+                                                .arg(move->line).arg(move->mode).arg(move->tool)
+                                                .arg(pf::localized(move->x, 3), pf::localized(move->z, 3));
+                        QVERIFY2(label.startsWith(target), qPrintable(label));
+                        QVERIFY(!label.contains("Ход"));
+                    }
+                    previousTool = move->tool;
+                    ++move;
+                }
+                if (line.contains(" T") || line.contains(" S"))
+                {
+                    tool |= line.contains(" T") && text->accessibleDescription().contains("Выбор инструмента");
+                    spindle |= line.contains(" S") && text->accessibleDescription().contains("Обороты шпинделя");
+                    QCOMPARE(view.code->extraSelections().size(), 1);
+                    QVERIFY(view.selectedTransitions().isEmpty());
+                }
+            }
+            QVERIFY(tool && spindle);
+            QVERIFY(move == moves.cend());
+            QVERIFY(current().endsWith(" M30"));
+            prev->click();
+            QVERIFY(current().endsWith(" M5"));
+            stop->click();
+            QVERIFY(stableTree());
+            QVERIFY(view.code->extraSelections().isEmpty());
+            clickBranch(&view, 0, 2);
+            view.findChild<QToolButton*>("showRapids")->setChecked(false);
+            next->click();
+            QVERIFY(current().contains(" G1 "));
+            play->click();
+            view.setPending();
+            QVERIFY(!play->isChecked() && !next->isEnabled());
+            view.resetDocument();
+            QVERIFY(!play->isEnabled() && view.code->toPlainText().isEmpty());
+        }
+    }
+    void ncFrameKeysStayInTransition()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        QTRY_VERIFY(w.isReady());
+        w.selectPage(1);
+        auto* view = w.inspection;
+        auto* rapids = view->findChild<QToolButton*>("showRapids");
+        QVERIFY(rapids);
+        const auto& program = w.currentProject()->programs.front();
+        const auto& step = program.transitions.at(2);
+        for (const bool show : {true, false})
+        {
+            rapids->setChecked(show);
+            QVector<int> expected;
+            for (const auto& m : program.verification.moves)
+                if (step.blocks.contains(m.line) && (show || m.mode != "G0"))
+                    expected.append(m.physicalLine);
+            QVERIFY(expected.size() > 1);
+            view->clearSelection();
+            clickBranch(view, 0, 2);
+            const auto key = [&](QWidget* widget, Qt::Key k, int physicalLine)
+            {
+                QTest::keyClick(widget, k);
+                QCOMPARE(view->selectedTransitions(), QSet<QString>{step.id});
+                QCOMPARE(view->code->textCursor().blockNumber() + 1, physicalLine);
+                QVERIFY(!view->manager->topLevelItem(0)->child(2)->isExpanded());
+            };
+            for (int line : expected)
+                key(view->trajectory, Qt::Key_Right, line);
+            key(view->trajectory, Qt::Key_Down, expected.last());
+            key(view->code, Qt::Key_Up, expected.at(expected.size() - 2));
+            key(view->code, Qt::Key_Down, expected.last());
+            for (int i = int(expected.size()) - 2; i >= 0; --i)
+                key(view->trajectory, Qt::Key_Left, expected[i]);
+            key(view->trajectory, Qt::Key_Left, expected.first());
+            auto* stepItem = view->manager->topLevelItem(0)->child(2);
+            stepItem->setExpanded(false);
+            clickBranch(view, 0, 2);
+            QTest::keyClick(view->manager, Qt::Key_Down);
+            QCOMPARE(view->selectedTransitions(), QSet<QString>{program.transitions.at(3).id});
+        }
+    }
+
+    void ncTrajectoryFrameSelection()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setController("sinumerik840dsl");
+        QTRY_VERIFY(w.isReady());
+        w.selectPage(1);
+        auto view = w.inspection;
+        auto canvas = view->trajectory;
+        QSignalSpy clicked(canvas, &pf::ui::TrajectoryCanvas::blockClicked);
+        auto clickMove = [&](const QVector<pf::ParsedMove>& moves, qsizetype i)
+        {
+            canvas->grab();
+            const auto& a = moves[i - 1];
+            const auto& b = moves[i];
+            const auto p = canvas->projectPoint((a.z + b.z) / 2., (a.x + b.x) / 4.);
+            QVERIFY(canvas->rect().contains(p.toPoint()));
+            const auto global = canvas->mapToGlobal(p);
+            QMouseEvent press(QEvent::MouseButtonPress, p, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent release(QEvent::MouseButtonRelease, p, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(canvas, &press);
+            QApplication::sendEvent(canvas, &release);
+            QCOMPARE(clicked.size(), 1);
+            QCOMPARE(clicked.takeFirst().first().toInt(), b.line);
+            QCOMPARE(view->code->textCursor().blockNumber() + 1, b.physicalLine);
+            int current = 0;
+            for (const auto& mark : view->code->extraSelections())
+                if (mark.format.background().color() != pf::ui::selection())
+                {
+                    ++current;
+                    QCOMPARE(mark.cursor.blockNumber() + 1, b.physicalLine);
+                }
+            QCOMPARE(current, 1);
+            QVERIFY(view->code->accessibleDescription().startsWith("N" + QString::number(b.line)));
+            if (!view->selectedTransitions().isEmpty())
+                QVERIFY(view->manager->viewport()->rect().intersects(view->manager->visualRect(view->manager->currentIndex())));
+        };
+        for (int setup : {0, 1})
+        {
+            view->setSetup(setup);
+            QApplication::processEvents();
+            canvas->resetView();
+            const auto& program = w.currentProject()->programs[setup];
+            const auto& moves = program.verification.moves;
+            const int finishRow = setup == 0 ? 3 : 1;
+            const auto& finish = program.transitions[finishRow];
+            QVERIFY(finish.finishing);
+            clickBranch(view, setup, finishRow);
+            QCOMPARE(view->selectedTransitions(), QSet<QString>{finish.id});
+            if (setup == 0)
+            {
+                // Both flange transitions retract along the same X from Z-12 to the clearance plane.
+                qsizetype finishRetract = -1;
+                for (qsizetype i = 1; i < moves.size(); ++i)
+                    if (finish.blocks.contains(moves[i].line) && moves[i].mode == "G0" &&
+                        moves[i].x == moves[i - 1].x && moves[i].z > moves[i - 1].z)
+                        finishRetract = i;
+                QVERIFY(finishRetract > 0);
+                qsizetype roughRetract = -1;
+                for (qsizetype i = 1; i < finishRetract; ++i)
+                    if (program.transitions[0].blocks.contains(moves[i].line) && moves[i].mode == "G0" &&
+                        moves[i - 1].z == moves[finishRetract - 1].z && moves[i].z == moves[finishRetract].z &&
+                        moves[i - 1].x == moves[finishRetract - 1].x && moves[i].x == moves[finishRetract].x)
+                    {
+                        roughRetract = i;
+                        break;
+                    }
+                QVERIFY(roughRetract > 0);
+                clickMove(moves, finishRetract);
+                QCOMPARE(view->selectedTransitions(), QSet<QString>{finish.id});
+                view->code->setTextCursor(QTextCursor(view->code->document()->findBlockByNumber(
+                    moves[roughRetract].physicalLine - 1)));
+                QCOMPARE(view->selectedTransitions(), QSet<QString>{program.transitions[0].id});
+                clickBranch(view, setup, finishRow, Qt::ControlModifier);
+                view->code->setTextCursor(QTextCursor(view->code->document()->findBlockByNumber(
+                    moves[finishRetract].physicalLine - 1)));
+                QCOMPARE(view->selectedTransitions().size(), 2);
+                view->code->setTextCursor(QTextCursor(view->code->document()->findBlockByNumber(
+                    moves[roughRetract].physicalLine - 1)));
+                clickMove(moves, roughRetract);
+                QCOMPARE(view->selectedTransitions(), QSet<QString>{program.transitions[0].id});
+            }
+            for (const auto& mode : {QString("G0"), QString("G1")})
+            {
+                qsizetype index = -1;
+                double longest = 0;
+                for (qsizetype i = 1; i < moves.size(); ++i)
+                {
+                    const auto& a = moves[i - 1];
+                    const auto& b = moves[i];
+                    const double length = std::hypot(b.z - a.z, (b.x - a.x) / 2.);
+                    if (finish.blocks.contains(b.line) && a.tool == b.tool && b.mode == mode && length > longest)
+                    {
+                        index = i;
+                        longest = length;
+                    }
+                }
+                QVERIFY(index > 0);
+                view->code->setTextCursor(QTextCursor(view->code->document()->findBlockByNumber(
+                    moves[index].physicalLine - 1)));
+                QCOMPARE(view->selectedTransitions(), QSet<QString>{finish.id});
+                clickMove(moves, index);
+                QCOMPARE(view->selectedTransitions(), QSet<QString>{finish.id});
+            }
+        }
+    }
+    void ncRetractCrossingRapid()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        auto params = pf::importStep(root.filePath("Модели/Шкив 90 с двумя канавками.step"));
+        auto profile = pf::profileOf(params);
+        for (auto& tool : profile.tools)
+            if (tool.internal)
+                tool.minBore = 22;
+        params.set("turning", profile.json());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        w.setParameters(params, false);
+        QTRY_VERIFY(w.isReady());
+        w.selectPage(1);
+        auto* view = w.inspection;
+        auto* canvas = view->trajectory;
+        view->findChild<QToolButton*>("showRapids")->setChecked(true);
+        canvas->grab();
+        // The middle of the short feed retract is crossed by a radial G0 in the next transition.
+        const auto& program = w.currentProject()->programs[0];
+        const auto& moves = program.verification.moves;
+        const auto stroke = std::find_if(moves.cbegin(), moves.cend(), [](const auto& m)
+        {
+            return m.mode == "G1" && qAbs(m.z + 29.4) < .001;
+        });
+        QVERIFY(stroke != moves.cend() && stroke != moves.cbegin());
+        const auto& start = *(stroke - 1);
+        const double z = (stroke->z + start.z) / 2., radius = (stroke->x + start.x) / 4.;
+        const auto pivot = canvas->projectPoint(z, radius);
+        QWheelEvent wheel(pivot, canvas->mapToGlobal(pivot), {}, QPoint(0, 120 * 15), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(canvas, &wheel);
+        canvas->grab();
+        const auto p = canvas->projectPoint(z, radius) + QPointF(0., .45);
+        const auto global = canvas->mapToGlobal(p);
+        QMouseEvent press(QEvent::MouseButtonPress, p, global, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, p, global, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(canvas, &press);
+        QApplication::sendEvent(canvas, &release);
+        QCOMPARE(view->code->textCursor().blockNumber() + 1, stroke->physicalLine);
+    }
+    void ncOperationNavigation()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QTRY_VERIFY(w.isReady());
+        w.selectPage(1);
+        auto* view = w.inspection;
+        auto* pending = view->findChild<QLabel*>("ncProgramNotice");
+        QVERIFY(pending);
+        const auto programLabels = [view]
+        {
+            QStringList result;
+            for (int i = 0; i < view->manager->topLevelItemCount(); ++i)
+                result.append(view->manager->topLevelItem(i)->text(0).section(' ', 0, 0));
+            return result;
+        };
+        const QStringList originalLabels{"010", "020"};
+        QCOMPARE(programLabels(), originalLabels);
+        const auto* modes = view->findChild<QWidget*>("inspectionModes");
+        QVERIFY(modes && modes->isVisible());
+        QCOMPARE(modes->y(), view->layout()->contentsMargins().top());
+        QTRY_COMPARE(view->manager->mapTo(view, QPoint()).y(), modes->geometry().bottom() + 1);
+        const auto original = *w.currentProject();
+        const auto clickOperation = [&](int index)
+        {
+            clickBranch(view, index);
+            QVERIFY(atNavigationSection(w, 2, index));
+            QCOMPARE(view->setupIndex(), index);
+            QCOMPARE(programLabels()[index], view->setupIds().value(index));
+        };
+        const auto firstDrawing = view->trajectory->grab().toImage();
+        auto* scroll = view->code->verticalScrollBar();
+        QVERIFY(scroll->maximum() > 2);
+        const int firstPosition = scroll->maximum() / 2;
+        scroll->setValue(firstPosition);
+        clickOperation(1);
+        QVERIFY(view->trajectory->grab().toImage() != firstDrawing);
+        QCOMPARE(w.process->setupChoice->currentIndex(), 1);
+        QCOMPARE(view->code->toPlainText(), QString(original.programs[1].text).replace("\r\n", "\n"));
+        QVERIFY(view->manager->topLevelItem(1)->child(0)->text(0).startsWith(original.programs[1].transitions.first().id));
+        const auto& secondSetup = original.programs[1].transitions;
+        QVERIFY(!secondSetup.isEmpty());
+        clickBranch(view, 1, int(secondSetup.size()) - 1);
+        const QSet<QString> selected{secondSetup.last().id};
+        QCOMPARE(view->selectedTransitions(), selected);
+        const int position = scroll->maximum() / 2;
+        scroll->setValue(position);
+        w.selectMachiningSection(1);
+        QVERIFY(!view->isVisible() && atNavigationSection(w, 1, 0));
+        w.selectMachiningSection(0);
+        QVERIFY(view->isVisible() && atNavigationSection(w, 2, 1));
+        QCOMPARE(view->selectedTransitions(), selected);
+        QCOMPARE(scroll->value(), position);
+        view->setPending();
+        clickOperation(0);
+        QCOMPARE(scroll->value(), firstPosition);
+        QVERIFY(pending->text().contains("предыдущая УП"));
+        w.process->setupChoice->setCurrentIndex(1);
+        QVERIFY(atNavigationSection(w, 2, 1));
+        QCOMPARE(view->selectedTransitions(), selected);
+        QCOMPARE(scroll->value(), position);
+        view->setProject(original);
+        QCOMPARE(programLabels(), originalLabels);
+        QVERIFY(atNavigationSection(w, 2, 1));
+        QCOMPARE(scroll->value(), position);
+        QVERIFY(!pending->isVisible());
+        auto edited = original;
+        auto extra = original.programs.first();
+        extra.setupId = "045";
+        extra.text = "third program";
+        edited.programs.append(extra);
+        view->setProject(edited);
+        QCOMPARE(programLabels(), QStringList({"010", "020", extra.setupId}));
+        clickOperation(2);
+        QCOMPARE(view->code->toPlainText(), extra.text);
+        QCOMPARE(w.process->setupChoice->currentIndex(), 1);
+        clickBranch(view, 2, 1);
+        const auto extraSelected = view->selectedTransitions();
+        edited.programs.move(2, 0);
+        view->setProject(edited);
+        QCOMPARE(programLabels(), QStringList({extra.setupId, "010", "020"}));
+        QVERIFY(atNavigationSection(w, 2, 0));
+        QCOMPARE(view->selectedTransitions(), extraSelected);
+        QCOMPARE(view->code->toPlainText(), extra.text);
+        edited.programs = {original.programs[1]};
+        view->setProject(edited);
+        QCOMPARE(programLabels(), QStringList{"020"});
+        clickOperation(0);
+        view->setSetup(2);
+        QVERIFY(atNavigationSection(w, 2, 0));
+        edited.programs.clear();
+        view->setProject(edited);
+        QApplication::processEvents();
+        QVERIFY(programLabels().isEmpty());
+        QCOMPARE(view->setupIndex(), -1);
+        QVERIFY(w.pageButtons[2]->isVisible() && w.pageButtons[2]->property("currentLocation").toBool());
+        auto* heading = w.pageButtons[2];
+        QCOMPARE(heading->arrowType(), Qt::NoArrow);
+        QTest::mouseClick(heading, Qt::LeftButton, {}, {16, heading->height()/2});
+        QCOMPARE(heading->arrowType(), Qt::NoArrow);
+        QVERIFY(view->code->toPlainText().isEmpty());
+        QTRY_COMPARE(view->manager->mapTo(view, QPoint()).y(), modes->geometry().bottom() + 1);
+        view->setProject(original);
+        QCOMPARE(programLabels(), originalLabels);
+        QCOMPARE(heading->arrowType(), Qt::NoArrow);
+        QTest::mouseClick(heading, Qt::LeftButton);
+        QVERIFY(view->manager->isVisible());
+        QVERIFY(atNavigationSection(w, 2, 0));
+    }
     void clearNcSelectionAndLocalControls()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(2);
+        w.selectPage(1);
         QApplication::processEvents();
         auto view = w.inspection;
         const auto toolbar = w.findChild<QWidget*>("trajectoryToolbar");
-        QVERIFY(toolbar);
-        QCOMPARE(toolbar->parentWidget(), view->trajectory->parentWidget());
-        QVERIFY(toolbar->geometry().bottom() < view->trajectory->geometry().top());
-        for (auto surface : {static_cast<QWidget*>(view->table->viewport()), view->code->viewport(),
+        QVERIFY(toolbar && w.pageButtons[2]->isVisible());
+        const auto* bar = view->findChild<QWidget*>("inspectionModes");
+        QVERIFY(bar && bar->isAncestorOf(toolbar));
+        QVERIFY(bar->geometry().bottom() < view->trajectory->mapTo(view, QPoint()).y());
+        for (auto surface : {static_cast<QWidget*>(view->manager->viewport()), view->code->viewport(),
                              static_cast<QWidget*>(view->trajectory)})
         {
-            view->table->selectRow(1);
+            clickBranch(view, view->setupIndex(), 1);
             QVERIFY(!view->code->extraSelections().isEmpty());
             QTest::mouseClick(surface, Qt::RightButton);
             QVERIFY(view->selectedTransitions().isEmpty());
-            QVERIFY(view->table->selectionModel()->selectedRows().isEmpty());
+            QCOMPARE(view->manager->selectedItems(),
+                     QList<QTreeWidgetItem*>{view->manager->topLevelItem(view->setupIndex())});
             QVERIFY(view->code->extraSelections().isEmpty());
-            chooseFromList(view->setups, 1);
-            chooseFromList(view->setups, 0);
+            for (int index : {1, 0})
+            {
+            clickBranch(view, index);
+                QCOMPARE(view->setupIndex(), index);
+            }
             QVERIFY(view->selectedTransitions().isEmpty());
             QVERIFY(view->code->extraSelections().isEmpty());
         }
-        view->table->selectRow(2);
+        clickBranch(view, view->setupIndex(), 2);
         view->code->setFocus();
         QTest::keyClick(view->code, Qt::Key_A, Qt::ControlModifier);
         QTest::keyClick(view->code, Qt::Key_Escape);
         QVERIFY(!view->code->textCursor().hasSelection());
         QVERIFY(view->selectedTransitions().isEmpty());
         auto fit = w.findChild<QToolButton*>("fitTrajectory");
-        QVERIFY(fit);
+        const auto allTransitions = bar->findChild<QToolButton*>("showAllTransitions");
+        QVERIFY(fit && allTransitions);
+        auto* zoom = w.findChild<QToolButton*>("fitSelection");
+        QVERIFY(zoom && zoom->isEnabled() && zoom->toolTip().contains("рабочие"));
+        QCOMPARE(zoom->height(), fit->height());
+        QCOMPARE(fit->height(), w.findChild<QToolButton*>("trajectoryView2D")->height());
+        QVERIFY(!fit->accessibleName().isEmpty());
+        QCOMPARE(fit->width(), fit->height());
+        QVERIFY(!QRect(fit->mapTo(bar, QPoint()), fit->size()).intersects(
+            QRect(allTransitions->mapTo(bar, QPoint()), allTransitions->size())));
+        const auto solid = toolbar->findChild<QToolButton*>("trajectoryView3D");
+        QVERIFY(solid && solid->x() > fit->geometry().right());
+        QCOMPARE(toolbar->width() - solid->geometry().right() - 1, toolbar->layout()->contentsMargins().right());
+        auto* canvas = view->trajectory;
+        const QPointF fitted = canvas->projectPoint(0, 0);
+        QTest::mouseClick(zoom, Qt::LeftButton);
+        QVERIFY(QLineF(fitted, canvas->projectPoint(0, 0)).length() > 1);
+        fit->click();
+        QCOMPARE(canvas->projectPoint(0, 0), fitted);
+        const QPoint pivot(5, 5);
+        QWheelEvent wheel(pivot, canvas->mapToGlobal(pivot), {}, QPoint(0, 120), Qt::NoButton,
+                          Qt::NoModifier, Qt::NoScrollPhase, false);
+        QApplication::sendEvent(canvas, &wheel);
+        QVERIFY(QLineF(fitted, canvas->projectPoint(0, 0)).length() > 1);
         fit->setFocus();
         QTest::mouseClick(fit, Qt::LeftButton);
+        QCOMPARE(canvas->projectPoint(0, 0), fitted);
         view->trajectory->grab(); // flush the reset viewport before deriving screen coordinates
         const auto moves = w.currentProject()->programs[0].verification.moves;
         bool clicked = false;
@@ -2154,13 +13254,11 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
-        w.process->sections->setCurrentRow(pf::ui::ProcessView::Preparation);
+        w.selectMachiningSection(1);
         const auto input = [&](const QString& key) { return w.findChild<pf::ui::NumericEdit*>("parameter_" + key); };
         QCOMPARE(input("blankLength")->text(), QString("157,5"));
         QCOMPARE(input("blankOverhang")->text(), QString("132,5"));
-        w.process->focusField("stockBore");
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
+        QTest::mouseClick(input("blankLength"), Qt::LeftButton);
         QCOMPARE(QApplication::focusWidget(), input("blankLength"));
         QTest::keyClicks(input("blankLength"), "180");
         QTest::keyClick(w.windowHandle(), Qt::Key_Return);
@@ -2250,6 +13348,41 @@ class UiTests final : public QObject
                                                                faceRadius + project.parameters.n("clearanceX")));
         }
     }
+    void jawsStayAtFixtureWidth()
+    {
+        pf::Parameters p;
+        pf::TurningProfile profile;
+        profile.outer = {{"od", {32.}, {45.}}};
+        pf::proposeRoute(profile, p);
+        p.set("turning", profile.json());
+        p.set("autoBlankOverhang", false);
+        p.set("blankOverhang", 62.);
+        p.set("autoBlankLength", false);
+        p.set("gripLength", 25.);
+        p.set("stockDiameter", 48.);
+        pf::ui::SetupMapping view;
+        view.origin = {650, 210};
+        view.scale = 4;
+        for (const double length : {87., 151.})
+        {
+            p.set("blankLength", length);
+            const auto setup = pf::firstSetupFixture(p, pf::calculate(p));
+            QImage image(800, 420, QImage::Format_ARGB32);
+            image.fill(pf::ui::paper());
+            QPainter painter(&image);
+            pf::ui::drawSetup(painter, image.rect(), p, setup, {}, pf::ui::SetupView::Fixture, view);
+            painter.end();
+            for (const int sign : {1, -1})
+            {
+                const double radius = sign * (setup.gripDiameter / 2 + 6);
+                const auto pixel = [&](double behind)
+                { return image.pixelColor(view.map(setup.jawsFrontZ - behind, radius).toPoint()); };
+                QVERIFY(pixel(24) != pf::ui::paper());
+                QCOMPARE(pixel(26), pf::ui::paper());
+                QCOMPARE(pixel(60), pf::ui::paper());
+            }
+        }
+    }
     void depthDimensionsStartAtAllowanceEdge()
     {
         const auto generated = pf::generate(pf::Parameters());
@@ -2265,9 +13398,9 @@ class UiTests final : public QObject
             const auto drawing = pf::ui::drawSetup(painter, image.rect(), p, project.programs[0].setup, key);
             painter.end();
             const bool inside = QString(key) == "depthInside";
-            const auto& transition = project.programs[0].transitions[inside ? 6 : 2];
+            const auto& transition = project.programs[0].transitions[inside ? 5 : 1];
             const bool rough = QString(key) != "finishAllowance";
-            const auto z = inside ? 0 : -c.targetFlangeWidth;
+            const auto z = inside ? 0 : rough ? transition.zEnd : -c.targetFlangeWidth;
             const auto from = rough ? transition.startDiameter / 2 : c.targetBodyDiameter / 2;
             const auto to = rough ? transition.passes.first() / 2 : from + p.n(key);
             if (rough)
@@ -2325,7 +13458,8 @@ class UiTests final : public QObject
         QCOMPARE(levels, QVector<double>({.733, .467, .2}));
         QImage image(900, 650, QImage::Format_ARGB32);
         QPainter painter(&image);
-        const auto view = pf::ui::drawSetup(painter, image.rect(), g.project->parameters, program.setup, "depthOutside");
+        const auto view =
+            pf::ui::drawSetup(painter, image.rect(), g.project->parameters, program.setup, "depthOutside");
         QCOMPARE(view.cuttingPasses.size(), levels.size());
         for (qsizetype i = 0; i < levels.size(); ++i)
             QCOMPARE(view.cuttingPasses[i].x1(), view.map(levels[i], 0).x());
@@ -2360,104 +13494,446 @@ class UiTests final : public QObject
         }
         pf::ui::applyTheme("light");
     }
+    void solidStockAxisHasGaps()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto model = root.filePath(QStringLiteral("Модели/Приводной вал 148 с четырьмя шейками.step"));
+        QVERIFY(QFileInfo::exists(model));
+        const auto shaft = pf::importStep(model);
+        const auto generated = pf::generate(shaft);
+        QVERIFY(generated.ok());
+        QCOMPARE(shaft.n("stockBore"), 0.);
+        const double length = pf::profileOf(shaft).total();
+        for (const auto& program : generated.project->programs)
+        {
+            QImage image(1050, 620, QImage::Format_RGB32);
+            image.fill(pf::ui::paper());
+            QPainter painter(&image);
+            const auto view = pf::ui::drawSetup(painter, image.rect(), shaft, program.setup);
+            painter.end();
+            const auto left = view.map(-length * .85, 0).toPoint();
+            const auto right = view.map(-length * .15, 0).toPoint();
+            int clear = 0;
+            for (int x = qMin(left.x(), right.x()); x < qMax(left.x(), right.x()); ++x)
+                clear += image.pixelColor(x, left.y()) == pf::ui::paper();
+            QVERIFY2(clear > qAbs(right.x() - left.x()) / 30, "The half-section contour obscures gaps in the centreline");
+            if (!output.isEmpty() && !program.setup.flipped)
+                QVERIFY(image.save(QDir(output).filePath("solid-shaft-setup.png")));
+        }
+    }
+
+    void fitOnlyForHiddenDimensions()
+    {
+        const auto parameters = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        const auto profile = pf::profileOf(parameters);
+        QWidget host;
+        pf::ui::ProfileSection sheet(&host);
+        pf::ui::Part3D model;
+        pf::ui::DrawingToolbar toolbar("test", &sheet, &model, &host);
+        auto* fit = toolbar.findChild<QToolButton*>("testdrawingFitAll");
+        auto* two = toolbar.findChild<QToolButton*>("testview2D");
+        auto* three = toolbar.findChild<QToolButton*>("testview3D");
+        QVERIFY(fit && three && two);
+        toolbar.setDimensionOptions(false);
+        sheet.setSurfaceTable(true);
+        sheet.showProfile(profile);
+        host.resize(900, 600);
+        sheet.resize(host.size());
+        host.show();
+        const auto id = profile.outer.first().id;
+        QTRY_VERIFY(!sheet.dimensionBounds(id, true).isEmpty() && !fit->isVisible());
+        const auto checkMark = [](QToolButton* b)
+        {
+            const auto pixels = b->grab().toImage();
+            const auto color = b->isChecked() ? pf::ui::accentColor() : pf::ui::inactiveStripeColor();
+            QCOMPARE(pixels.pixelColor(1, 1), color);
+            QCOMPARE(pixels.pixelColor(pixels.width() - 2, 1), color);
+        };
+        checkMark(two);
+        checkMark(three);
+        QCOMPARE(two->geometry().right() + 1, three->x());
+        host.resize(348, 300);
+        sheet.resize(host.size());
+        QTRY_VERIFY(sheet.dimensionBounds(id, true).isEmpty() && fit->isVisible());
+        const auto anchor = two->mapTo(&host, QPoint());
+        QTest::mouseClick(fit, Qt::LeftButton);
+        QTRY_VERIFY(!sheet.dimensionBounds(id, true).isEmpty() && !fit->isVisible());
+        QCOMPARE(two->mapTo(&host, QPoint()), anchor);
+        QTest::keyClick(&sheet, Qt::Key_Escape);
+        QTRY_VERIFY(fit->isVisible());
+        host.resize(900, 600);
+        sheet.resize(host.size());
+        QTRY_VERIFY(!fit->isVisible());
+        toolbar.selectMode(1);
+        QVERIFY(fit->isVisible());
+        toolbar.selectMode(0);
+        QVERIFY(!fit->isVisible());
+    }
+    void fixturePreviewFitsBothSetups()
+    {
+        auto parameters = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto profile = pf::profileOf(parameters);
+        profile.outer.first().diameter.lower = -.01;
+        parameters.set("turning", profile.json());
+        const auto generated = pf::generate(parameters);
+        QVERIFY(generated.ok());
+        pf::ui::ProfileView technology(true);
+        technology.setParameters(parameters);
+        auto* fixture = technology.findChild<pf::ui::SetupSelector*>("fixturePreview");
+        auto* tolerances = technology.findChild<QAction*>("processProfiledrawingTolerances");
+        auto* cutaway = technology.findChild<QAction*>("processProfilemodelSection");
+        auto* toolbar = technology.findChild<pf::ui::DrawingToolbar*>();
+        auto* flat = technology.findChild<QToolButton*>("processProfileview2D");
+        auto* solid = technology.findChild<QToolButton*>("processProfileview3D");
+        QVERIFY(fixture && tolerances && cutaway && toolbar && flat && solid);
+        fixture->resize(fixture->sizeHint());
+        fixture->layout()->activate();
+        QCOMPARE(fixture->button(0)->geometry().right() + 1, fixture->button(1)->x());
+        technology.setSection(2);
+        auto* fit = technology.findChild<QToolButton*>("processProfiledrawingFitAll");
+        auto* deviations = technology.findChild<QToolButton*>("processProfiletoggleTolerances");
+        QVERIFY(!flat->menu() && fit && fit->isHidden() && deviations && !deviations->isHidden());
+        deviations->click();
+        QVERIFY(!tolerances->isChecked());
+        technology.setSection(0);
+
+        pf::ui::ProfileSection sheet;
+        sheet.setContentsMargins(0, toolbar->sizeHint().height(), 0, 0);
+        for (int side : {0, 1})
+        {
+            fixture->setCurrentIndex(side);
+            QVERIFY(!flat->menu() && !solid->menu());
+            toolbar->selectMode(1);
+            QVERIFY(solid->menu() && solid->menu()->actions().contains(cutaway));
+            toolbar->selectMode(0);
+            QVERIFY(!flat->menu() && !solid->menu());
+            sheet.showFixture(parameters, side);
+            const auto& setup = generated.project->programs[side].setup;
+            for (const QSize size : {QSize(480, 340), QSize(1016, 690), QSize(2800, 1580)})
+            {
+                sheet.resize(size);
+                const QRectF bounds = sheet.contentsRect().adjusted(8, 8, -8, -8);
+                const auto viewport = pf::ui::fitSetup(bounds, parameters, setup, pf::ui::SetupView::Fixture, true);
+                QImage rendered(size, QImage::Format_RGB32);
+                QPainter painter(&rendered);
+                painter.setFont(sheet.font());
+                const auto mapping = pf::ui::drawSetup(painter, bounds, parameters, setup, {}, pf::ui::SetupView::Fixture, viewport);
+                painter.end();
+                const double margin = .04 * std::min(bounds.width(), bounds.height());
+                const auto padded = bounds.adjusted(margin, margin, -margin, -margin);
+                QVERIFY(!mapping.jawLabel.isEmpty() && padded.contains(mapping.jawLabel));
+                for (const auto z : {setup.jawsFrontZ - setup.gripLength, setup.jawsFrontZ})
+                    for (const int sign : {-1, 1})
+                        QVERIFY(padded.contains(mapping.map(z, sign * (setup.gripDiameter / 2 + 15))));
+                // Check the actual widget honours its toolbar margin when painting the fitted caption.
+                sheet.render(&rendered);
+                const auto caption = rendered.copy(mapping.jawLabel.toAlignedRect());
+                int inkColumns = 0;
+                for (int x = 0; x < caption.width(); ++x)
+                    for (int y = 0; y < caption.height(); ++y)
+                        if (std::abs(caption.pixelColor(x, y).lightness() - pf::ui::paper().lightness()) > 25)
+                        {
+                            ++inkColumns;
+                            break;
+                        }
+                QVERIFY(inkColumns > caption.width() / 3);
+            }
+        }
+        technology.setSection(2);
+        QVERIFY(!flat->menu() && !deviations->isHidden() && fit->isHidden());
+        QVERIFY(!tolerances->isChecked());
+    }
+    void jawCaptionTracksVisibleJaw()
+    {
+        const auto generated = pf::generate(pf::Parameters());
+        QVERIFY(generated.ok());
+        const auto& job = *generated.project;
+        QImage image(900, 600, QImage::Format_RGB32);
+        const QRectF bounds = image.rect();
+        QPainter painter(&image);
+        for (const auto& program : job.programs)
+            for (const auto mode : {pf::ui::SetupView::Fixture, pf::ui::SetupView::FullPath})
+            {
+                const auto& setup = program.setup;
+                auto view = pf::ui::fitSetup(bounds, job.parameters, setup, mode, true);
+                const auto caption = [&] {
+                    view = pf::ui::drawSetup(painter, bounds, job.parameters, setup, {}, mode, view);
+                    return view.jawLabel;
+                };
+                const auto fitted = caption();
+                QVERIFY(!fitted.isEmpty() && bounds.contains(fitted));
+                const auto fit = view;
+                const double centerZ = setup.jawsFrontZ - setup.gripLength / 2;
+                const double halfWidth = setup.gripLength * view.scale / 2;
+                for (const int side : {-1, 1})
+                {
+                    const double edge = side < 0 ? bounds.left() : bounds.right();
+                    view = fit;
+                    view.origin.rx() += edge - view.map(centerZ, 0).x();
+                    const auto partial = caption();
+                    QVERIFY(!partial.isEmpty() && bounds.contains(partial));
+                    QVERIFY(side < 0 ? partial.left() <= edge + halfWidth : partial.right() >= edge - halfWidth);
+                    view.origin.rx() += side * (halfWidth + 2);
+                    QVERIFY(caption().isEmpty());
+                }
+                // Zoom until both physical jaws are outside the visible radial interval.
+                view = fit;
+                view.scale = 2 * bounds.height() / setup.gripDiameter;
+                view.origin += bounds.center() - view.map(centerZ, 0);
+                QVERIFY(caption().isEmpty());
+                // Both the setup and the NC view include the lower jaw.
+                view.origin += bounds.center() - view.map(centerZ, -setup.gripDiameter / 2 - 15);
+                const auto lower = caption();
+                QVERIFY(!lower.isEmpty() && bounds.contains(lower) && lower.top() > bounds.center().y());
+                view = fit;
+                QCOMPARE(caption(), fitted);
+            }
+    }
     void technologyAxesInCorner()
     {
         const auto generated = pf::generate(pf::Parameters());
         QVERIFY(generated.ok());
         const auto& job = *generated.project;
         const QRectF narrowPanel(0, 0, 150, 650);
-        const auto fitted = pf::ui::fitSetup(narrowPanel, job.parameters, job.programs[0].setup, false, true);
+        const auto fitted = pf::ui::fitSetup(narrowPanel, job.parameters, job.programs[0].setup, pf::ui::SetupView::Fixture, true);
         QVERIFY(fitted.scale * job.calculations.targetLength > narrowPanel.width() / 3);
-        for (const auto size : {QSize(360, 350), QSize(900, 650), QSize(700, 1000)})
-            for (const auto& program : generated.project->programs)
+        const auto verifyAxes = [](QWidget* canvas, int direction)
+        {
+            QImage image(canvas->size(), QImage::Format_RGB32);
+            canvas->render(&image);
+            const QPoint base = pf::ui::partAxesOrigin(image.size(), direction).toPoint();
+            const auto marked = [&](QPoint p)
             {
-                QImage image(size, QImage::Format_ARGB32);
-                image.fill(pf::ui::paper());
-                QPainter painter(&image);
-                const auto bounds = QRectF(image.rect()).adjusted(8, 8, -8, -8);
-                auto viewport = pf::ui::fitSetup(bounds, generated.project->parameters, program.setup, false, true);
-                const auto initial = pf::ui::drawSetup(painter, bounds, generated.project->parameters, program.setup,
-                                                       "blankOverhang", false, viewport);
-                viewport.origin += QPointF(80, -60);
-                viewport.scale *= .7;
-                const auto shifted = pf::ui::drawSetup(painter, bounds, generated.project->parameters, program.setup,
-                                                       "chuckClearance", false, viewport);
-                QCOMPARE(shifted.axesOrigin, initial.axesOrigin);
-                QCOMPARE(shifted.axesOrigin.y(), bounds.bottom() - 16);
-                const auto left = shifted.axesOrigin.x() - (shifted.zDirection < 0 ? 58 : 0);
-                QCOMPARE(left, bounds.left() + 20);
+                return std::abs(image.pixelColor(p).lightness() - pf::ui::paper().lightness()) > 30;
+            };
+            for (int d = 5; d <= 38; ++d)
+            {
+                const QPoint vertical = base - QPoint(0, d), horizontal = base + QPoint(direction * d, 0);
+                QVERIFY(marked(vertical) || marked(vertical - QPoint(1, 0)));
+                QVERIFY(marked(horizontal) || marked(horizontal - QPoint(0, 1)));
             }
+        };
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        for (const auto size : {w.minimumSize(), QSize(1200, 720)})
+        {
+            w.resize(size);
+            for (int side : {0, 1})
+                for (int page : {1, 2, 3})
+                {
+                    w.selectMachiningSection(page);
+                    w.process->setupChoice->setCurrentIndex(side);
+                    QApplication::processEvents();
+                    verifyAxes(w.process->diagram, 1);
+                }
+        }
+        auto profile = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto shape = pf::profileOf(profile);
+        for (int orientation : {0, 1})
+        {
+            if (orientation)
+            {
+                shape.changeFirstEnd(profile);
+                profile.set("turning", shape.json());
+            }
+            w.setParameters(profile, false);
+            auto* view = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+            QVERIFY(view);
+            auto* section = view->findChild<pf::ui::ProfileSection*>();
+            auto* side = view->findChild<pf::ui::SetupSelector*>("fixturePreview");
+            QVERIFY(section && side);
+            constexpr int direction = 1;
+            w.selectMachiningSection(1);
+            for (int setup : {0, 1})
+            {
+                side->setCurrentIndex(setup);
+                QApplication::processEvents();
+                verifyAxes(section, direction);
+            }
+            w.selectMachiningSection(2);
+            QTRY_VERIFY(section->isVisible());
+            verifyAxes(section, direction);
+            w.selectMachiningSection(3);
+            auto* path = view->findChild<pf::ui::TrajectoryCanvas*>("cutPreviewPath");
+            QTRY_VERIFY(path && path->isVisible());
+            verifyAxes(path, direction);
+        }
     }
     void compactPanelsAndTopAlignment()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        const auto panel = w.findChild<QWidget*>("partParameters");
-        const auto collapse = w.findChild<QToolButton*>("collapseParameters");
-        QVERIFY(panel && collapse);
-        QCOMPARE(panel->mapTo(&w, QPoint()).y(), w.part->canvas->mapTo(&w, QPoint()).y());
-        QCOMPARE(collapse->mapTo(&w, collapse->rect().bottomRight()).y(),
-                 w.part->canvas->mapTo(&w, w.part->canvas->rect().bottomRight()).y());
-        const auto origin = w.part->canvas->projectPoint(0, 0);
-        const auto unit = w.part->canvas->projectPoint(1, 0) - origin;
-        w.part->openDimension("length");
-        QCOMPARE(w.part->canvas->projectPoint(0, 0), origin);
-        QCOMPARE(w.part->canvas->projectPoint(1, 0) - origin, unit);
-        w.part->closeDimension();
-        w.selectPage(1);
+        const auto checkSheet = [](QWidget* page, QWidget* sheet, QWidget* left)
+        {
+            QVERIFY(sheet && left && sheet->isVisible() && left->isVisible());
+            const int boundary = qobject_cast<QSplitterHandle*>(left) ? left->contentsRect().right() + 1 : left->width();
+            // Both belong to the same window. Global coordinates on an odd physical
+            // pixel at 200% round to the next logical pixel on a round trip.
+            const int leftEdge = page->mapFrom(page->window(), left->mapTo(page->window(), QPoint(boundary, 0))).x();
+            const auto* controls = page->findChild<QWidget*>("fixturePreview");
+            if (controls && controls->isVisibleTo(page))
+                QVERIFY(controls->mapTo(page, controls->rect().topRight()).x() < leftEdge);
+            QCOMPARE(sheet->mapTo(page, QPoint()), QPoint(leftEdge, 0));
+            const auto tip = sheet->mapTo(page, sheet->rect().bottomRight());
+            QVERIFY2(tip == page->rect().bottomRight(), qPrintable(
+                QString("%1 on %2: drawing ends at %3, page ends at %4").arg(sheet->objectName(),
+                    page->metaObject()->className(), QDebug::toString(tip), QDebug::toString(page->rect().bottomRight()))));
+        };
+        auto* sidebar = w.findChild<QWidget*>("navigationSidebar");
+        checkSheet(w.part, w.part->canvas, sidebar);
+        showDimensions(w);
+        auto* panel = w.part->dimensionPanel();
+        auto* collapse = w.findChild<QToolButton*>("sidebarToggle");
+        QVERIFY(panel->isVisible() && collapse);
+        const int openWidth = w.part->canvas->width();
+        collapse->click();
+        QTRY_VERIFY(w.part->canvas->width() > openWidth);
+        QVERIFY(panel->isVisible());
+        collapse->click();
+        showDimensions(w);
+        QTRY_COMPARE(w.part->canvas->width(), openWidth);
+        QVERIFY(panel->isVisible());
+        QCOMPARE(w.part->canvas->mapTo(w.part, QPoint()).y(), 0);
+        const auto* toolbar = w.part->findChild<pf::ui::DrawingToolbar*>();
+        QVERIFY(toolbar && toolbar->isVisible());
+        const QRect toolsOnCanvas(w.part->canvas->mapFrom(w.part, toolbar->mapTo(w.part, QPoint())), toolbar->size());
+        QVERIFY2(w.part->canvas->rect().contains(toolsOnCanvas),
+                 qPrintable(QDebug::toString(toolsOnCanvas) + " on " + QDebug::toString(w.part->canvas->rect())));
+        for (const auto& d : pf::dimensions())
+            QVERIFY2(!toolsOnCanvas.intersects(w.part->canvas->dimensionBounds(d.key).toAlignedRect()), qPrintable(d.key));
+        QCOMPARE(w.part->canvas->mapTo(w.part, w.part->canvas->rect().bottomRight()), w.part->rect().bottomRight());
         QApplication::processEvents();
-        auto sections = w.process->sections;
+        QVERIFY(!w.part->canvas->grab().isNull());
+        const auto origin = w.part->canvas->projectPoint(0, 0);
+        const auto available = w.part->canvas->width();
+        w.part->openDimension("length");
+        QTRY_COMPARE(w.part->canvas->width(), available);
+        const auto openCanvas = w.part->canvas->grab();
+        if (!output.isEmpty())
+            QVERIFY(openCanvas.save(QDir(output).filePath("sleeve-editor-drawing.png")));
+        for (const auto& d : pf::dimensions())
+        {
+            const auto label = w.part->canvas->dimensionBounds(d.key);
+            QVERIFY2(!label.isEmpty() && w.part->canvas->rect().contains(label.toAlignedRect()),
+                     qPrintable(QString("%1 label %2,%3 %4x%5 on %6x%7").arg(d.key).arg(label.x()).arg(label.y())
+                                    .arg(label.width()).arg(label.height()).arg(w.part->canvas->width())
+                                    .arg(w.part->canvas->height())));
+        }
+        w.part->closeDimension();
+        QTRY_COMPARE(w.part->canvas->width(), available);
+        QApplication::processEvents();
+        QVERIFY(!w.part->canvas->grab().isNull());
+        QCOMPARE(w.part->canvas->projectPoint(0, 0), origin);
+        w.selectMachiningSection(1);
+        QApplication::processEvents();
         auto parameters = w.findChild<QStackedWidget*>("processParameters");
         QVERIFY(parameters);
         const auto checkPanels = [&]
         {
             const auto drawing = w.process->diagram;
-            QVERIFY(sections->width() <= 128 && parameters->width() <= 320);
-            QVERIFY(drawing->mapTo(w.process, QPoint()).x() > parameters->geometry().right());
-            QVERIFY(w.process->rect().contains(drawing->mapTo(w.process, drawing->rect().bottomRight())));
+            QVERIFY(parameters->width() <= 320);
+            checkSheet(w.process, drawing, parameters->parentWidget());
+            QVERIFY(w.process->setupChoice->mapTo(w.process, w.process->setupChoice->rect().topRight()).x() < drawing->x());
+            QCOMPARE(drawing->drawingRect().top(), pf::ui::PanelInset);
             QVERIFY(!drawing->visibleRegion().isEmpty());
         };
         checkPanels();
         const auto normalHeight = w.process->diagram->height();
-        auto sequence = w.process->findChild<QLabel*>("setupSequence");
-        QVERIFY(sequence);
-        const auto drawingGap = [&] { return w.process->diagram->geometry().top() - sequence->geometry().bottom(); };
-        const int normalGap = drawingGap();
-        QVERIFY(normalGap > 0);
+        const auto bounds = w.process->diagram->geometry();
+        for (const int section : {2, 3, 1})
+        {
+            w.selectMachiningSection(section);
+            QApplication::processEvents();
+            QCOMPARE(w.process->diagram->geometry(), bounds);
+        }
         w.showMaximized();
         QApplication::processEvents();
         checkPanels();
-        QCOMPARE(drawingGap(), normalGap);
-        QVERIFY(w.process->diagram->height() >= normalHeight);
+        QVERIFY2(w.process->diagram->height() >= normalHeight,
+                 qPrintable(QString("Normal %1, maximized %2 on %3").arg(normalHeight)
+                                .arg(w.process->diagram->height()).arg(QDebug::toString(w.screen()->availableGeometry()))));
         screenshot(w, "compact-technology-top");
         pf::ui::PartCanvas canvas;
         canvas.resize(500, 650);
         canvas.setParameters(w.parameters());
         canvas.grab();
-        const auto firstTop = canvas.projectPoint(0, w.parameters().n("flangeDiameter") / 2).y();
+        const auto topOffset = [&]
+        { return canvas.projectPoint(0, w.parameters().n("flangeDiameter") / 2).y() - canvas.height() / 2.; };
+        const auto firstTop = topOffset();
         canvas.resize(500, 950);
         canvas.grab();
-        QCOMPARE(canvas.projectPoint(0, w.parameters().n("flangeDiameter") / 2).y(), firstTop);
+        // The extra height can make room for an external depth lane. Once width is
+        // the limiting dimension, further vertical space only recentres the sheet.
+        QVERIFY(topOffset() <= firstTop + 1.);
+        const auto widthLimitedTop = topOffset();
+        canvas.resize(500, 1250);
+        canvas.grab();
+        QCOMPARE(topOffset(), widthLimitedTop);
+
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/flanged-shaft.step")));
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* technology = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        QVERIFY(part && technology);
+        checkSheet(part, part->findChild<pf::ui::ProfileSection*>(), sidebar);
+        w.selectMachiningSection(1);
+        QTRY_VERIFY(technology->isVisible());
+        auto* split = technology->findChild<pf::ui::Splitter*>();
+        QVERIFY(split && split->count() == 2);
+        auto* section = technology->findChild<pf::ui::ProfileSection*>();
+        checkSheet(technology, section, split->handle(1));
+        auto* toolbar3D = technology->findChild<QToolButton*>("processProfileview3D");
+        QVERIFY(section && toolbar3D);
+        const QRect button(toolbar3D->mapTo(technology, QPoint()), toolbar3D->size());
+        const QRect drawing(section->mapTo(technology, QPoint()), section->size());
+        QCOMPARE(button.top() - drawing.top(), pf::ui::PanelInset);
+        QCOMPARE(drawing.right() - button.right(), pf::ui::PanelInset);
     }
     void stableSetupOrientationAndHatching()
     {
+        // Measure the rendered pitch perpendicular to the lines at three drawing sizes.
+        double previousPitch = 0;
+        for (const int span : {100, 330, 1000})
+        {
+            QImage sample(span, span, QImage::Format_RGB32);
+            sample.fill(Qt::white);
+            QPainter painter(&sample);
+            QPainterPath material;
+            material.addRect(sample.rect());
+            pf::ui::drawHatching(painter, material, {}, pf::ui::sectionHatchPitch(sample.size()), Qt::black, 1);
+            painter.end();
+            QVector<int> crossings;
+            for (int x = 1; x < span - 2; ++x)
+                if (sample.pixelColor(x, 12) == Qt::black && sample.pixelColor(x - 1, 12) != Qt::black)
+                {
+                    crossings.append(x);
+                    QCOMPARE(sample.pixelColor(x - 1, 13), QColor(Qt::black));
+                }
+            QVERIFY(crossings.size() >= 4);
+            const auto pitch = (crossings.last() - crossings.first()) / ((crossings.size() - 1) * std::sqrt(2.));
+            const double pitchMm = pitch * 25.4 / 96.;
+            QVERIFY(pitchMm >= 1 && pitchMm <= 10 && pitch > previousPitch);
+            previousPitch = pitch;
+        }
         const auto g = pf::generate(pf::Parameters());
         QVERIFY(g.ok());
         const auto& p = g.project->parameters;
         const QRectF area(0, 0, 900, 650);
-        const auto first = pf::ui::fitSetup(area, p, g.project->programs[0].setup, false, true);
-        const auto second = pf::ui::fitSetup(area, p, g.project->programs[1].setup, false, true);
+        const auto first = pf::ui::fitSetup(area, p, g.project->programs[0].setup, pf::ui::SetupView::Fixture, true);
+        const auto second = pf::ui::fitSetup(area, p, g.project->programs[1].setup, pf::ui::SetupView::Fixture, true);
         for (auto point : pf::axisContour(p, true))
-            QVERIFY(QLineF(first.map(point.x(), point.y()),
-                           second.map(-g.project->calculations.targetLength - point.x(), point.y()))
-                        .length() < .001);
+        {
+            const auto back = -g.project->calculations.targetLength - point.x();
+            QCOMPARE(first.map(point.x(), point.y()).y(), second.map(back, point.y()).y());
+            QVERIFY(std::abs(first.map(point.x(), point.y()).x() + second.map(back, point.y()).x() -
+                             (first.map(0, 0).x() + first.map(-g.project->calculations.targetLength, 0).x())) < .001);
+        }
         const auto render = [&](pf::ui::SetupMapping mapping)
         {
             QImage image(900, 650, QImage::Format_ARGB32);
             image.fill(pf::ui::paper());
             QPainter painter(&image);
-            pf::ui::drawSetup(painter, area, p, g.project->programs[0].setup, {}, false, mapping);
+            pf::ui::drawSetup(painter, area, p, g.project->programs[0].setup, {}, pf::ui::SetupView::Fixture, mapping);
             return image;
         };
         const auto before = render(first);
@@ -2470,17 +13946,16 @@ class UiTests final : public QObject
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        auto collapse = w.findChild<QToolButton*>("collapseParameters");
+        auto collapse = w.findChild<QToolButton*>("sidebarToggle");
         collapse->click();
         QApplication::processEvents();
-        QCOMPARE(collapse->mapTo(&w, collapse->rect().bottomRight()).y(),
-                 w.part->canvas->mapTo(&w, w.part->canvas->rect().bottomRight()).y());
-        w.selectPage(1);
+        QCOMPARE(w.part->canvas->mapTo(w.part, w.part->canvas->rect().bottomRight()), w.part->rect().bottomRight());
+        w.selectMachiningSection(1);
         w.editValue("cutoffWidth", "4,5");
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.currentProject()->calculations.cutoffWidth, 4.5);
         w.process->focusField("cutoffWidth");
-        QCOMPARE(w.process->sections->currentRow(), int(pf::ui::ProcessView::Tooling));
+        QCOMPARE(w.process->sectionIndex(), int(pf::ui::ProcessView::Tooling));
         QCOMPARE(w.process->diagram->highlightedField(), QString("cutoffWidth"));
         auto parting = w.process->findChild<QWidget*>("partingParameters");
         QVERIFY(parting && parting->isVisible());
@@ -2511,7 +13986,7 @@ class UiTests final : public QObject
         w.part->views->setCurrentIndex(1);
         QTest::qWait(100);
         QCOMPARE(w.part->model->grabFramebuffer(), lastValid);
-        w.selectPage(1);
+        w.selectMachiningSection(1);
         const auto diagram = w.process->diagram->grab().toImage();
         w.editValue("boreDiameter", "110");
         QCOMPARE(w.process->diagram->grab().toImage(), diagram);
@@ -2554,13 +14029,18 @@ class UiTests final : public QObject
                 auto parameters = pf::Parameters();
                 parameters.set("autoStock", true);
                 parameters.set("flangeDiameter", diameter);
+                if (diameter == 200.)
+                {
+                    parameters.set("flangeWidthLowerDeviation", -.1);
+                    parameters.set("counterboreDepthLowerDeviation", -.05);
+                }
                 parameters = pf::resolveStock(pf::resolveTolerances(parameters));
                 QVERIFY(pf::validate(parameters).isEmpty());
                 pf::ui::PartCanvas canvas;
                 canvas.resize(size);
                 canvas.setParameters(parameters);
                 canvas.setShowTolerances(true);
-                const auto image = canvas.grab();
+                const auto image = canvas.grab().toImage();
                 QPainterPath edges;
                 const auto contour = pf::axisContour(parameters);
                 for (const int side : {1, -1})
@@ -2578,10 +14058,39 @@ class UiTests final : public QObject
                 QPainterPathStroker stroker;
                 stroker.setWidth(2);
                 const auto visibleEdges = stroker.createStroke(edges);
+                QVector<QRectF> diameterLabels;
+                QSignalSpy edit(&canvas, &pf::ui::PartCanvas::editRequested);
                 for (const auto& d : pf::dimensions())
                 {
                     const auto label = canvas.dimensionBounds(d.key);
-                    QVERIFY2(!visibleEdges.intersects(label), qPrintable(d.key));
+                    if (d.key.endsWith("Diameter"))
+                    {
+                        QVERIFY(label.height() > label.width());
+                        const auto radius = parameters.n(d.nominal) / 2;
+                        const double top = canvas.projectPoint(0, radius).y(), bottom = canvas.projectPoint(0, -radius).y();
+                        const bool inside = label.top() >= top && label.bottom() <= bottom;
+                        QVERIFY(inside || label.top() > bottom || label.bottom() < top);
+                        if (inside)
+                        {
+                            const bool bore = d.key == "boreDiameter" || d.key == "counterboreDiameter";
+                            const auto axis = canvas.projectPoint(0, 0).y();
+                            QVERIFY(bore ? label.center().y() >= axis - .01 : label.center().y() <= axis + .01);
+                        }
+                        const auto margin = QPointF(label.left() + 1, label.center().y());
+                        QCOMPARE(image.pixelColor((margin * image.devicePixelRatio()).toPoint()), pf::ui::paper());
+                        for (const auto& previous : diameterLabels)
+                            QVERIFY2(!previous.intersects(label), qPrintable(d.key));
+                        diameterLabels.append(label);
+                        const QPointF linePoint(label.right() + pf::ui::DimensionTextGap, label.center().y());
+                        for (const auto point : {label.center(), linePoint})
+                        {
+                            QTest::mouseClick(&canvas, Qt::LeftButton, Qt::NoModifier, point.toPoint());
+                            QCOMPARE(edit.count(), 1);
+                            QCOMPARE(edit.takeFirst().first().toString(), d.key);
+                        }
+                    }
+                    // Allow the contour stroke and keep five more logical pixels clear of the caption.
+                    QVERIFY2(!visibleEdges.intersects(label.adjusted(-5, -5, 5, 5)), qPrintable(QString("%1, %2x%3, Ø%4, box %5,%6 %7x%8").arg(d.key).arg(size.width()).arg(size.height()).arg(diameter).arg(label.x()).arg(label.y()).arg(label.width()).arg(label.height())));
                     QVERIFY2(QRectF(canvas.rect()).contains(label), qPrintable(d.key));
                 }
                 if (!output.isEmpty())
@@ -2626,22 +14135,22 @@ class UiTests final : public QObject
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
         w.part->openDimension("boreDiameter");
-        auto upper = w.part->dimensionPane->upper;
-        upper->setFocus();
+        auto upper = w.part->dimensionPane()->upper;
+        w.part->dimensionPane()->focusField(upper);
         upper->selectAll();
         QTest::keyClicks(upper, "-");
         QVERIFY(!w.isReady());
         w.part->closeDimension();
         w.editValue("gripLength", "30");
         w.part->openDimension("boreDiameter");
-        QCOMPARE(w.part->dimensionPane->upper->text(), QString("-"));
+        QCOMPARE(w.part->dimensionPane()->upper->text(), QString("-"));
         QVERIFY(!w.isReady());
-        upper = w.part->dimensionPane->upper;
-        upper->setFocus();
+        upper = w.part->dimensionPane()->upper;
+        w.part->dimensionPane()->focusField(upper);
         upper->selectAll();
         QTest::keyClicks(upper, "0.5");
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
+        w.selectMachiningSection(1);
 
         w.editValue("stockDiameter", "-");
         QVERIFY(!w.isReady());
@@ -2651,20 +14160,36 @@ class UiTests final : public QObject
         QVERIFY(stock->isEnabled());
         QVERIFY(stock->text() != "-");
     }
+    void ncCenteredWhenPaneGrows()
+    {
+        const auto g = pf::generate(pf::Parameters());
+        QVERIFY(g.ok());
+        const auto& job = *g.project;
+        const auto fit = [&](int height)
+        {
+            return pf::ui::fitSetup({0, 0, 400, double(height)}, job.parameters, job.programs.first().setup, pf::ui::SetupView::FullPath, true);
+        };
+        const auto before = fit(600), after = fit(900);
+        QCOMPARE(after.scale, before.scale);
+        QCOMPARE(after.origin - before.origin, QPointF(0, 150));
+    }
     void hollowSecondSetup()
     {
         const auto g = pf::generate(pf::Parameters());
         QVERIFY(g.ok());
-        for (bool positiveOnly : {false, true})
+        for (const auto mode : {pf::ui::SetupView::Fixture, pf::ui::SetupView::FullPath})
         {
             QImage image(900, 650, QImage::Format_ARGB32);
             image.fill(pf::ui::paper());
             QPainter painter(&image);
             const auto mapping = pf::ui::drawSetup(painter, image.rect(), g.project->parameters,
-                                                   g.project->programs[1].setup, {}, positiveOnly);
+                                                   g.project->programs[1].setup, {}, mode);
             painter.end();
-            QCOMPARE(image.pixelColor(mapping.map(1, 10).toPoint()), pf::ui::paper());
-            QCOMPARE(image.pixelColor(mapping.map(1, 32).toPoint()), pf::ui::selection());
+            for (const int side : {-1, 1})
+            {
+                QCOMPARE(image.pixelColor(mapping.map(1, side * 10).toPoint()), pf::ui::paper());
+                QCOMPARE(image.pixelColor(mapping.map(1, side * 32).toPoint()), pf::ui::selection());
+            }
         }
     }
     void machiningIndicators()
@@ -2691,6 +14216,12 @@ class UiTests final : public QObject
                     {
                         if (moves[i].mode != "G1" || moves[i].feed != parameters.n(feed))
                             continue;
+                        if (!program.setup.flipped &&
+                            (moves[i - 1].x != moves[i].x ||
+                             std::none_of(program.transitions.cbegin(), program.transitions.cend(), [&](const auto& t) {
+                                 return t.kind == "body" && t.blocks.contains(moves[i].line);
+                             })))
+                            continue;
                         const auto cut =
                             mapping.map(moves[i].z, moves[i].x / 2) - mapping.map(moves[i - 1].z, moves[i - 1].x / 2);
                         QVERIFY(QPointF::dotProduct(direction, cut) > 0);
@@ -2706,10 +14237,10 @@ class UiTests final : public QObject
             const auto mapping = pf::ui::drawSetup(painter, image.rect(), g.project->parameters,
                                                    g.project->programs[0].setup, "depthInside");
             painter.end();
-            const auto finishedBore = mapping.map(0, g.project->calculations.targetBoreDiameter / 2).y();
+            const auto& rough = g.project->programs[0].transitions[5];
+            QVERIFY(!rough.finishing && rough.sleeveSurface() == "counterboreDiameter");
             // The highlighted layer is the first actual pass of counterbore roughing.
-            QCOMPARE(mapping.parameterIndicator.p1().y(), finishedBore);
-            const auto& rough = g.project->programs[0].transitions[6];
+            QCOMPARE(mapping.parameterIndicator.p1().y(), mapping.map(0, rough.startDiameter / 2).y());
             QCOMPARE(mapping.parameterIndicator.p2().y(), mapping.map(0, rough.passes.first() / 2).y());
             const auto& c = g.project->calculations;
             const auto shoulder =
@@ -2720,125 +14251,15 @@ class UiTests final : public QObject
                 for (int x = shoulder.x() - 2; x <= shoulder.x() + 2; ++x)
                 {
                     const auto pixel = image.pixelColor(x, y), edge = pf::ui::ink();
-                    visible |= std::abs(pixel.red() - edge.red()) + std::abs(pixel.green() - edge.green()) +
-                                   std::abs(pixel.blue() - edge.blue()) <
-                               80;
+                    // A fractional column shares the outline between adjacent pixels. Distinguish the neutral
+                    // edge from the colored roughing passes which terminate at the same shoulder.
+                    const int paper = pf::ui::paper().lightness();
+                    visible |= std::abs(pixel.red() - pixel.green()) <= 3 &&
+                               std::abs(pixel.blue() - pixel.green()) <= 3 &&
+                               std::abs(pixel.lightness() - paper) > .65 * std::abs(edge.lightness() - paper);
                 }
             QVERIFY2(visible, "The depth label must leave the counterbore shoulder visible.");
         }
-    }
-    void fileMenuArrowNavigation()
-    {
-        pf::ui::Window w;
-        QVERIFY(showActive(w));
-        QTRY_VERIFY(w.isReady());
-        auto file = w.findChild<QToolButton*>("fileMenuButton");
-        auto menu = w.findChild<QMenu*>("fileMenu");
-        auto theme = w.findChild<QMenu*>("themeMenu");
-        QVERIFY(file && menu && theme);
-        const auto first = menu->actions().first();
-        const auto last = menu->actions().last();
-        w.selectPage(1);
-        w.pageButtons[1]->setFocus();
-        QTest::keyClick(w.pageButtons[1], Qt::Key_Left);
-        QTest::keyClick(w.pageButtons[0], Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), file);
-        for (int i = 0; i < 4; ++i)
-        {
-            QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-            QCOMPARE(QApplication::focusWidget(), file);
-            QVERIFY(!menu->isVisible());
-        }
-        QTest::keyClick(file, Qt::Key_Down);
-        QTRY_VERIFY(menu->isVisible());
-        QCOMPARE(menu->activeAction(), first);
-        QTest::keyClick(menu, Qt::Key_Down);
-        QCOMPARE(menu->activeAction(), menu->actions()[1]);
-        QTest::keyClick(menu, Qt::Key_Left);
-        QVERIFY(!menu->isVisible());
-        QCOMPARE(QApplication::focusWidget(), file);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), file);
-        QTest::keyClick(file, Qt::Key_Up);
-        QTRY_VERIFY(menu->isVisible());
-        QCOMPARE(menu->activeAction(), last);
-        QTest::keyClick(menu, Qt::Key_Up);
-        QCOMPARE(menu->activeAction(), theme->menuAction());
-        QTest::keyClick(menu, Qt::Key_Right);
-        QTRY_VERIFY(theme->isVisible());
-        QVERIFY(menu->isVisible());
-        QVERIFY(theme->activeAction()->isChecked());
-        QVERIFY(menu->screen()->availableGeometry().contains(menu->frameGeometry()));
-        QVERIFY(theme->screen()->availableGeometry().contains(theme->frameGeometry()));
-        if (!output.isEmpty())
-        {
-            QVERIFY(menu->grab().save(QDir(output).filePath("file-menu-before.png")));
-            QVERIFY(theme->grab().save(QDir(output).filePath("theme-menu-before.png")));
-        }
-        const auto original = theme->activeAction();
-        QSignalSpy activated(original, &QAction::triggered);
-        QTest::keyClick(theme, Qt::Key_Down);
-        QVERIFY(theme->activeAction() != original);
-        QTest::keyClick(theme, Qt::Key_Left);
-        QVERIFY(!theme->isVisible());
-        QVERIFY(menu->isVisible());
-        QVERIFY(original->isChecked());
-        QCOMPARE(activated.count(), 0);
-        QCOMPARE(menu->activeAction(), theme->menuAction());
-        QTest::keyClick(menu, Qt::Key_Right);
-        QTRY_VERIFY(theme->isVisible());
-        QCOMPARE(theme->activeAction(), original);
-        QTest::keyClick(theme, Qt::Key_Down);
-        auto selected = theme->activeAction();
-        QSignalSpy chosen(selected, &QAction::triggered);
-        QTest::keyClick(theme, Qt::Key_Right);
-        QVERIFY(!theme->isVisible());
-        QVERIFY(!menu->isVisible());
-        QVERIFY(selected->isChecked());
-        QCOMPARE(chosen.count(), 1);
-        QCOMPARE(QApplication::focusWidget(), file);
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        QCOMPARE(QApplication::focusWidget(), file);
-        screenshot(w, "file-theme-arrow-chosen");
-        QTest::keyClick(file, Qt::Key_Down);
-        menu->setActiveAction(theme->menuAction());
-        QTest::keyClick(menu, Qt::Key_Return);
-        QTRY_VERIFY(theme->isVisible());
-        if (!output.isEmpty())
-        {
-            QVERIFY(menu->grab().save(QDir(output).filePath("file-menu-after.png")));
-            QVERIFY(theme->grab().save(QDir(output).filePath("theme-menu-after.png")));
-        }
-        QTest::keyClick(theme, Qt::Key_Escape);
-        QVERIFY(!theme->isVisible());
-        QVERIFY(menu->isVisible());
-        QTest::keyClick(menu, Qt::Key_Escape);
-        QVERIFY(!menu->isVisible());
-        QCOMPARE(QApplication::focusWidget(), file);
-        QTest::keyClick(file, Qt::Key_Right);
-        QCOMPARE(QApplication::focusWidget(), w.pageButtons[0]);
-        QTest::keyClick(file, Qt::Key_Down);
-        menu->setActiveAction(theme->menuAction());
-        QTest::keyClick(menu, Qt::Key_Right);
-        QTRY_VERIFY(theme->isVisible());
-        QTest::keyClick(theme, Qt::Key_Return);
-        QVERIFY(!menu->isVisible());
-        QCOMPARE(QApplication::focusWidget(), file);
-        first->setEnabled(false);
-        QTest::keyClick(file, Qt::Key_Down);
-        QCOMPARE(menu->activeAction(), menu->actions()[1]);
-        QTest::keyClick(menu, Qt::Key_Up);
-        QCOMPARE(menu->activeAction(), last);
-        QTest::keyClick(menu, Qt::Key_Left);
-        first->setEnabled(true);
-        QSignalSpy opened(menu, &QMenu::aboutToShow);
-        connect(
-            menu, &QMenu::aboutToShow, menu, [menu] { QTimer::singleShot(0, menu, &QMenu::close); },
-            Qt::SingleShotConnection);
-        QTest::mouseClick(file, Qt::LeftButton);
-        QTRY_VERIFY(!menu->isVisible());
-        QCOMPARE(opened.count(), 1);
-        pf::ui::applyTheme("light");
     }
     void simulationBlankAndToolAssignments()
     {
@@ -2846,7 +14267,7 @@ class UiTests final : public QObject
         QVERIFY(showActive(w));
         w.setController("sinumerik840dsl");
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
+        w.selectMachiningSection(1);
         auto blank = w.findChild<QCheckBox*>("simulationBlank");
         QVERIFY(blank && blank->isVisible() && blank->isChecked());
         QVERIFY(w.currentProject()->programs[0].text.contains("WORKPIECE"));
@@ -2856,16 +14277,11 @@ class UiTests final : public QObject
         QVERIFY(!w.currentProject()->programs[0].text.contains("WORKPIECE"));
         QTemporaryDir kit;
         QVERIFY(w.exportTo(kit.filePath("without-blank")));
-        w.process->focusField("frontFacingAllowance");
-        QTest::keyClick(w.windowHandle(), Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), blank);
-        QTest::keyClick(blank, Qt::Key_Space);
-        QTest::keyClick(blank, Qt::Key_Down);
-        QCOMPARE(QApplication::focusWidget(), w.findChild<pf::ui::NumericEdit*>("parameter_stockDiameter"));
+        QTest::mouseClick(blank, Qt::LeftButton);
         QTRY_VERIFY(w.isReady());
         QVERIFY(w.parameters().b("simulationBlank"));
         QVERIFY(w.currentProject()->programs[0].text.contains("WORKPIECE"));
-        w.process->sections->setCurrentRow(pf::ui::ProcessView::Tooling);
+        w.selectMachiningSection(2);
         auto outer = w.findChild<pf::ui::ChoiceList*>("outerTools");
         QVERIFY(outer);
         chooseFromList(outer, outer->findData("custom"));
@@ -2876,8 +14292,17 @@ class UiTests final : public QObject
         w.editValue("boringCorrector", "3");
         auto body = w.findChild<pf::ui::ChoiceList*>("bodyTools");
         QVERIFY(body);
-        auto outerCard = w.findChild<QWidget*>("outerToolCard");
-        QVERIFY(outerCard && outerCard->isAncestorOf(outer) && outerCard->isAncestorOf(body));
+        auto* tools = w.findChild<QWidget*>("setupToolTable");
+        QVERIFY(tools && tools->isAncestorOf(outer) && tools->isAncestorOf(body));
+        for (const auto& role : QStringList{"outer", "body", "boring"})
+        {
+            auto* t = tools->findChild<pf::ui::NumericEdit*>("parameter_" + role + "ToolNumber");
+            auto* d = tools->findChild<pf::ui::NumericEdit*>("parameter_" + role + "Corrector");
+            auto* instrument = tools->findChild<pf::ui::ChoiceList*>(role + "Tools");
+            QVERIFY(t && d && instrument);
+            QTRY_COMPARE(t->mapTo(tools, QPoint()).y(), d->mapTo(tools, QPoint()).y());
+            QTRY_COMPARE(t->mapTo(tools, QPoint()).y(), instrument->mapTo(tools, QPoint()).y());
+        }
         chooseFromList(body, body->findData("custom"));
         w.editValue("customBodyName", "My reverse tool");
         w.editValue("bodyToolNumber", "12");
@@ -2911,12 +14336,6 @@ class UiTests final : public QObject
         QVERIFY(!w.findChild<pf::ui::NumericEdit*>("parameter_bodyToolNumber")->isVisible());
         QVERIFY(!blank->isVisible());
         w.selectPage(0);
-        w.pageButtons[0]->setFocus();
-        QTest::keyClick(w.windowHandle(), Qt::Key_Left);
-        auto file = w.findChild<QToolButton*>("fileMenuButton");
-        QCOMPARE(QApplication::focusWidget(), file);
-        QTest::keyClick(file, Qt::Key_Right);
-        QCOMPARE(QApplication::focusWidget(), w.pageButtons[0]);
         QVERIFY(w.saveProject(kit.filePath("tools.json")));
         QVERIFY(w.openProject(kit.filePath("tools.json")));
         QTRY_VERIFY(w.isReady());
@@ -2926,16 +14345,169 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().s("customBodyName"), QString("My reverse tool"));
         pf::ui::applyTheme("light");
     }
+    void mouseAndKeyboardFocusFrames()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto countFocusPixels = [](QWidget* control)
+        {
+            auto* frame = control->findChild<QWidget*>("controlFrame", Qt::FindDirectChildrenOnly);
+            if (!frame)
+                return -1;
+            QImage image(frame->size(), QImage::Format_ARGB32_Premultiplied);
+            image.fill(Qt::transparent);
+            frame->render(&image, {}, {}, QWidget::RenderFlags{});
+            const QColor focus = control->property("dimensionInput").toBool() ? pf::ui::muted()
+                : pf::ui::dark() ? QColor("#eeeeee") : QColor("#272727");
+            int pixels = 0;
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x)
+                    pixels += image.pixelColor(x, y) == focus;
+            return pixels;
+        };
+        auto* page = w.findChild<QToolButton*>("section_0_0");
+        QVERIFY(page && page->isVisible());
+        const auto click = [&](QWidget* target)
+        {
+            QTest::mouseClick(w.windowHandle(), Qt::LeftButton, Qt::NoModifier,
+                              target->mapTo(&w, target->rect().center()));
+        };
+        click(w.pageButtons[1]);
+        click(page);
+        QVERIFY(page->hasFocus() && atNavigationSection(w, 0, 0));
+        const QRect focusBand(8, 0, page->width() - 16, 5);
+        const auto mouseAppearance = renderedArea(page, focusBand);
+        w.pageButtons[1]->setFocus(Qt::ShortcutFocusReason);
+        page->setFocus(Qt::ShortcutFocusReason);
+        QVERIFY(renderedArea(page, focusBand) != mouseAppearance);
+        click(page);
+        QCOMPARE(renderedArea(page, focusBand), mouseAppearance);
+
+        auto* field = nominalEditor(w);
+        click(field);
+        QVERIFY(field->hasFocus());
+        QCOMPARE(countFocusPixels(field), 0);
+        QTest::keyClick(field, Qt::Key_Tab);
+        QTest::keyClick(QApplication::focusWidget(), Qt::Key_Backtab);
+        QTRY_VERIFY(field->hasFocus());
+        QVERIFY(countFocusPixels(field) > 0);
+    }
+    void controlFramesOnPhysicalPixels()
+    {
+        const auto previousTheme = QSettings().value("appearance/theme", "system").toString();
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(previousTheme); });
+#ifdef Q_OS_WIN
+        int fontId = -1;
+        if (QGuiApplication::platformName() == "offscreen" && !QFontDatabase::hasFamily("Segoe UI"))
+            fontId = QFontDatabase::addApplicationFont(QStandardPaths::locate(QStandardPaths::FontsLocation, "segoeui.ttf"));
+        const auto removeFont = qScopeGuard([&] { if (fontId >= 0) QFontDatabase::removeApplicationFont(fontId); });
+#endif
+        QWidget panel;
+        panel.setAttribute(Qt::WA_DontShowOnScreen);
+        panel.resize(168, 244);
+        QLineEdit field(&panel);
+        field.setText("А");
+        pf::ui::ChoiceList combo(&panel);
+        combo.setEditable(true);
+        combo.addItem("Материал");
+        combo.lineEdit()->setCursorPosition(0);
+        QDoubleSpinBox spin(&panel);
+        spin.setValue(12.5);
+        QPushButton command("Сохранить", &panel);
+        QToolButton tool(&panel);
+        tool.setText("2D");
+        QFrame dropArea(&panel);
+        dropArea.setObjectName("stepDropArea");
+        const QList<QWidget*> controls{&field, &combo, &spin, &command, &tool, &dropArea};
+        panel.show();
+        panel.activateWindow();
+        combo.setFocus();
+        QTRY_VERIFY(combo.hasFocus());
+        QTest::keyClick(&combo, Qt::Key_Backtab);
+        QTRY_VERIFY(field.hasFocus());
+        QVERIFY(panel.testAttribute(Qt::WA_KeyboardFocusChange));
+        QVERIFY(field.fontMetrics().inFont(QChar(u'А')));
+        for (const auto& theme : {QString("light"), QString("dark")})
+        {
+            pf::ui::applyTheme(theme);
+            QTRY_COMPARE(pf::ui::dark(), theme == "dark");
+            const QColor focus = pf::ui::dark() ? QColor("#eeeeee") : QColor("#272727");
+            for (int phase = 0; phase < 4; ++phase)
+            {
+                for (qsizetype i = 0; i < controls.size(); ++i)
+                    controls[i]->setGeometry(5 + phase, 6 + phase + i * 39, 145, 31);
+                field.setProperty("invalidFrame", phase % 2 != 0);
+                for (const double dpr : {1., 1.25, 1.5, 2.})
+                {
+                    QImage image(qCeil(panel.width() * dpr), qCeil(panel.height() * dpr),
+                                 QImage::Format_ARGB32_Premultiplied);
+                    image.setDevicePixelRatio(dpr);
+                    image.fill(Qt::transparent);
+                    panel.render(&image);
+                    if (phase == 0 && !output.isEmpty())
+                        QVERIFY(image.save(QDir(output).filePath(QString("control-frames-%1-%2.png")
+                                                                    .arg(theme).arg(qRound(100 * dpr)))));
+                    for (const auto* control : controls)
+                    {
+                        auto color = control != &field ? pf::ui::border() : phase % 2 ? QColor("#bd6161") : focus;
+                        QRectF box(control->geometry());
+                        if (control == &dropArea)
+                        {
+                            box.adjust(8, 8, -8, -8);
+                            color = pf::ui::dark() ? QColor("#858585") : QColor("#929292");
+                        }
+                        const int cx = qRound(box.center().x() * dpr), cy = qRound(box.center().y() * dpr);
+                        const int left = qRound(box.left() * dpr), right = qRound(box.right() * dpr);
+                        const int top = qRound(box.top() * dpr), bottom = qRound(box.bottom() * dpr);
+                        if (control == &field || control == &combo || control == &spin)
+                        {
+                            for (const QPoint point : {QPoint(cx, top), QPoint(cx, bottom - 1), QPoint(left, cy), QPoint(right - 1, cy)})
+                                QCOMPARE(image.pixelColor(point) == color, control == &field);
+                            continue;
+                        }
+                        const int corner = qCeil(pf::ui::ControlCornerRadius * dpr);
+                        QVERIFY(image.pixelColor(left, top) != color);
+                        QCOMPARE(image.pixelColor(left + corner, top), color);
+                        QCOMPARE(image.pixelColor(left, top + corner), color);
+                        const int width = qRound(dpr);
+                        for (int i = -1; i <= width; ++i)
+                            for (const auto& point : {QPoint(left + i, cy), QPoint(right - 1 - i, cy),
+                                                      QPoint(cx, top + i), QPoint(cx, bottom - 1 - i)})
+                                QVERIFY2((image.pixelColor(point) == color) == (i >= 0 && i < width),
+                                         qPrintable(QString("%1, %2, DPR %3, position %4, pixel (%5,%6)")
+                                                        .arg(control->metaObject()->className(), theme)
+                                                        .arg(dpr).arg(phase).arg(point.x()).arg(point.y())));
+                    }
+                }
+            }
+        }
+        QStyleOptionSpinBox spinOption;
+        spinOption.initFrom(&spin);
+        spinOption.frame = spin.hasFrame();
+        spinOption.buttonSymbols = spin.buttonSymbols();
+        const auto up = spin.style()->subControlRect(QStyle::CC_SpinBox, &spinOption, QStyle::SC_SpinBoxUp, &spin);
+        QVERIFY(!up.isEmpty());
+        QTest::mouseClick(&spin, Qt::LeftButton, Qt::NoModifier, up.center());
+        QCOMPARE(spin.value(), 13.5);
+        QCOMPARE(panel.childAt(command.geometry().center()), &command);
+        QSignalSpy clicks(&command, &QPushButton::clicked);
+        QTest::mouseClick(&command, Qt::LeftButton);
+        QCOMPARE(clicks.count(), 1);
+        field.selectAll();
+        QTest::keyClicks(&field, "A");
+        QCOMPARE(field.text(), QString("A"));
+        QVERIFY(combo.lineEdit()->isVisible() && spin.findChild<QLineEdit*>()->isVisible());
+    }
     void processDrawings()
     {
         pf::ui::Window w;
         QVERIFY(showActive(w));
         QTRY_VERIFY(w.isReady());
-        w.selectPage(1);
+        w.selectMachiningSection(1);
         auto process = w.process;
-        process->sections->setCurrentRow(pf::ui::ProcessView::Tooling);
+        w.selectMachiningSection(2);
         QCOMPARE(process->diagram->highlightedField(), QString("tooling"));
-        process->sections->setCurrentRow(0);
+        w.selectMachiningSection(1);
         QVERIFY(process->diagram->highlightedField() != "tooling");
         const QVector<QStringList> fields = {
             {"stockDiameter", "stockBore", "blankLength", "blankOverhang", "trimAllowance", "frontFacingAllowance"},
@@ -2943,9 +14515,9 @@ class UiTests final : public QObject
             {"depthOutside", "depthInside", "finishAllowance", "cuttingSpeed", "feedRough", "feedFinish", "rpmMax",
              "clearanceX", "clearanceZ"},
             {}};
-        for (int section = 0; section < process->sections->count(); ++section)
+        for (int section = 0; section <= pf::ui::ProcessView::Regimes; ++section)
         {
-            process->sections->setCurrentRow(section);
+            w.selectMachiningSection(section + 1);
             const int setups = 2;
             for (int setup = 0; setup < setups; ++setup)
             {

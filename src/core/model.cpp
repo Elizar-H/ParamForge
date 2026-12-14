@@ -2,7 +2,6 @@
 #include "tolerances.h"
 #include <QFile>
 #include <QJsonDocument>
-#include <QLocale>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -14,6 +13,27 @@ static void initializeResources()
 
 namespace pf
 {
+QString Transition::sleeveSurface() const
+{
+    if (kind == "face")
+        return "face.left";
+    if (kind == "body")
+        return "bodyDiameter";
+    if (kind == "outer")
+        return "flangeDiameter";
+    return templateRow == "010.07" || templateRow == "010.08" ? "counterboreDiameter" : "boreDiameter";
+}
+QString sleeveDimensionLabel(const Parameters& p, const QString& key)
+{
+    const auto& label = field(key).label;
+    const auto surface = key == "flangeWidth" ? QString("flangeDiameter")
+                       : key == "counterboreDepth" ? QString("counterboreDiameter") : key;
+    const auto name = p.json().value("surfaceNames").toObject().value(surface).toString();
+    if (name.isEmpty())
+        return label;
+    return QString("%1 «%2» %3").arg(label.section(' ', 0, 0), name, label.section(' ', -1));
+}
+
 const QJsonObject& schema()
 {
     static const auto data = []
@@ -79,8 +99,8 @@ const QVector<Field>& fields()
         for (const auto& item : schema()["fields"].toArray())
         {
             const auto f = item.toObject();
-            list.append({f["key"].toString(), f["label"].toString(), f["unit"].toString(), f["group"].toString(),
-                         f["note"].toString(), f["min"].toDouble(), f["max"].toDouble(), f["step"].toDouble()});
+            list.append({f["key"].toString(), f["label"].toString(), f["unit"].toString(),
+                         f["note"].toString(), f["min"].toDouble(), f["max"].toDouble()});
         }
         return list;
     }();
@@ -154,13 +174,32 @@ QString Parameters::s(const QString& key) const
 {
     return values.value(key).toString();
 }
+QString stockAutoFlag(const QString& field)
+{
+    if (field == "stockDiameter") return "autoStockDiameter";
+    if (field == "stockBore") return "autoStockBore";
+    if (field == "blankLength") return "autoBlankLength";
+    if (field == "blankOverhang") return "autoBlankOverhang";
+    return {};
+}
 bool Parameters::b(const QString& key) const
 {
+    if (key == "autoStockDiameter" || key == "autoStockBore")
+        return values.value(key).toBool(values.value("autoStock").toBool());
+    if (key == "autoStock")
+        return b("autoStockDiameter") && b("autoStockBore");
     return values.value(key).toBool();
 }
 void Parameters::set(const QString& key, const QJsonValue& value)
 {
+    if (key == "autoStock")
+    {
+        values.remove("autoStockDiameter");
+        values.remove("autoStockBore");
+    }
     values.insert(key, value);
+    if ((key == "autoStockDiameter" || key == "autoStockBore") && b("autoStockDiameter") == b("autoStockBore"))
+        set("autoStock", b("autoStockDiameter"));
 }
 QJsonObject Calculations::json() const
 {
@@ -168,6 +207,8 @@ QJsonObject Calculations::json() const
             {"cutLength", cutLength},
             {"clearOut", clearOut},
             {"clearIn", clearIn},
+            {"boreEntryDiameter", boreEntryDiameter},
+            {"drillDepth", drillDepth},
             {"totalCutMinutes", totalCutMinutes},
             {"targetBoreDiameter", targetBoreDiameter},
             {"targetCounterboreDiameter", targetCounterboreDiameter},

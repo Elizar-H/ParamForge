@@ -1,7 +1,7 @@
-#include "core/operations.h"
+#include "core/documentation.h"
 #include "core/tooling.h"
+#include "core/turning_profile.h"
 #include "projects.h"
-#include <QBuffer>
 #include <QMap>
 #include <QSet>
 #include <QXmlStreamWriter>
@@ -22,10 +22,10 @@ namespace
 struct Cell
 {
     double width;
-    QString text;
+    QString text = {};
     bool center = false;
     int font = 18;
-    QString merge;
+    QString merge = {};
     bool frame = false, noBorders = false, fit = false;
 };
 struct Row
@@ -56,10 +56,6 @@ void row(Table& table, double height, const QVector<Cell>& cells, bool header = 
     if (std::abs(total - 286) > .001)
         throw std::runtime_error("Неверная ширина граф карты.");
     table.rows.append({height, cells, header});
-}
-void textRow(Table& table, int& n, const QString& prefix, const QString& text)
-{
-    row(table, 8.5, {{13, prefix + QString::number(n++).rightJustified(2, '0'), true}, {273, text}});
 }
 void columns(Table& table, const QVector<double>& widths, const QStringList& texts, double height = 4.25,
              bool header = true, int font = 14, int fittedColumn = -1)
@@ -143,10 +139,10 @@ void val(QXmlStreamWriter& w, const QString& tag, const QString& value)
     w.writeEmptyElement("w:" + tag);
     w.writeAttribute("w:val", value);
 }
-int textScale(const QString& text, int font, int width)
+int measureText(QStringView text, int font, int width, int* fit)
 {
     if (text.isEmpty())
-        return 100;
+        return 0;
 #ifdef Q_OS_WIN
     // Measure at 1440 units/inch: half-points and cell widths share twip units.
     const auto dc = CreateCompatibleDC(nullptr);
@@ -157,7 +153,8 @@ int textScale(const QString& text, int font, int width)
     if (dc && face)
     {
         const auto previous = SelectObject(dc, face);
-        measured = GetTextExtentPoint32W(dc, reinterpret_cast<LPCWSTR>(text.utf16()), int(text.size()), &size);
+        measured = GetTextExtentExPointW(dc, reinterpret_cast<LPCWSTR>(text.utf16()), int(text.size()), width, fit,
+                                         nullptr, &size);
         SelectObject(dc, previous);
     }
     if (face)
@@ -166,12 +163,57 @@ int textScale(const QString& text, int font, int width)
         DeleteDC(dc);
     if (!measured)
         throw std::runtime_error("Не удалось измерить шрифт карты.");
-    return size.cx <= width ? 100 : std::max(1, int(100LL * width / size.cx));
+    return size.cx;
 #else
     Q_UNUSED(font);
     Q_UNUSED(width);
+    Q_UNUSED(fit);
     throw std::runtime_error("Подгонка текста карт поддерживается в Windows.");
 #endif
+}
+int textScale(const QString& text, int font, int width)
+{
+    const auto measured = measureText(text, font, width, nullptr);
+    return measured <= width ? 100 : std::max(1, int(100LL * width / measured));
+}
+QStringList cardLines(const QString& text, double width)
+{
+    QStringList lines;
+    for (const auto& paragraph : text.split('\n'))
+    {
+        QStringView remaining(paragraph);
+        if (remaining.isEmpty())
+            lines.append(QString{});
+        while (!remaining.isEmpty())
+        {
+            int fit = 0;
+            measureText(remaining.left(std::min<qsizetype>(remaining.size(), 1024)), 18, mm(width) - 120, &fit);
+            qsizetype end = std::max(1, fit);
+            if (end < remaining.size())
+            {
+                qsizetype space = end;
+                while (space > 0 && !remaining[space - 1].isSpace())
+                    --space;
+                if (space > 0)
+                    end = space;
+                else if (end > 1 && remaining[end - 1].isHighSurrogate())
+                    --end;
+            }
+            lines.append(remaining.left(end).toString());
+            remaining = remaining.mid(end);
+        }
+    }
+    return lines;
+}
+void textRow(Table& table, int& n, const QString& prefix, const QString& text)
+{
+    bool first = true;
+    for (const auto& line : cardLines(text, 273))
+    {
+        row(table, 8.5,
+            {{13, (first ? prefix : QString()) + QString::number(n++).rightJustified(2, '0'), true}, {273, line}});
+        first = false;
+    }
 }
 void paragraph(QXmlStreamWriter& w, const QString& text, int font = 18, bool center = false, bool pageBreak = false,
                int scale = 100, bool right = false, int lineHeight = 0)
@@ -324,7 +366,8 @@ QByteArray package(const Project& project, const QString& title, const QVector<P
     for (qsizetype i = 0; i < pages.size(); ++i)
     {
         const auto& p = pages[i];
-        paragraph(w, p.standard + "     Форма " + p.form + " САПР", 14, false, i > 0, 100, true, mm(4.25));
+        paragraph(w, p.standard + "     Форма " + p.form + " САПР     Ревизия УП " + project.ncRevision, 14, false,
+                  i > 0, 100, true, mm(4.25));
         table(w, p.top);
         table(w, p.card);
     }
@@ -361,7 +404,7 @@ QByteArray package(const Project& project, const QString& title, const QVector<P
     prop.writeNamespace("http://purl.org/dc/elements/1.1/", "dc");
     prop.writeTextElement("dc:title", title);
     prop.writeTextElement("dc:creator", "ParamForge");
-    prop.writeTextElement("dc:description", "Технологическая документация. Ревизия " + project.id);
+    prop.writeTextElement("dc:description", "Вариант " + project.id + ". Ревизия УП " + project.ncRevision);
     prop.writeEndElement();
     prop.writeEndDocument();
     mz_zip_archive zip{};
@@ -396,14 +439,6 @@ QByteArray package(const Project& project, const QString& title, const QVector<P
     mz_zip_writer_end(&zip);
     return bytes;
 }
-QString deviationText(const Parameters& p, const Dimension& d)
-{
-    const auto lo = p.n(d.lower), hi = p.n(d.upper);
-    const auto sign = [](double v) { return (v > 0 ? QString("+") : QString()) + localized(v); };
-    const auto designation = p.s(d.designation);
-    return field(d.nominal).label + " " + localized(p.n(d.nominal)) +
-           (designation.isEmpty() ? QString() : " " + designation) + " (" + sign(lo) + "/" + sign(hi) + ")";
-}
 bool usesReferenceMaterial(const Parameters& p)
 {
     return p.s("material").simplified().compare("Сталь 45", Qt::CaseInsensitive) == 0;
@@ -435,100 +470,128 @@ QString inspectionTools(const Parameters& p)
     const auto rangeEnd = [](double required) { return required <= 150 ? 150 : required <= 200 ? 200 : 300; };
     const auto depthMaximum = p.n("counterboreDepth") + p.n("counterboreDepthUpperDeviation");
     return "Микрометр " + micrometers.join(" / ") + "; нутромеры " + bores.join(" / ") + "; штангенциркуль 0–" +
-           QString::number(rangeEnd(caliperMaximum)) + "; глубиномер 0–" + QString::number(rangeEnd(depthMaximum)) + ".";
+           QString::number(rangeEnd(caliperMaximum)) + "; глубиномер 0–" + QString::number(rangeEnd(depthMaximum)) +
+           ".";
 }
 const QVector<double> regimeWidths = {13, 109.2, 18.2, 28.6, 23.4, 13, 15.6, 26, 18.2, 20.8};
+QString stockSize(const Parameters& p, double length)
+{
+    QString section = "Ø" + localized(p.n("stockDiameter"));
+    if (p.n("stockBore") > 0)
+        section += "/Ø" + localized(p.n("stockBore"));
+    return section + " × " + localized(length);
+}
+CardDocument checkedDocument(const Project& project, const QString& type)
+{
+    auto doc = cardDocument(project);
+    for (const auto& line : doc.rows)
+        if (line.card == type && !line.error.isEmpty())
+            throw std::runtime_error(
+                (type + " " + line.operation + " " + line.label + ": " + line.error).toStdString());
+    return doc;
+}
+
+// Keep an operation/transition together where it fits. A long user entry may span several sheets.
+void appendGroup(QVector<Table>& bodies, const Table& group, int firstCapacity, int nextCapacity)
+{
+    if (bodies.isEmpty())
+        bodies.append(Table{});
+    const auto capacity = [&] { return bodies.size() == 1 ? firstCapacity : nextCapacity; };
+    const auto remaining = capacity() - bodies.last().rows.size();
+    if (!bodies.last().rows.isEmpty() && group.rows.size() > remaining &&
+        (group.rows.size() <= nextCapacity || remaining < 3))
+        bodies.append(Table{});
+    for (const auto& line : group.rows)
+    {
+        if (bodies.last().rows.size() == capacity())
+            bodies.append(Table{});
+        bodies.last().rows.append(line);
+    }
+}
+void appendBody(Table& card, const Table& body, int n, int capacity)
+{
+    for (auto line : body.rows)
+    {
+        const auto first = line.cells[0].text.left(1);
+        line.cells[0].text =
+            (first.isEmpty() || !first[0].isLetter() ? QString() : first) + QString::number(n++).rightJustified(2, '0');
+        card.rows.append(std::move(line));
+    }
+    for (auto i = body.rows.size(); i < capacity; ++i)
+        textRow(card, n, {}, {});
+}
 } // namespace
 QByteArray routeCard(const Project& project)
 {
+    const auto model = checkedDocument(project, "МК");
     QVector<Page> pages;
     const auto& p = project.parameters;
     const auto& c = project.calculations;
     const QVector<double> aw = {13, 10.4, 10.4, 10.4, 13, 75.4, 153.4},
                           bw = {13, 119.6, 10.4, 18.2, 10.4, 13, 10.4, 13, 13, 13, 13, 18.2, 20.8};
     QVector<Table> bodies;
-    Table body;
     for (const auto& op : project.operations)
     {
         Table card;
         int n = 1;
-        const auto program = op.code == "010"   ? &project.programs[0]
-                             : op.code == "020" ? &project.programs[1]
+        const auto program = op.baseCode == "010"   ? &project.programs[0]
+                             : op.baseCode == "020" ? &project.programs[1]
                                                 : nullptr;
-        columns(card, aw,
-                {"А" + QString::number(n++).rightJustified(2, '0'), "", "", "", op.code, op.title,
-                 program ? "ОК " + op.code + "; УП " + program->name : QString()},
-                8.5, false, 18);
-        columns(card, bw,
-                {"Б" + QString::number(n++).rightJustified(2, '0'),
-                 program ? "Токарный с ЧПУ " +
-                               QString(p.s("controller") == "axioma" ? "AxiOMA Control" : "SINUMERIK 840D sl")
-                 : op.code == "005" ? "Токарный, наладочный режим"
-                                    : "Контрольное место"},
-                8.5, false, 18);
-        if (op.code == "005")
-            textRow(card, n, "О",
-                    "Принять полый полуфабрикат Ø" + localized(p.n("stockDiameter")) + "/Ø" +
-                        localized(p.n("stockBore")) + " × " + localized(c.rawStockLength) +
-                        "; подрезать первый торец на " + localized(p.n("frontFacingAllowance")) + " до " +
-                        localized(c.stockLength) + " мм.");
-        if (op.code == "010")
+        // Manual names and workplaces can exceed one fixed-height cell.
+        // Continue in the same column at normal print size on the next line.
+        const bool manual = !op.additionId.isEmpty();
+        const auto titles = manual ? cardLines(op.title, aw[5]) : QStringList{op.title};
+        for (int i = 0; i < titles.size(); ++i)
+            columns(card, aw,
+                    {(i ? QString{} : QString("А")) + QString::number(n++).rightJustified(2, '0'),
+                     "", "", "", i ? QString{} : op.code, titles[i],
+                     program ? "ОК " + op.code + "; УП " + program->name : QString()},
+                    8.5, false, 18, manual ? 4 : -1);
+        if (!manual || !op.workplace.isEmpty())
         {
-            textRow(card, n, "О",
-                    firstSetupClampingText(c) + " Обработать наружный и внутренний профиль. Граница обработки Z" +
-                        localized(c.partingFrontZ) + " мм. УП " + program->fileName + ".");
-            textRow(card, n, "Т",
-                    "T" + number(p.n("outerToolNumber")) + "/D" + number(p.n("outerCorrector")) + " " +
-                        turningToolName(p) + "; тело к буртику: T" + number(p.n("bodyToolNumber")) + "/D" +
-                        number(p.n("bodyCorrector")) + " " + bodyToolName(p) + "; T" + number(p.n("boringToolNumber")) +
-                        "/D" + number(p.n("boringCorrector")) + " " + boringTool(p).name + "; R0,4. Непрерывная СОЖ.");
+            const QString equipment = manual ? op.workplace
+                : program ? "Токарный с ЧПУ " +
+                                  QString(p.s("controller") == "axioma" ? "AxiOMA Control" : "SINUMERIK 840D sl")
+                : op.baseCode == "005" || op.baseCode == "015" ? "Токарный, наладочный режим"
+                                                       : "Контрольное место";
+            const auto workplaces = manual ? cardLines(equipment, bw[1]) : QStringList{equipment};
+            for (int i = 0; i < workplaces.size(); ++i)
+                columns(card, bw, {(i ? QString{} : QString("Б")) + QString::number(n++).rightJustified(2, '0'),
+                                    workplaces[i]}, 8.5, false, 18);
         }
-        if (op.code == "020")
+        for (const auto& line : model.rows)
+            if (line.card == "МК" && line.operation == op.code)
+            {
+                if (manual)
+                    for (const auto& step : line.text.split('\n'))
+                        textRow(card, n, "О", step);
+                else
+                    textRow(card, n, "О", line.text);
+            }
+        if (program)
         {
-            textRow(card, n, "О",
-                    "Отдельно от УП: отрезать в полосе Z" + localized(c.partingFrontZ) + "…" +
-                        localized(c.partingBackZ) + " мм; рез " + localized(c.cutoffWidth) +
-                        " мм, коридор до кулачков " + localized(c.chuckClearance) + " мм.");
-            textRow(card, n, "О",
-                    "Перевернуть деталь. Мягкие кулачки: пояс " + localized(c.secondClampStart) + "…" +
-                        localized(c.secondClampEnd) + " мм от первого торца; упор по первому торцу; карман Ø" +
-                        localized(c.softJawPocketDiameter) + " × " + localized(c.softJawPocketDepth) + " мм.");
-            textRow(card, n, "О",
-                    "G54 Z0 — готовый задний торец; припуск Z+" + localized(p.n("trimAllowance")) + " мм. По УП " +
-                        program->fileName + " подрезать до L=" + localized(c.targetLength) + " мм; снять заусенцы.");
-            textRow(card, n, "Т",
-                    "Отрезка: " + partingToolName(p) + ". Торцевание: T" + number(p.n("outerToolNumber")) + "/D" +
-                        number(p.n("outerCorrector")) + " " + turningToolName(p) + ", R0,4.");
+            QStringList tools;
+            for (const auto& t : program->transitions)
+            {
+                const auto corrector = hasProfile(p) ? t.corrector
+                                                     : int(p.n(t.kind == "inner"  ? "boringCorrector"
+                                                               : t.kind == "body" ? "bodyCorrector"
+                                                                                  : "outerCorrector"));
+                const auto label = !t.toolName.isEmpty() ? t.toolName
+                                   : t.kind == "inner"   ? boringTool(p).name
+                                   : t.kind == "body"    ? bodyToolName(p)
+                                                         : turningToolName(p);
+                const auto name = t.tool + "/D" + QString::number(corrector) + " " + label;
+                if (!tools.contains(name))
+                    tools.append(name);
+            }
+            for (const auto& name : tools)
+                textRow(card, n, "Т", name);
         }
-        if (op.code == "030")
-        {
-            textRow(card, n, "О",
-                    "Контролировать размеры по отклонениям. h и b — от первого торца вне галтелей R≤0,5 мм.");
+        if (!hasProfile(p) && op.baseCode == "030")
             textRow(card, n, "Т", inspectionTools(p));
-        }
-        if (op.code == "030")
-        {
-            QStringList values;
-            for (const auto& d : dimensions())
-                values.append(deviationText(p, d));
-            textRow(card, n, "О", values.mid(0, 3).join("; ") + " мм.");
-            textRow(card, n, "О", values.mid(3).join("; ") + " мм.");
-            textRow(card, n, "О",
-                    "Цели, мм: D " + localized(c.targetFlangeDiameter) + "; Db " + localized(c.targetBodyDiameter) +
-                        "; d " + localized(c.targetBoreDiameter) + "; d2 " + localized(c.targetCounterboreDiameter) +
-                        "; L " + localized(c.targetLength) + "; h " + localized(c.targetCounterboreDepth) + "; b " +
-                        localized(c.targetFlangeWidth) + ".");
-        }
-        const auto capacity = bodies.isEmpty() ? 14 : 17;
-        if (!body.rows.isEmpty() && body.rows.size() + card.rows.size() > capacity)
-        {
-            bodies.append(std::move(body));
-            body = {};
-        }
-        body.rows.append(card.rows);
+        appendGroup(bodies, card, 14, 17);
     }
-    if (!body.rows.isEmpty())
-        bodies.append(std::move(body));
     for (int index = 1; index <= bodies.size(); ++index)
     {
         auto pageData = page("ГОСТ 3.1118-82", index == 1 ? "1" : "1а", index, bodies.size(), project, index > 1);
@@ -537,32 +600,23 @@ QByteArray routeCard(const Project& project)
         {
             row(card, 8.5,
                 {{13, "М01", true},
-                 {231.4, "Полый обработанный полуфабрикат / " + p.s("material") +
-                             (usesReferenceMaterial(p) ? "; ОТ, HB≤197" : "")},
+                 {231.4, (p.n("stockBore") > 0 ? QString("Полый обработанный полуфабрикат / ")
+                                               : QString("Круглый пруток / ")) +
+                             p.s("material") + (usesReferenceMaterial(p) ? "; ОТ, HB≤197" : "")},
                  {41.6}});
             const QVector<double> widths = {13, 33.8, 10.4, 18.2, 15.6, 18.2, 13, 33.8, 54.6, 15.6, 18.2, 41.6};
             columns(
                 card, widths,
                 {"", "Код", "ЕВ", "МД", "ЕН", "Н. расх.", "КИМ", "Код загот.", "Профиль и размеры", "КД", "МЗ", ""});
             columns(card, widths,
-                    {"М02", "", "", "", "", "", "", "",
-                     "Ø" + localized(p.n("stockDiameter")) + "/Ø" + localized(p.n("stockBore")) + " × " +
-                         localized(c.rawStockLength)},
+                    {"М02", "", "", "", "", "", "", "", stockSize(p, c.rawStockLength)},
                     4.25, true, 18);
         }
         columns(card, aw, {"А", "Цех", "Уч.", "РМ", "Опер.", "Код, наименование операции", "Обозначение документа"});
         columns(card, bw,
                 {"Б", "Код, наименование оборудования", "СМ", "Проф.", "Р", "УТ", "КР", "КОИД", "ЕН", "ОП", "Кшт.",
                  "Тпз", "Тшт."});
-        int n = index == 1 ? 3 : 1;
-        const auto start = n;
-        for (auto line : bodies[index - 1].rows)
-        {
-            line.cells[0].text = line.cells[0].text.left(1) + QString::number(n++).rightJustified(2, '0');
-            card.rows.append(std::move(line));
-        }
-        while (n - start < (index == 1 ? 14 : 17))
-            textRow(card, n, "", "");
+        appendBody(card, bodies[index - 1], index == 1 ? 3 : 1, index == 1 ? 14 : 17);
         bottom(card, "МК", "Маршрутная карта", index);
         pages.append(std::move(pageData));
     }
@@ -570,110 +624,138 @@ QByteArray routeCard(const Project& project)
 }
 QByteArray technologyCard(const Project& project)
 {
-    QVector<Page> pages;
+    const auto model = checkedDocument(project, "ОК");
     const auto& p = project.parameters;
-    const auto& c = project.calculations;
-    for (int pageIndex = 0; pageIndex < 3; ++pageIndex)
+    const auto profile = hasProfile(p) ? std::optional(profileOf(p)) : std::nullopt;
+    QVector<QVector<Table>> sections;
+    int total = 0;
+    for (const auto& program : project.programs)
     {
-        const auto& program = project.programs[pageIndex == 2 ? 1 : 0];
-        const bool continued = pageIndex == 1;
-        auto pageData =
-            page("ГОСТ 3.1404-86", continued ? "2а" : "3", pageIndex + 1, 3, project, continued, program.setupId);
-        auto& card = pageData.card;
-        if (!continued)
+        QVector<Table> bodies;
+        Table lastTransition;
+        for (const auto& line : model.rows)
         {
-            const QVector<double> a = {78, 65, 28.6, 10.4, 18.2, 54.6, 18.2, 13},
-                                  b = {78, 65, 18.2, 20.8, 18.2, 20.8, 65};
-            columns(card, a,
-                    {"Наименование операции", "Материал", "Твердость", "ЕВ", "МД", "Профиль и размеры", "МЗ", "КОИД"});
-            columns(card, a,
-                    {"Токарная с ЧПУ, установ " + QString::number(pageIndex == 2 ? 2 : 1), p.s("material"),
-                     usesReferenceMaterial(p) ? "≤197 HB" : "",
-                     "", "",
-                     "Ø" + localized(pageIndex == 2 ? c.targetBodyDiameter : p.n("stockDiameter")) + " × " +
-                         localized(pageIndex == 2 ? c.cutLength : c.stockLength)},
-                    4.25, true, 18, 1);
-            columns(card, b,
-                    {"Оборудование, устройство ЧПУ", "Обозначение программы", "То", "Тв", "Тпз", "Тшт.", "СОЖ"});
-            columns(card, b,
-                    {p.s("controller") == "axioma" ? "AxiOMA Control" : "SINUMERIK 840D sl", program.fileName, "", "",
-                     "", "", "Эмульсия, непрерывно (M8)"},
-                    8.5, true, 18);
-        }
-        columns(card, regimeWidths,
-                {"Р", "", "ПИ", "D или B, мм", "L, мм", "t, мм", "i", "S, мм/об", "n, об/мин", "V, м/мин"});
-        int n = 1;
-        if (pageIndex == 0)
-            textRow(card, n, "О",
-                    firstSetupClampingText(c) + " G54 Z0 — подготовленный передний торец; X — диаметр.");
-        if (pageIndex == 2)
-        {
-            textRow(card, n, "О",
-                    "До запуска УП: отделить деталь с задним припуском " + localized(p.n("trimAllowance")) +
-                        " мм, перевернуть и закрепить в мягких кулачках на поясе " + localized(c.secondClampStart) +
-                        "…" + localized(c.secondClampEnd) + " мм от первого торца.");
-            textRow(card, n, "О",
-                    "G54 Z0 — окончательный задний торец; исходный торец Z+" + localized(p.n("trimAllowance")) +
-                        " мм. Упор по первому торцу. Осевой припуск снимать до Z0; длина после обработки " +
-                        localized(c.targetLength) + " мм.");
-        }
-        const int begin = pageIndex == 1 ? 4 : 0,
-                  end = pageIndex == 0 ? 4 : static_cast<int>(program.transitions.size());
-        for (int i = begin; i < end; ++i)
-        {
-            const auto& t = program.transitions[i];
-            const auto description = t.kind == "face" ? t.id + " " + t.title + ". Z " + localized(t.zStart) + " → " +
-                                                            localized(t.zEnd) + " мм; поперечная подача к отверстию."
-                                                      : t.id + " " + t.title + ". Ø" + localized(t.startDiameter) +
-                                                            " → Ø" + localized(t.diameter) + "; Z " +
-                                                            localized(t.zStart) + " → " + localized(t.zEnd) + " мм.";
-            row(card, 8.5,
-                {{13, "О" + QString::number(n++).rightJustified(2, '0'), true}, {234, description}, {18.2}, {20.8}});
-            textRow(card, n, "Т",
-                    t.tool + " D" +
-                        number(p.n(t.kind == "inner"  ? "boringCorrector"
-                                   : t.kind == "body" ? "bodyCorrector"
-                                                      : "outerCorrector")) +
-                        " — " +
-                        (t.kind == "inner"  ? boringTool(p).name
-                         : t.kind == "body" ? bodyToolName(p)
-                                            : turningToolName(p)) +
-                        "; R0,4.");
-            double stroke = 0;
-            for (qsizetype m = 1; m < program.verification.moves.size(); ++m)
+            if (line.card != "ОК" || line.operation != program.setupId)
+                continue;
+            Table card;
+            int n = 1;
+            textRow(card, n, "О", line.additionId.isEmpty() ? line.text : line.label + " — " + line.text);
+            if (!line.transition.isEmpty())
             {
-                const auto& a = program.verification.moves[m - 1];
-                const auto& b = program.verification.moves[m];
-                if (b.mode == "G1" && t.blocks.contains(b.line) && a.tool == b.tool)
-                    stroke = std::max(stroke, t.kind == "face" ? std::abs(b.x - a.x) / 2 : std::abs(b.z - a.z));
+                const auto it = std::find_if(program.transitions.cbegin(), program.transitions.cend(),
+                                             [&](const auto& item) { return item.id == line.transition; });
+                const auto& t = *it;
+                const ProfileTool* tool = t.kind == "drill" && profile ? profile->tool(profile->drilling.tool) : nullptr;
+                if (profile && !tool)
+                    for (const auto& cut : profile->cuts)
+                        if (cut.surface == t.surface)
+                        {
+                            tool = profile->tool(cut.toolFor(t.finishing));
+                            break;
+                        }
+                const auto corrector = profile ? t.corrector
+                                               : int(p.n(t.kind == "inner"  ? "boringCorrector"
+                                                         : t.kind == "body" ? "bodyCorrector"
+                                                                            : "outerCorrector"));
+                const auto name = tool                ? tool->name
+                                  : t.kind == "inner" ? boringTool(p).name
+                                  : t.kind == "body"  ? bodyToolName(p)
+                                                      : turningToolName(p);
+                const auto edge = tool && tool->drill
+                    ? QString(", Ø%1 мм, угол при вершине %2°, рабочая длина %3 мм. Привязка Z по вершине")
+                          .arg(localized(tool->drill->diameter), localized(tool->drill->angle), localized(tool->reach))
+                    : ", R" + localized(tool ? tool->noseRadius : .4) + " мм";
+                textRow(card, n, "Т",
+                        t.tool + "/D" + QString::number(corrector) + " " + name + edge +
+                            (tool && tool->grooveWidth > 0 ? ", ширина " + localized(tool->grooveWidth) +
+                                                                " мм. Привязка Z по кромке со стороны +Z. "
+                                                                "Пластина занимает ширину в сторону −Z"
+                                                           : QString()) +
+                            ".");
+                double stroke = 0;
+                for (qsizetype m = 1; m < program.verification.moves.size(); ++m)
+                {
+                    const auto& a = program.verification.moves[m - 1];
+                    const auto& b = program.verification.moves[m];
+                    if (b.mode != "G1" || !t.blocks.contains(b.line) || a.tool != b.tool)
+                        continue;
+                    if (t.endChamfer)
+                    {
+                        if (a.z == 0. && b.z < 0.)
+                            stroke = std::max(stroke, std::hypot((b.x - a.x) / 2., b.z - a.z));
+                    }
+                    else
+                        stroke = std::max(stroke, t.kind == "face" || t.kind == "groove" ? std::abs(b.x - a.x) / 2
+                                                                                         : std::abs(b.z - a.z));
+                }
+                columns(card, regimeWidths,
+                        {"Р" + QString::number(n++), t.id, t.tool.mid(1), localized(t.referenceDiameter),
+                         localized(stroke), localized(t.actualMaximumDepth()),
+                         QString::number(t.passCount()),
+                         localized(t.feed), localized(t.rpm),
+                         localized(std::numbers::pi * t.rpm * t.referenceDiameter / 1000, 1)},
+                        8.5, false, 18);
+                if (t.id == program.transitions.last().id)
+                {
+                    lastTransition = std::move(card);
+                    continue;
+                }
+            }
+            // Keep the closing inspection/deburring instruction with the last cut on a continuation sheet.
+            if (!lastTransition.rows.isEmpty())
+            {
+                if (lastTransition.rows.size() + card.rows.size() <= 17)
+                    card.rows = lastTransition.rows + card.rows;
+                else
+                    appendGroup(bodies, lastTransition, 13, 17);
+                lastTransition.rows.clear();
+            }
+            appendGroup(bodies, card, 13, 17);
+        }
+        if (!lastTransition.rows.isEmpty())
+            appendGroup(bodies, lastTransition, 13, 17);
+        total += int(bodies.size());
+        sections.append(std::move(bodies));
+    }
+    QVector<Page> pages;
+    for (qsizetype section = 0; section < sections.size(); ++section)
+    {
+        const auto& program = project.programs[section];
+        for (qsizetype index = 0; index < sections[section].size(); ++index)
+        {
+            const bool continued = index > 0;
+            auto data = page("ГОСТ 3.1404-86", continued ? "2а" : "3", pages.size() + 1, total, project, continued,
+                             program.setupId);
+            auto& card = data.card;
+            if (!continued)
+            {
+                const QVector<double> a = {78, 65, 28.6, 10.4, 18.2, 54.6, 18.2, 13},
+                                      b = {78, 65, 18.2, 20.8, 18.2, 20.8, 65};
+                columns(
+                    card, a,
+                    {"Наименование операции", "Материал", "Твердость", "ЕВ", "МД", "Профиль и размеры", "МЗ", "КОИД"});
+                const double incomingLength = program.setup.stockFrontZ - program.setup.rearZ;
+                const auto blank = program.setup.flipped ? "Полуфабрикат после " + project.programs.first().setupId + ", L=" + localized(incomingLength)
+                                                         : stockSize(p, incomingLength);
+                columns(card, a,
+                        {"Токарная с ЧПУ, установ " + QString::number(section + 1), p.s("material"),
+                         usesReferenceMaterial(p) ? "≤197 HB" : "", "", "", blank},
+                        4.25, true, 18, 1);
+                columns(card, b,
+                        {"Оборудование, устройство ЧПУ", "Обозначение программы", "То", "Тв", "Тпз", "Тшт.", "СОЖ"});
+                columns(card, b,
+                        {p.s("controller") == "axioma" ? "AxiOMA Control" : "SINUMERIK 840D sl", program.fileName, "",
+                         "", "", "", "Эмульсия, непрерывно (M8)"},
+                        8.5, true, 18);
             }
             columns(card, regimeWidths,
-                    {"Р" + QString::number(n++).rightJustified(2, '0'), t.id, t.tool.mid(1),
-                     localized(t.referenceDiameter), localized(stroke), localized(t.actualMaximumDepth()),
-                     QString::number(t.passes.size()), localized(t.feed), localized(t.rpm),
-                     localized(std::numbers::pi * t.referenceDiameter * t.rpm / 1000)},
-                    8.5, false, 18);
+                    {"Р", "", "ПИ", "D или B, мм", "L, мм", "t, мм", "i", "S, мм/об", "n, об/мин", "V, м/мин"});
+            appendBody(card, sections[section][index], 1, continued ? 17 : 13);
+            bottom(card, "ОК", "Операционная карта " + program.setupId, pages.size() + 1);
+            pages.append(std::move(data));
         }
-        if (pageIndex == 1)
-        {
-            textRow(card, n, "Т",
-                    "T" + number(p.n("boringToolNumber")) + ": BD" + localized(boringTool(p).diameter) + ", DMIN" +
-                        localized(boringTool(p).minBore) + ", вылет " + localized(p.n("boringOverhang")) +
-                        " мм, зажим " + localized(p.n("boringClamp")) + " мм; отвод X" + localized(c.clearIn) +
-                        ". T/D отнесены к виртуальной вершине.");
-            textRow(card, n, "О",
-                    "Галтели R≤0,5 мм. h — от первого торца на плоской части уступа. Контролировать размеры по полям "
-                    "допуска, указанным в МК.");
-        }
-        if (pageIndex == 2)
-            textRow(card, n, "О",
-                    "После торцевания удалить заусенцы без изменения размеров. Окончательный контроль — операция 030. "
-                    "Отрезка и управление зажимом не входят в УП.");
-        while (n <= (continued ? 17 : 13))
-            textRow(card, n, "", "");
-        bottom(card, "ОК", "Операционная карта " + program.setupId, pageIndex + 1);
-        pages.append(std::move(pageData));
     }
-    return package(project, "Операционные карты 010 и 020", pages);
+    return package(project, "Операционные карты " + project.programs.first().setupId + " и " +
+                                project.programs.last().setupId, pages);
 }
 } // namespace pf

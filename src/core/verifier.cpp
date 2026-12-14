@@ -1,6 +1,7 @@
 #include "verifier.h"
 #include "engine.h"
 #include "tooling.h"
+#include "turning_profile.h"
 #include <QMap>
 #include <QRegularExpression>
 #include <QSet>
@@ -9,7 +10,8 @@
 
 namespace pf
 {
-Verification verify(const QString& text, const Parameters& p, const Setup& setup)
+static Verification verifyProgram(const QString& text, const Parameters& p, const Setup& setup,
+                                  const Plan* validatedPlan)
 {
     Verification result;
     auto fail = [&](const QString& message)
@@ -22,11 +24,19 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
         result.ok = result.errors.isEmpty();
         return result;
     };
-    const auto toolErrors = validateToolSetup(p);
-    if (!toolErrors.isEmpty())
+    const auto profile = hasProfile(p) ? std::optional<TurningProfile>(profileOf(p)) : std::nullopt;
+    QVector<Plan> profilePlans;
+    if (!validatedPlan)
     {
-        fail(toolErrors.first().message);
-        return finish();
+        const auto toolErrors = profile ? validateProfile(p, &profilePlans) : validateToolSetup(p);
+        if (!toolErrors.isEmpty())
+        {
+            fail(toolErrors.first().message);
+            return finish();
+        }
+        for (const auto& plan : std::as_const(profilePlans))
+            if (plan.setup.id == setup.id)
+                validatedPlan = &plan;
     }
     if (text.trimmed().isEmpty() || text.size() > 1000000)
     {
@@ -41,26 +51,31 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
         }
     const bool siemens = p.s("controller") == "sinumerik840dsl";
     const auto c = calculate(p);
-    if (!setup.flipped && c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
+    if (!profile && !setup.flipped && c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
     {
         fail("Глубина обработки превышает доступный вылет расточной оправки.");
         return finish();
     }
-    if (!setup.flipped && (p.n("stockBore") < boringTool(p).minBore || c.clearIn < boringTool(p).minBore))
+    if (!profile && !setup.flipped && (p.n("stockBore") < boringTool(p).minBore || c.clearIn < boringTool(p).minBore))
     {
         fail("Отверстие с учётом отвода меньше допустимого для выбранной оправки.");
         return finish();
     }
     const auto configuredTool = [&](double t, double d)
     {
+        if (profile)
+            return std::any_of(profile->tools.begin(), profile->tools.end(),
+                               [&](const ProfileTool& item) { return item.number == t && item.corrector == d; });
         return (t == p.n("outerToolNumber") && d == p.n("outerCorrector")) ||
                (!setup.flipped && t == p.n("bodyToolNumber") && d == p.n("bodyCorrector")) ||
                (!setup.flipped && t == p.n("boringToolNumber") && d == p.n("boringCorrector"));
     };
-    const double maxX = setup.flipped ? c.targetBodyDiameter + 2 * p.n("clearanceX")
-                                      : p.n("stockDiameter") + 2 * p.n("clearanceX");
-    const double minZ = setup.flipped ? 0 : -c.cutLength;
-    const double maxZ = p.n("clearanceZ") + (setup.flipped ? p.n("trimAllowance") : 0);
+    const double maxX = setup.flipped && !profile ? c.targetBodyDiameter + 2 * p.n("clearanceX")
+                                                  : p.n("stockDiameter") + 2 * p.n("clearanceX");
+    const double minZ = setup.flipped ? (profile ? setup.jawsFrontZ + 2 : 0) : -c.cutLength;
+    const auto* drill = profile && validatedPlan && !setup.flipped && c.drillDepth > 0
+                            ? profile->tool(profile->drilling.tool) : nullptr;
+    const double maxZ = p.n("clearanceZ") + setup.stockFrontZ;
     const auto lines = QString(text).replace("\r\n", "\n").replace('\r', '\n').split('\n');
     if (lines.size() > 25000)
     {
@@ -78,7 +93,7 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
     bool spindle = false, coolant = false, coolantOff = false, stopped = false, ended = false, header = false,
          diameter = false, compensation = false, afterTool = false, blankDefined = false;
     static const QRegularExpression tokenPattern("([A-Z])([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))");
-    static const QRegularExpression siemensHeader("^%_N_PF_[0-9A-F]{16}(?:_(?:010|020))?_MPF$");
+    const QRegularExpression siemensHeader("^%_N_PF_[0-9A-F]{16}(?:_" + QRegularExpression::escape(setup.id) + ")?_MPF$");
     const auto integer = [](double value)
     { return std::isfinite(value) && value == std::floor(value) && std::abs(value) <= 2147483647.; };
     for (qsizetype index = 0; index < lines.size(); ++index)
@@ -115,14 +130,17 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
                                                          QRegularExpression::CaseInsensitiveOption);
             const auto match = blankPattern.match(trimmed);
             const auto args = match.captured(1).split(',');
-            bool valid = siemens && p.b("simulationBlank") && !setup.flipped && !ended && !blankDefined && tool == 0 && result.moves.isEmpty() &&
-                         preparation.contains(54) && match.hasMatch() && args.size() == 10;
+            bool valid = siemens && p.b("simulationBlank") && !setup.flipped && !ended && !blankDefined && tool == 0 &&
+                         result.moves.isEmpty() && preparation.contains(54) && match.hasMatch() &&
+                         args.size() == (p.n("stockBore") > 0 ? 10 : 9);
             if (valid)
             {
                 valid = args[0].trimmed().isEmpty() && args[1].trimmed().isEmpty() && args[2].trimmed().isEmpty() &&
-                        args[3].trimmed().toUpper() == "\"PIPE\"" && args[4].trimmed() == "448";
-                const QVector<double> expected = {0, -c.stockLength, c.jawsFrontZ, p.n("stockDiameter"),
-                                                  p.n("stockBore")};
+                        args[3].trimmed().toUpper() == (p.n("stockBore") > 0 ? "\"PIPE\"" : "\"CYLINDER\"") &&
+                        args[4].trimmed() == (p.n("stockBore") > 0 ? "448" : "192");
+                QVector<double> expected = {setup.stockFrontZ, -c.stockLength, c.jawsFrontZ, p.n("stockDiameter")};
+                if (p.n("stockBore") > 0)
+                    expected.append(p.n("stockBore"));
                 for (int arg = 0; arg < expected.size(); ++arg)
                 {
                     bool converted = false;
@@ -132,7 +150,7 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
             }
             if (!valid)
                 fail(label +
-                     "WORKPIECE должен задавать полую заготовку 010 после G54, с расчётными размерами и вылетом.");
+                     "WORKPIECE должен задавать заготовку " + setup.id + " после G54, с расчётными размерами и вылетом.");
             blankDefined = true;
             continue;
         }
@@ -359,7 +377,10 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
                 continue;
             }
             const auto x = words['X'], z = words['Z'];
-            if (x < -.000501 || x > maxX + .000501 || z < minZ - .000501 || z > maxZ + .000501)
+            // Only the drill point on the axis may go past the parting plane.
+            const bool atTip = drill && drill->number == tool && mode == "G1" && x == 0 &&
+                               xState && *xState == 0 && std::abs(z + c.drillDepth) < .000501;
+            if (x < -.000501 || x > maxX + .000501 || (z < minZ - .000501 && !atTip) || z > maxZ + .000501)
                 fail(label + "Координаты выходят за границы установа.");
             if (result.moves.isEmpty() &&
                 (mode != "G0" || std::abs(x - maxX) > .000501 || std::abs(z - maxZ) > .000501))
@@ -391,19 +412,76 @@ Verification verify(const QString& text, const Parameters& p, const Setup& setup
     if (!header && !siemens)
         fail("Нет заголовка программы.");
     if (siemens && p.b("simulationBlank") && !setup.flipped && !blankDefined)
-        fail("Нет определения полой заготовки WORKPIECE для 010.");
+        fail("Нет определения заготовки WORKPIECE для " + setup.id + ".");
     if (result.moves.isEmpty())
         fail("Нет поддерживаемых перемещений.");
     QVector<int> expectedTools{int(p.n("outerToolNumber"))};
-    if (!setup.flipped)
-        expectedTools.append({int(p.n("bodyToolNumber")), int(p.n("boringToolNumber"))});
+    if (profile)
+    {
+        expectedTools.clear();
+        if (validatedPlan)
+            for (const auto& transition : validatedPlan->transitions)
+            {
+                const int number = transition.tool.mid(1).toInt();
+                if (expectedTools.isEmpty() || expectedTools.last() != number)
+                    expectedTools.append(number);
+            }
+    }
+    else if (!setup.flipped)
+        expectedTools.append({int(p.n("bodyToolNumber")), int(p.n("outerToolNumber")), int(p.n("boringToolNumber"))});
+    if (validatedPlan && std::any_of(validatedPlan->transitions.cbegin(), validatedPlan->transitions.cend(),
+                                     [](const auto& t) { return t.endChamfer || t.kind == "drill"; }))
+    {
+        QMap<QString, int> checkedTools;
+        for (const auto& t : validatedPlan->transitions)
+            if (t.endChamfer || t.kind == "drill")
+                checkedTools.insert(t.id, t.tool.mid(1).toInt());
+        qsizetype i = 0;
+        bool mismatch = false;
+        for (const auto& instruction : validatedPlan->instructions)
+        {
+            if (instruction.kind != InstructionKind::Motion)
+                continue;
+            const auto& expected = instruction.motion;
+            const auto expectedTool = checkedTools.constFind(expected.transition);
+            if (expectedTool != checkedTools.cend() && i < result.moves.size())
+            {
+                const auto& actual = result.moves.at(i);
+                if (actual.tool != *expectedTool || actual.mode != expected.mode ||
+                    std::abs(actual.x - expected.x) > .000501 || std::abs(actual.z - expected.z) > .000501 ||
+                    (expected.feed && (actual.feed != expected.feed || actual.rpm != expected.rpm)))
+                {
+                    fail(QString("Строка %1. Движение или режим %2 в переходе %3 отличается от расчёта.")
+                             .arg(actual.physicalLine).arg(drill && *expectedTool == drill->number ? "сверления" : "снятия фаски",
+                                                            expected.transition));
+                    mismatch = true;
+                    break;
+                }
+            }
+            ++i;
+        }
+        if (!mismatch && i != result.moves.size())
+            fail("Число перемещений не совпадает с расчётным планом.");
+    }
     if (cuttingTools != expectedTools)
-        fail(setup.flipped ? "Торцевание 020 должно выполняться заданным наружным резцом."
-                           : "Инструменты рабочих подач 010 должны идти в порядке обработки: буртик, тело, растачивание.");
+        fail(profile ? "Инструменты рабочих подач не совпадают с сохранённым маршрутом."
+             : setup.flipped
+                 ? "Торцевание " + setup.id + " должно выполняться заданным наружным резцом."
+                 : "Инструменты рабочих подач " + setup.id + " должны идти в порядке обработки: буртик, тело, растачивание.");
     if (!ended)
         fail("Нет завершающей команды M30.");
     if (!std::isfinite(result.cutMinutes))
         fail("Неконечное время G1.");
     return finish();
+}
+
+Verification verify(const QString& text, const Parameters& p, const Setup& setup)
+{
+    return verifyProgram(text, p, setup, nullptr);
+}
+
+Verification verifyGenerated(const QString& text, const Parameters& p, const Plan& plan)
+{
+    return verifyProgram(text, p, plan.setup, &plan);
 }
 } // namespace pf

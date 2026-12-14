@@ -1,9 +1,10 @@
 #include "engine.h"
-#include "operations.h"
+#include "card_additions.h"
 #include "planning.h"
 #include "postprocessor.h"
 #include "tolerances.h"
 #include "tooling.h"
+#include "turning_profile.h"
 #include "verifier.h"
 #include <QCryptographicHash>
 #include <QJsonDocument>
@@ -14,6 +15,8 @@ namespace pf
 {
 Calculations calculate(const Parameters& p)
 {
+    if (hasProfile(p))
+        return profileCalculations(p, profileOf(p));
     Calculations c;
     c.cutoffWidth = p.n("cutoffWidth");
     c.targetLength = target(p.n("length"), p.n("lengthLowerDeviation"), p.n("lengthUpperDeviation"));
@@ -28,7 +31,8 @@ Calculations calculate(const Parameters& p)
     c.gripLength = roundTo(c.rawStockLength - c.stockOverhang);
     c.chuckClearance = roundTo(c.stockOverhang - front - c.cutLength - c.cutoffWidth);
     c.clearOut = roundTo(p.n("stockDiameter") + 2 * p.n("clearanceX"));
-    c.clearIn = roundTo(p.n("stockBore") - 2 * p.n("clearanceX"));
+    c.boreEntryDiameter = p.n("stockBore");
+    c.clearIn = roundTo(c.boreEntryDiameter - 2 * p.n("clearanceX"));
     c.targetBoreDiameter = target(p.n("boreDiameter"), p.n("boreLowerDeviation"), p.n("boreUpperDeviation"));
     c.targetCounterboreDiameter =
         target(p.n("counterboreDiameter"), p.n("counterboreLowerDeviation"), p.n("counterboreUpperDeviation"));
@@ -70,6 +74,8 @@ static bool validText(const QJsonValue& value, int maximum, bool required)
 }
 QVector<Error> validate(const Parameters& input)
 {
+    if (hasProfile(input))
+        return validateProfile(input);
     QVector<Error> errors;
     QVector<Error> independent;
     auto error = [&](const QString& key, const QString& message) { errors.append({key, message}); };
@@ -217,7 +223,7 @@ QVector<Error> validate(const Parameters& input)
     }
     if (c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
         error("length",
-              "В этом маршруте отверстие растачивается целиком в установе 010; установ 020 обрабатывает задний торец. "
+              "В этом маршруте отверстие растачивается целиком в первом установе. Второй установ обрабатывает задний торец. "
               "При текущем вылете допустимая глубина с задним припуском — " +
                   localized(p.n("boringOverhang") - 5) + " мм, сейчас " + localized(c.cutLength) +
                   " мм. Двустороннее растачивание этим маршрутом не предусмотрено.");
@@ -242,51 +248,57 @@ QVector<Error> validate(const Parameters& input)
         error("counterboreDepth", "Глубина расточки недостаточна для галтели R≤0,5.");
     if (p.n("feedFinish") > p.n("feedRough"))
         error("feedFinish", "Чистовая подача превышает черновую.");
-    const auto count = [&](double difference, double depth)
-    {
-        const auto remaining = std::llround(difference * 10000) - 2 * std::llround(p.n("finishAllowance") * 10000);
-        const auto step = 2 * std::llround(depth * 10000);
-        return std::max<qint64>(0, (remaining + step - 1) / step);
-    };
-    const auto countAll = count(p.n("stockDiameter") - c.targetFlangeDiameter, p.n("depthOutside")) +
-                          count(p.n("stockDiameter") - c.targetBodyDiameter, p.n("depthOutside")) +
-                          count(c.targetBoreDiameter - p.n("stockBore"), p.n("depthInside")) +
-                          count(c.targetCounterboreDiameter - c.targetBoreDiameter, p.n("depthInside")) + 4;
-    if (countAll > 400)
+    if (sleevePassCount(p, c) > 400)
         error("depthOutside", "Слишком много проходов: более 400.");
     return errors + independent;
 }
 Generation generate(const Parameters& input)
 {
     Generation result;
-    result.errors = validate(input);
+    QVector<Plan> plans;
+    result.errors = hasProfile(input) ? validateProfile(input, &plans) : validate(input);
+    if (const auto error = checkCardAdditions(input.json().value("cardAdditions")); !error.isEmpty())
+        result.errors.append({"cardAdditions", error});
     if (!result.errors.isEmpty())
         return result;
     Project project;
     project.parameters = resolveStock(input);
     project.calculations = calculate(project.parameters);
+    auto activeParameters = project.parameters.json();
+    activeParameters.remove("cardOverrides");
+    activeParameters.remove("cardAdditions");
+    activeParameters.remove("surfaceNames");
+    auto profile = activeParameters.value("turning").toObject();
+    if (activeParameters.contains("turning"))
+    {
+        profile.remove("leftFaceName");
+        profile.remove("rightFaceName");
+        activeParameters.insert("turning", profile);
+    }
     project.id =
         "V-" + QString::fromLatin1(
                    QCryptographicHash::hash(QByteArray(Version) + "|" +
-                                                QJsonDocument(project.parameters.json()).toJson(QJsonDocument::Compact),
+                                                QJsonDocument(activeParameters).toJson(QJsonDocument::Compact),
                                             QCryptographicHash::Sha256)
                        .toHex()
                        .left(16)
                        .toUpper());
-    for (const auto& plan : {firstSetup(project.parameters, project.calculations, project.id),
-                             secondSetup(project.parameters, project.calculations, project.id)})
+    if (!hasProfile(input))
+        plans = {firstSetup(project.parameters, project.calculations), secondSetup(project.parameters, project.calculations)};
+    postprocess(plans, project);
+    for (qsizetype i = 0; i < project.programs.size(); ++i)
     {
-        auto program = postprocess(plan, project.calculations, project.parameters.s("controller"));
-        program.verification = verify(program.text, project.parameters, program.setup);
+        auto& program = project.programs[i];
+        program.verification = verifyGenerated(program.text, project.parameters, plans[i]);
         for (const auto& message : program.verification.errors)
             result.errors.append({"nc", program.setupId + ": " + message});
         if (program.moves.size() != program.verification.moves.size())
             result.errors.append(Error{"nc", "Разбор УП восстановил другое число движений."});
         else
-            for (qsizetype i = 0; i < program.moves.size(); ++i)
+            for (qsizetype moveIndex = 0; moveIndex < program.moves.size(); ++moveIndex)
             {
-                const auto& a = program.moves[i];
-                const auto& b = program.verification.moves[i];
+                const auto& a = program.moves[moveIndex];
+                const auto& b = program.verification.moves[moveIndex];
                 if (std::abs(a.x - b.x) > 1e-9 || std::abs(a.z - b.z) > 1e-9 || a.mode != b.mode || a.line != b.line ||
                     (a.mode == "G1" &&
                      (!b.feed || !b.rpm || std::abs(*a.feed - *b.feed) > 1e-9 || std::abs(a.rpm - *b.rpm) > 1e-9)))
@@ -301,11 +313,10 @@ Generation generate(const Parameters& input)
         if (std::abs(plannedTime - program.verification.cutMinutes) > 1e-9)
             result.errors.append(Error{"nc", "Время G1 плана и УП различается."});
         project.calculations.totalCutMinutes += program.verification.cutMinutes;
-        project.programs.append(std::move(program));
     }
     if (!result.errors.isEmpty())
         return result;
-    project.operations = operations(project.parameters, project.calculations);
+    updateOperations(project);
     result.project = std::move(project);
     return result;
 }

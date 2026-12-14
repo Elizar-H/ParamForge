@@ -3,5 +3,5 @@
 
 namespace pf
 {
-Program postprocess(const Plan& plan, const Calculations& calculations, const QString& controller);
+void postprocess(const QVector<Plan>& plans, Project& project);
 } // namespace pf

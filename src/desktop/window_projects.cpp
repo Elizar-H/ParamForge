@@ -1,0 +1,731 @@
+#include "core/turning_profile.h"
+#include "core/tolerances.h"
+#include <QLineEdit>
+#include "profile_section.h"
+#include "navigation_sidebar.h"
+#include "files/part_file.h"
+#include "files/projects.h"
+#include "files/step_import.h"
+#include "profile_view.h"
+#include "theme.h"
+#include "window.h"
+#include "documentation_view.h"
+#include <QApplication>
+#include <QDialogButtonBox>
+#include <QDragEnterEvent>
+#include <QFileDialog>
+#include <QListWidget>
+#include <QMenu>
+#include <QMessageBox>
+#include <QMimeData>
+#include <QPainter>
+#include <QPainterPath>
+#include <QRegularExpression>
+#include <QSettings>
+#include <QStandardPaths>
+#include <QUrl>
+#include <QVBoxLayout>
+#include <QtConcurrent>
+#include <QProgressDialog>
+#include <algorithm>
+#include <tuple>
+
+namespace pf::ui
+{
+namespace
+{
+bool isStepFile(const QFileInfo& file)
+{
+    const auto suffix = file.suffix().toLower();
+    return suffix == "step" || suffix == "stp";
+}
+struct StepRead
+{
+    std::optional<PartFile> part;
+    QString error;
+    QJsonArray preview;
+};
+StepRead readStep(const QString& path, std::stop_token stop = {})
+{
+    try
+    {
+        QByteArray source;
+        auto parameters = importStep(path, &source, stop);
+        return {PartFile{std::move(parameters), std::move(source)}, {}, {}};
+    }
+    catch (const StepGeometryError& e)
+    {
+        return {{}, QString::fromUtf8(e.what()), e.preview};
+    }
+    catch (const std::exception& e)
+    {
+        return {{}, QString::fromUtf8(e.what()), {}};
+    }
+}
+QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi)
+{
+    if (geometry.isEmpty())
+        return {};
+    QVector<std::pair<QPainterPath, bool>> paths;
+    QRectF bounds;
+    for (const auto& item : geometry)
+    {
+        const auto record = item.toObject();
+        QPolygonF line;
+        for (const auto& v : record["points"].toArray())
+        {
+            const auto xy = v.toArray();
+            if (xy.size() == 2)
+                line << QPointF(xy[0].toDouble(), xy[1].toDouble());
+        }
+        if (line.size() < 2)
+            continue;
+        QPainterPath path;
+        path.moveTo(line.first());
+        for (qsizetype i = 1; i < line.size(); ++i)
+            path.lineTo(line[i]);
+        bounds = bounds.united(path.boundingRect());
+        paths.append({path, record["highlight"].toBool()});
+    }
+    QPixmap image(qRound(440 * dpi), qRound(245 * dpi));
+    image.setDevicePixelRatio(dpi);
+    image.fill(paper());
+    QPainter painter(&image);
+    painter.setRenderHint(QPainter::Antialiasing);
+    const auto scale = std::min(406. / std::max(.001, bounds.width()), 213. / std::max(.001, bounds.height()));
+    painter.translate(220, 122);
+    painter.scale(scale, scale);
+    painter.translate(-bounds.center());
+    for (bool highlight : {false, true})
+    {
+        QPen pen(highlight ? rapidColor() : muted(), highlight ? 3. : 1.);
+        pen.setCosmetic(true);
+        painter.setPen(pen);
+        for (const auto& [path, marked] : paths)
+            if (marked == highlight)
+                painter.drawPath(path);
+    }
+    return image;
+}
+QStringList recentParts()
+{
+    return QSettings().value("files/recentParts").toStringList();
+}
+QString modelFileName(const Parameters& p)
+{
+    auto name = p.s("partName").trimmed();
+    name.replace(QRegularExpression(R"([\\/:*?"<>|])"), "_");
+    return name.isEmpty() ? QStringLiteral("Деталь") : name;
+}
+QString modelDirectory(const QString& path)
+{
+    return path.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+                          : QFileInfo(path).absolutePath();
+}
+bool differentSizes(const Parameters& a, const Parameters& b)
+{
+    if (hasProfile(a) != hasProfile(b))
+        return true;
+    if (!hasProfile(a))
+    {
+        for (const auto& d : dimensions())
+            for (const auto& k : {d.nominal, d.lower, d.upper, d.designation})
+                if (a.json()[k] != b.json()[k])
+                    return true;
+        return false;
+    }
+    const auto p = profileOf(a);
+    auto q = profileOf(b);
+    if (p.firstEndLeft != q.firstEndLeft)
+        q.reverseGeometry();
+    const auto chamfer = [](const Chamfer& c) { return std::tie(c.axial, c.radial); };
+    const auto size = [](const ProfileSize& s) { return std::tie(s.nominal, s.lower, s.upper, s.grade); };
+    for (bool inner : {false, true})
+    {
+        const auto& aa = inner ? p.inner : p.outer;
+        const auto& bb = inner ? q.inner : q.outer;
+        if (aa.size() != bb.size())
+            return true;
+        for (const auto& land : aa)
+        {
+            const auto other = std::find_if(bb.begin(), bb.end(), [&](const Land& l) { return l.id == land.id; });
+            if (other == bb.end() || size(land.diameter) != size(other->diameter) ||
+                size(land.length) != size(other->length) ||
+                chamfer(land.frontChamfer) != chamfer(other->frontChamfer) ||
+                chamfer(land.backChamfer) != chamfer(other->backChamfer))
+                return true;
+        }
+    }
+    return false;
+}
+} // namespace
+
+void Window::recordEdit(const Parameters& before, bool liveInput)
+{
+    if (loading || !documentOpen || before == working)
+        return;
+
+    // Live fields publish each valid prefix. Spin boxes already publish whole values.
+    auto* input = liveInput ? qobject_cast<QLineEdit*>(QApplication::focusWidget()) : nullptr;
+    if (input && input == typingIn && !undoHistory.isEmpty())
+    {
+        if (working == undoHistory.last())
+        {
+            undoHistory.removeLast();
+            typingIn.clear();
+        }
+    }
+    else
+    {
+        if (undoHistory.size() >= 100)
+            undoHistory.removeFirst();
+        undoHistory.append(before);
+        typingIn = input;
+    }
+    redoHistory.clear();
+}
+
+void Window::replayEdit(bool redo)
+{
+    auto& from = redo ? redoHistory : undoHistory;
+    auto& to = redo ? undoHistory : redoHistory;
+    if (from.isEmpty() || !documentOpen || !rejectedStep.isEmpty() || interactiveDrag ||
+        !invalidDraft.isEmpty() || documentation->hasDraft())
+        return;
+    for (auto* section : findChildren<ProfileSection*>())
+        if (section->movingEdge())
+            return;
+
+    // One edit may update several surfaces, tools, stock and card bindings together.
+    // Rebuild the derived project from this one snapshot, including both programs.
+    typingIn.clear();
+    to.append(working);
+    working = from.takeLast();
+    modified = true;
+    refresh();
+    schedule();
+}
+
+void Window::createStartPage(QAction* create, QAction* open)
+{
+    startPage = new QWidget(pages);
+    startPage->setObjectName("startPage");
+    auto* layout = new QVBoxLayout(startPage);
+    layout->setAlignment(Qt::AlignCenter);
+    layout->setSpacing(10);
+    auto* createButton = new QPushButton(create->text(), startPage);
+    auto* openButton = new QPushButton("Открыть сохранённую деталь…", startPage);
+    connect(createButton, &QPushButton::clicked, create, &QAction::trigger);
+    connect(openButton, &QPushButton::clicked, open, &QAction::trigger);
+    startPage->setFocusProxy(createButton);
+    layout->addWidget(createButton);
+    layout->addWidget(openButton);
+    startMessage = new QLabel(startPage);
+    startMessage->setTextFormat(Qt::PlainText);
+    startMessage->setWordWrap(true);
+    startMessage->setAlignment(Qt::AlignCenter);
+    startMessage->setMaximumWidth(540);
+    layout->addWidget(startMessage);
+    pages->addWidget(startPage);
+
+    stepDropArea = new QFrame(centralWidget());
+    stepDropArea->setObjectName("stepDropArea");
+    stepDropArea->setAttribute(Qt::WA_TransparentForMouseEvents);
+    stepDropArea->hide();
+    auto* dropLayout = new QVBoxLayout(stepDropArea);
+    dropLayout->setSpacing(6);
+    dropLayout->setAlignment(Qt::AlignCenter);
+    dropTitle = new QLabel(stepDropArea);
+    dropTitle->setObjectName("stepDropTitle");
+    dropTitle->setAlignment(Qt::AlignCenter);
+    dropLayout->addWidget(dropTitle);
+    stepDropFile = new QLabel(stepDropArea);
+    stepDropFile->setObjectName("stepDropFile");
+    stepDropFile->setTextFormat(Qt::PlainText);
+    stepDropFile->setAlignment(Qt::AlignCenter);
+    dropLayout->addWidget(stepDropFile);
+}
+bool Window::hasUnsavedChanges() const
+{
+    return (documentation && documentation->hasDraft()) || (modified && (!invalidDraft.isEmpty() || working != savedBase ||
+                        QFileInfo(windowFilePath()).suffix().compare("pfpart", Qt::CaseInsensitive) != 0));
+}
+void Window::updateDocumentActions()
+{
+    const bool editable = documentOpen && rejectedStep.isEmpty();
+    sidebar->setDocumentState(documentOpen, editable);
+    saveAction->setEnabled(editable && hasUnsavedChanges());
+    saveAsAction->setEnabled(editable);
+    stepExportAction->setEnabled(editable);
+    controller->setVisible(documentOpen);
+    controller->setEnabled(editable);
+    exportButton->setVisible(documentOpen);
+    exportButton->setEnabled(editable);
+}
+void Window::setPartFile(const QString& path)
+{
+    const QFileInfo file(path);
+    setWindowFilePath(path.isEmpty() ? QString() : file.absoluteFilePath());
+    updateDocumentActions();
+    const auto name = path.isEmpty() ? working.s("partName") : file.completeBaseName();
+    setWindowTitle(documentOpen && !name.isEmpty() ? name + " — ParamForge" : "ParamForge");
+}
+void Window::showStartPage(const QString& message)
+{
+    closeCardDimensions();
+    documentOpen = false;
+    undoHistory.clear();
+    redoHistory.clear();
+    typingIn.clear();
+    modified = false;
+    rejectedStep.clear();
+    generationTimer.stop();
+    ++revision;
+    project.reset();
+    invalidDraft.clear();
+    sourceStep.clear();
+    setPartFile({});
+    showErrors({});
+    startMessage->setText(message);
+    startMessage->setVisible(!message.isEmpty());
+    pages->setCurrentWidget(startPage);
+    updateDocumentActions();
+    startPage->setFocus();
+}
+bool Window::openInitialPart(const QString& file)
+{
+    const auto path = file.isEmpty() ? recentParts().value(0) : file;
+    if (path.isEmpty())
+        return false;
+    if (!QFileInfo(path).isFile())
+        showStartPage(QString("Файл «%1» не найден.").arg(QDir::toNativeSeparators(path)));
+    else if (isStepFile(QFileInfo(path)))
+    {
+        startStepImport(path);
+        return true;
+    }
+    else if (openProject(path))
+        return true;
+    else if (rejectedStep.isEmpty())
+        showStartPage(QString("Не удалось открыть «%1».\n%2").arg(QFileInfo(path).fileName(), status->text()));
+    return false;
+}
+void Window::rememberPart(const QString& path)
+{
+    const auto resolved = QFileInfo(path).canonicalFilePath();
+    if (resolved.isEmpty())
+        return;
+    auto paths = recentParts();
+    paths.removeIf([&](const QString& p) { return QFileInfo(p) == QFileInfo(resolved); });
+    paths.prepend(resolved);
+    QSettings().setValue("files/recentParts", paths);
+}
+void Window::installRecentMenu(QMenu* menu)
+{
+    recentMenu = menu->addMenu("Последние детали");
+    recentMenu->setObjectName("recentParts");
+    recentMenu->installEventFilter(this);
+    connect(recentMenu, &QMenu::aboutToShow, this,
+            [this]
+            {
+                recentMenu->clear();
+                const auto paths = recentParts();
+                for (const auto& path : paths.mid(0, 10))
+                {
+                    const QFileInfo file(path);
+                    auto* a = recentMenu->addAction(file.fileName().replace('&', "&&"));
+                    a->setToolTip(path);
+                    connect(a, &QAction::triggered, this, [this, path] { openRecent(path); });
+                }
+                if (!paths.isEmpty())
+                    recentMenu->addSeparator();
+                auto* all = recentMenu->addAction("Все ранее открытые…");
+                all->setEnabled(!paths.isEmpty());
+                connect(all, &QAction::triggered, this, &Window::showAllParts);
+            });
+}
+void Window::openRecent(const QString& path)
+{
+    auto chosen = path;
+    if (!QFileInfo::exists(chosen))
+    {
+        chosen = QFileDialog::getOpenFileName(this, "Указать расположение детали", QFileInfo(path).absolutePath(),
+                                              "Модели и детали (*.pfpart *.json *.step *.stp)");
+        if (chosen.isEmpty())
+            return;
+    }
+    const auto replaced = chosen != path ? path : QString();
+    if (!openChosenFile(chosen, replaced))
+        return;
+    if (!replaced.isEmpty() && !isStepFile(QFileInfo(chosen)))
+    {
+        auto list = recentParts();
+        list.removeAll(path);
+        QSettings().setValue("files/recentParts", list);
+    }
+}
+void Window::showAllParts()
+{
+    QDialog dialog(this);
+    dialog.setWindowTitle("Ранее открытые детали");
+    dialog.resize(560, 380);
+    auto* layout = new QVBoxLayout(&dialog);
+    auto* list = new QListWidget(&dialog);
+    layout->addWidget(list);
+    for (const auto& path : recentParts())
+    {
+        auto* item =
+            new QListWidgetItem(QFileInfo(path).fileName() + "\n" + QDir::toNativeSeparators(path), list);
+        item->setData(Qt::UserRole, path);
+    }
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Open | QDialogButtonBox::Cancel, &dialog);
+    layout->addWidget(buttons);
+    connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    connect(list, &QListWidget::itemDoubleClicked, &dialog, &QDialog::accept);
+    list->setCurrentRow(0);
+    if (dialog.exec() == QDialog::Accepted && list->currentItem())
+        openRecent(list->currentItem()->data(Qt::UserRole).toString());
+}
+bool Window::storeProject(const QString& path)
+{
+    commitFocusedInput();
+    documentation->commitEdit();
+    const auto suffix = QFileInfo(path).suffix().toLower();
+    const bool partFile = suffix == "pfpart";
+    if (!partFile && suffix != "json")
+    {
+        setStatusMessage("Укажите имя файла детали с расширением .pfpart.", true);
+        return false;
+    }
+    if (!invalidDraft.isEmpty())
+    {
+        showErrors(currentErrors());
+        return false;
+    }
+    if (!documentOpen || !rejectedStep.isEmpty() || (!hasProfile(working) && !ensureReady()))
+        return false;
+    try
+    {
+        if (partFile)
+            writePartFile(path, {working, sourceStep});
+        else if (hasProfile(working))
+            saveProfileParameters(working, path);
+        else
+            saveParameters(*project, path);
+        setPartFile(path);
+        savedBase = working;
+        typingIn.clear();
+        modified = false;
+        updateDocumentActions();
+        rememberPart(path);
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        setStatusMessage(QString::fromUtf8(e.what()), true);
+        return false;
+    }
+}
+bool Window::saveProject(const QString& path)
+{
+    return storeProject(path);
+}
+bool Window::openProject(const QString& path)
+{
+    cancelStepImport();
+    const QFileInfo file(path);
+    if (isStepFile(file))
+    {
+        auto result = readStep(path);
+        if (!result.part)
+        {
+            rejectStep(path, result.error, result.preview);
+            return false;
+        }
+        acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
+        return true;
+    }
+    try
+    {
+        auto doc = file.suffix().compare("pfpart", Qt::CaseInsensitive) == 0 ? readPartFile(path)
+                                                                            : PartFile{importParameters(path), {}};
+        setParameters(doc.parameters, false);
+        sourceStep = std::move(doc.sourceStep);
+        savedBase = working;
+        if (hasProfile(working))
+        {
+            profilePart->resetView();
+            profileProcess->resetView();
+            refresh();
+        }
+        setPartFile(path);
+        selectPage(0);
+        rememberPart(path);
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        setStatusMessage(QString::fromUtf8(e.what()), true);
+    }
+    return false;
+}
+void Window::acceptStep(const QString& path, const Parameters& parameters, QByteArray source)
+{
+    sourceStep = std::move(source);
+    setParameters(parameters, true);
+    setPartFile(path);
+    profilePart->resetView();
+    profileProcess->resetView();
+    refresh();
+    savedBase = working;
+    selectPage(0);
+    rememberPart(path);
+}
+void Window::cancelStepImport()
+{
+    stepStop.request_stop();
+    if (stepProgress)
+    {
+        disconnect(stepProgress, nullptr, this, nullptr);
+        stepProgress->hide();
+        stepProgress->deleteLater();
+        stepProgress = nullptr;
+    }
+}
+void Window::startStepImport(const QString& path, const QString& replacedRecent)
+{
+    cancelStepImport();
+    stepStop = std::stop_source();
+    const auto token = stepStop.get_token();
+    stepProgress = new QProgressDialog("Чтение модели " + QFileInfo(path).fileName(), "Отмена", 0, 0, this);
+    stepProgress->setObjectName("stepImportProgress");
+    stepProgress->setWindowTitle("Импорт STEP");
+    stepProgress->setWindowModality(Qt::WindowModal);
+    stepProgress->setMinimumDuration(0);
+    connect(stepProgress, &QProgressDialog::canceled, this, &Window::cancelStepImport);
+    stepProgress->show();
+    auto* task = new QFutureWatcher<StepRead>(this);
+    connect(task, &QFutureWatcher<StepRead>::finished, this, [this, task, path, token, replacedRecent]
+    {
+        task->deleteLater();
+        if (token.stop_requested())
+            return;
+        auto result = task->result();
+        cancelStepImport();
+        if (!result.part)
+        {
+            rejectStep(path, result.error, result.preview);
+            return;
+        }
+        acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
+        if (!replacedRecent.isEmpty())
+        {
+            auto paths = recentParts();
+            paths.removeAll(replacedRecent);
+            QSettings().setValue("files/recentParts", paths);
+        }
+    });
+    task->setFuture(QtConcurrent::run([path, token] { return readStep(path, token); }));
+}
+void Window::rejectStep(const QString& file, const QString& message, const QJsonArray& geometry)
+{
+    closeCardDimensions();
+    rejectedStep = message;
+    ++revision;
+    generationTimer.stop();
+    project.reset();
+    inspection->setPending();
+    if (!rejectedPage)
+    {
+        rejectedPage = new QWidget(pages);
+        auto* layout = new QVBoxLayout(rejectedPage);
+        layout->addStretch();
+        rejectedGeometry = new QLabel(rejectedPage);
+        rejectedGeometry->setAlignment(Qt::AlignCenter);
+        layout->addWidget(rejectedGeometry);
+        rejectedMessage = new QLabel(rejectedPage);
+        rejectedMessage->setWordWrap(true);
+        rejectedMessage->setAlignment(Qt::AlignCenter);
+        layout->addWidget(rejectedMessage);
+        auto* back = new QPushButton("Назад", rejectedPage);
+        layout->addWidget(back, 0, Qt::AlignCenter);
+        layout->addStretch();
+        back->setObjectName("backFromStepError");
+        connect(back, &QPushButton::clicked, this, &Window::dismissStepError);
+        pages->addWidget(rejectedPage);
+    }
+    rejectedGeometry->setPixmap(diagnosticPicture(geometry, devicePixelRatioF()));
+    rejectedGeometry->setVisible(!geometry.isEmpty());
+    rejectedMessage->setText(QFileInfo(file).fileName() + "\n" + message);
+    pages->setCurrentWidget(rejectedPage);
+    updateDocumentActions();
+    setStatusMessage(message, true);
+}
+
+void Window::dismissStepError()
+{
+    if (rejectedStep.isEmpty())
+        return;
+    if (!documentOpen)
+    {
+        showStartPage();
+        return;
+    }
+    rejectedStep.clear();
+    updateDocumentActions();
+    showSection();
+    refresh();
+    schedule();
+}
+
+void Window::openDialog(bool stepOnly)
+{
+    const auto folder = windowFilePath().isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
+                                                   : QFileInfo(windowFilePath()).absolutePath();
+    const QString stepFilter = "Модели STEP (*.step *.stp)";
+    const auto path = QFileDialog::getOpenFileName(this, stepOnly ? "Новая деталь из STEP" : "Открыть деталь", folder,
+                                                   stepOnly ? stepFilter
+                                                            : "Детали ParamForge (*.pfpart *.json);;" + stepFilter +
+                                                                  ";;Модели и детали (*.pfpart *.json *.step *.stp)");
+    openChosenFile(path);
+}
+bool Window::openChosenFile(const QString& path, const QString& replacedRecent)
+{
+    if (path.isEmpty() || !confirmSave())
+        return false;
+    if (isStepFile(QFileInfo(path)))
+    {
+        startStepImport(path, replacedRecent);
+        return true;
+    }
+    if (openProject(path))
+        return true;
+    if (rejectedStep.isEmpty())
+        QMessageBox::information(this, "Файл не открыт", status->text());
+    return false;
+}
+bool Window::handleFileDrop(QEvent* event)
+{
+    const auto type = event->type();
+    if (type == QEvent::DragLeave && stepDropArea->isVisible())
+    {
+        stepDropArea->hide();
+        event->accept();
+        return true;
+    }
+    if (type != QEvent::DragEnter && type != QEvent::DragMove && type != QEvent::Drop)
+        return false;
+    auto* drag = static_cast<QDropEvent*>(event);
+    if (!drag->mimeData()->hasUrls() || drag->source())
+        return false;
+    drag->ignore();
+    if (type == QEvent::DragMove)
+    {
+        if (stepDropArea->isVisible() && drag->possibleActions().testFlag(Qt::CopyAction))
+        {
+            drag->setDropAction(Qt::CopyAction);
+            drag->accept();
+        }
+        return true;
+    }
+    stepDropArea->hide();
+    const auto urls = drag->mimeData()->urls();
+    if (urls.size() != 1 || !urls.first().isLocalFile() || !drag->possibleActions().testFlag(Qt::CopyAction) ||
+        QApplication::activeModalWidget())
+        return true;
+    const QFileInfo file(urls.first().toLocalFile());
+    const bool step = isStepFile(file);
+    if ((!step && file.suffix().compare("pfpart", Qt::CaseInsensitive) != 0) || !file.isFile())
+        return true;
+    drag->setDropAction(Qt::CopyAction);
+    drag->accept();
+    if (type == QEvent::DragEnter)
+    {
+        // Hide the start buttons behind the drop prompt; over a drawing the theme supplies a translucent fill.
+        stepDropArea->setStyleSheet(pages->currentWidget() == startPage
+                                        ? QStringLiteral("QFrame#stepDropArea { background-color: palette(window); }")
+                                        : QString());
+        dropTitle->setText(step ? tr("Отпустите, чтобы создать деталь из STEP") : tr("Отпустите, чтобы открыть деталь"));
+        stepDropFile->setText(stepDropFile->fontMetrics().elidedText(file.fileName(), Qt::ElideMiddle, pages->width() - 32));
+        stepDropArea->show();
+        stepDropArea->raise();
+    }
+    else
+    {
+        // Release Explorer's drag before opening the importer or a modal save prompt.
+        QTimer::singleShot(0, this, [this, path = file.absoluteFilePath()] { openChosenFile(path); });
+    }
+    return true;
+}
+QString Window::choosePartPath(bool variant)
+{
+    auto name = modelFileName(working);
+    if (variant)
+        name += " " + localized(hasProfile(working) ? profileOf(working).total() : working.n("length")) + " мм";
+    const auto currentPath = windowFilePath();
+    const auto folder = modelDirectory(currentPath);
+    if (variant && QFileInfo(QDir(folder).filePath(name + ".pfpart")) == QFileInfo(currentPath))
+        name += " — исполнение";
+    QFileDialog dialog(this, variant ? "Сохранить исполнение" : "Сохранить деталь", folder,
+                       "Деталь ParamForge (*.pfpart)");
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setDefaultSuffix("pfpart");
+    dialog.selectFile(name + ".pfpart");
+    return dialog.exec() == QDialog::Accepted ? dialog.selectedFiles().value(0) : QString();
+}
+void Window::saveDialog(bool saveAs)
+{
+    if (!documentOpen || (!hasUnsavedChanges() && !saveAs) || !rejectedStep.isEmpty())
+        return;
+    const auto currentPath = windowFilePath();
+    const bool variant = saveAs && !currentPath.isEmpty() && differentSizes(working, savedBase);
+    auto path = currentPath;
+    if (saveAs || path.isEmpty() || QFileInfo(path).suffix().compare("pfpart", Qt::CaseInsensitive) != 0)
+        path = choosePartPath(variant);
+    if (!path.isEmpty())
+        saveProject(path);
+}
+void Window::exportStepDialog()
+{
+    if (!documentOpen || !rejectedStep.isEmpty())
+        return;
+    for (auto item = invalidDraft.cbegin(); item != invalidDraft.cend(); ++item)
+    {
+        const auto& key = item.key();
+        const auto& dims = dimensions();
+        if (key.endsWith("/nominal") ||
+            std::any_of(dims.cbegin(), dims.cend(), [&](const Dimension& d) { return d.nominal == key; }))
+        {
+            const auto message = item.value().message;
+            focusErrorField({key, message});
+            setStatusMessage(message, true, {{key, message}});
+            return;
+        }
+    }
+    QFileDialog dialog(this, "Экспорт модели в STEP", modelDirectory(windowFilePath()), "Модель STEP (*.step *.stp)");
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setDefaultSuffix("step");
+    dialog.selectFile(modelFileName(working) + " — модель.step");
+    if (dialog.exec() != QDialog::Accepted)
+        return;
+    try
+    {
+        exportStep(working, dialog.selectedFiles().first());
+        if (errors.isEmpty())
+            setStatusMessage("Модель STEP сохранена");
+        else
+            showErrors(errors);
+    }
+    catch (const StepDimensionError& e)
+    {
+        const auto message = QString::fromUtf8(e.what());
+        focusErrorField({e.field, message});
+        setStatusMessage(message, true, {{e.field, message}});
+    }
+    catch (const std::exception& e)
+    {
+        setStatusMessage(QString::fromUtf8(e.what()), true);
+    }
+}
+} // namespace pf::ui

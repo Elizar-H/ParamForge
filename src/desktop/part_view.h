@@ -1,10 +1,10 @@
 #pragma once
-#include "parameter_row.h"
-#include "dimension_pane.h"
 #include "controls.h"
+#include "dimension_panel.h"
+#include "parameter_row.h"
 #include "part_3d.h"
+#include "section_dimensions.h"
 #include <QMap>
-#include <QScrollArea>
 #include <QStackedWidget>
 #include <QVBoxLayout>
 
@@ -19,7 +19,20 @@ class PartCanvas final : public QWidget
     QRectF dimensionBounds(const QString& key) const;
     QPointF projectPoint(double z, double radius) const;
     void setShowTolerances(bool);
+    void setSelection(const QString& key, const QStringList& surfaces);
     void resetView();
+    void setToolbarSize(QSize controls)
+    {
+        pan.controls = controls;
+        setContentsMargins(0, controls.height(), 0, 0);
+        layoutDirty = true;
+        update();
+    }
+    void fitDimensions()
+    {
+        resetView();
+        pan.fitAll = true;
+    }
     QPointF edgePoint(const QString&, int side = 1) const;
     void setDragAllowed(bool allowed)
     {
@@ -30,6 +43,7 @@ class PartCanvas final : public QWidget
         return dragging && moved;
     }
   Q_SIGNALS:
+    void fitAvailabilityChanged(bool needed);
     void dragStarted();
     void nominalDragged(const QString&, double);
     void editRequested(const QString&);
@@ -44,23 +58,32 @@ class PartCanvas final : public QWidget
     void mouseReleaseEvent(QMouseEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
     void wheelEvent(QWheelEvent*) override;
-    void resizeEvent(QResizeEvent*) override;
 
   private:
     Parameters parameters, baseline;
     QMap<QString, QRectF> hits;
+    QMap<QString, QLineF> dimensionLines;
+    QPointF sheetPoint(double z, double radius) const;
+    QString dimensionAt(QPointF) const;
     QString dragKey, pressedDimension;
-    QPointF down;
+    QString selectedSize, hoveredSize;
+    QStringList highlightedSurfaces;
+    QPointF down, lastDragPos;
+    QSize fittedViewport;
     QVector<std::pair<QString, int>> candidates;
     QVector<std::pair<QString, int>> edgesAt(QPointF) const;
     double constrainedValue(const QString&, double, double) const;
+    void dragTo(QPointF, Qt::KeyboardModifiers);
     int dragSide = 1;
-    void keepView();
-    double scale = 1;
-    double originY = 0;
+    void keepView(bool centerLength = false);
+    double scale = 1, originX = 0, originY = 0;
+    double dragPixelsPerMm = 1, sheetFactor = 1;
+    QVector<PlacedDimension> layoutMarks;
+    SectionPan pan;
+    bool layoutDirty = true, revealSelection = false;
     bool showTolerances = true;
     bool dragging = false, moved = false;
-    bool dragAllowed = true, viewReady = false;
+    bool dragAllowed = true;
 };
 class PartView final : public QWidget
 {
@@ -71,12 +94,22 @@ class PartView final : public QWidget
     void setErrors(const QVector<Error>&);
     void focusField(const QString&);
     void openDimension(const QString&);
-    void closeDimension(bool restoreFocus = true);
-    QVector<ParameterRow*> rows;
+    DimensionPanel* dimensionPanel() const { return sizePanel; }
+    void closeDimension(bool restoreFocus = true)
+    {
+        sizePanel->closeEditor(restoreFocus);
+    }
+    const QVector<ParameterRow*>& rows() const
+    {
+        return sizePanel->rows();
+    }
+    DimensionPane* dimensionPane() const
+    {
+        return sizePanel->editor();
+    }
     PartCanvas* canvas;
     Part3D* model;
     QStackedWidget* views;
-    DimensionPane* dimensionPane = nullptr;
   Q_SIGNALS:
     void dragStarted();
     void numberEdited(const QString&, const QString&);
@@ -84,18 +117,11 @@ class PartView final : public QWidget
     void nominalDragged(const QString&, double);
     void dragFinished();
     void dragCancelled(const pf::Parameters&);
-    void parentRequested();
     void dimensionOpened();
-
-  protected:
-    bool eventFilter(QObject*, QEvent*) override;
-    void hideEvent(QHideEvent*) override;
-    void resizeEvent(QResizeEvent*) override;
 
   private:
     Parameters parameters, validParameters;
-    QVBoxLayout* form;
-    QScrollArea* scroll;
-    QString openedDimension;
+    DimensionPanel* sizePanel;
+    DrawingToolbar* toolbar;
 };
 } // namespace pf::ui

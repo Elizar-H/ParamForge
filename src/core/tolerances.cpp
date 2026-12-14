@@ -1,8 +1,11 @@
 #include "tolerances.h"
 #include "engine.h"
 #include "tooling.h"
+#include "turning_profile.h"
 #include <QRegularExpression>
+#include <algorithm>
 #include <array>
+#include <initializer_list>
 #include <cmath>
 #include <stdexcept>
 
@@ -88,6 +91,8 @@ std::pair<double, double> boreLimits(const Parameters& parameters)
 }
 Parameters resolveStock(Parameters p)
 {
+    if (hasProfile(p))
+        return resolveProfile(p);
     p = resolveTolerances(p);
     bool axialValid = true;
     for (const auto& key : {"length", "lengthLowerDeviation", "lengthUpperDeviation", "trimAllowance", "cutoffWidth",
@@ -99,15 +104,22 @@ Parameters resolveStock(Parameters p)
         p.set("blankLength", c.rawStockLength);
         p.set("blankOverhang", c.stockOverhang);
     }
-    if (!p.b("autoStock"))
+    if (!p.b("autoStockDiameter") && !p.b("autoStockBore"))
         return p;
-    for (const auto& key : {"boreDiameter", "flangeDiameter", "boreLowerDeviation", "boreUpperDeviation",
-                            "flangeLowerDeviation", "flangeUpperDeviation", "finishAllowance", "clearanceX"})
-        if (!std::isfinite(p.n(key)) || std::abs(p.n(key)) > 10000)
-            return p;
-    const auto [minimum, maximum] = boreLimits(p);
-    p.set("stockDiameter", std::ceil(std::max(p.n("flangeDiameter") + 4, minimumStockDiameter(p))));
-    p.set("stockBore", std::max(minimum, std::floor(std::min(p.n("boreDiameter") - 2, maximum))));
+    const auto usable = [&](std::initializer_list<const char*> keys)
+    {
+        return std::all_of(keys.begin(), keys.end(), [&](const char* key)
+        {
+            return std::isfinite(p.n(key)) && std::abs(p.n(key)) <= 10000;
+        });
+    };
+    if (p.b("autoStockDiameter") && usable({"flangeDiameter", "flangeLowerDeviation", "flangeUpperDeviation", "finishAllowance"}))
+        p.set("stockDiameter", std::ceil(std::max(p.n("flangeDiameter") + 4, minimumStockDiameter(p))));
+    if (p.b("autoStockBore") && usable({"boreDiameter", "boreLowerDeviation", "boreUpperDeviation", "finishAllowance", "clearanceX"}))
+    {
+        const auto [minimum, maximum] = boreLimits(p);
+        p.set("stockBore", std::max(minimum, std::floor(std::min(p.n("boreDiameter") - 2, maximum))));
+    }
     return p;
 }
 } // namespace pf

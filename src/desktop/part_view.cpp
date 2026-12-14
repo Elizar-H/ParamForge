@@ -1,19 +1,20 @@
 #include "part_view.h"
-#include <QLabel>
+#include "core/geometry.h"
 #include "core/tolerances.h"
 #include "drawing.h"
-#include "theme.h"
+#include "section_dimensions.h"
 #include "numeric_edit.h"
-#include "core/geometry.h"
+#include "theme.h"
 #include <QApplication>
-#include <QButtonGroup>
 #include <QCheckBox>
+#include <QGridLayout>
+#include <QHelpEvent>
 #include <QKeyEvent>
+#include <QLabel>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
-#include <QResizeEvent>
-#include <QSplitter>
+#include <QToolTip>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -22,18 +23,35 @@ namespace pf::ui
 {
 namespace
 {
-QString caption(const Parameters& p, const QString& key)
+bool axial(const QString& key)
 {
-    auto text = localized(p.n(key));
-    if (key == "flangeDiameter" || key == "bodyDiameter" || key == "boreDiameter" || key == "counterboreDiameter")
-        text.prepend("Ø");
-    return text;
+    return key == "length" || key == "flangeWidth" || key == "counterboreDepth";
+}
+QVector<SectionDimension> sleeveMeasures(const Parameters& p)
+{
+    const double end = -p.n("length"), flangeEnd = -p.n("flangeWidth"), boreEnd = -p.n("counterboreDepth");
+    const double flange = p.n("flangeDiameter") / 2, body = p.n("bodyDiameter") / 2;
+    const double pocket = p.n("counterboreDiameter") / 2, bore = p.n("boreDiameter") / 2;
+    QVector<SectionDimension> measures;
+    const auto add = [&](const QString& key, SectionMeasure kind, QPointF a, QPointF b)
+    {
+        const auto& d = dimension(key);
+        measures.append({key, kind, a, b, p.n(d.nominal), p.n(d.lower), p.n(d.upper)});
+    };
+    add("flangeDiameter", SectionMeasure::OuterDiameter, {0, -flange}, {flangeEnd, -flange});
+    add("bodyDiameter", SectionMeasure::OuterDiameter, {flangeEnd, -body}, {end, -body});
+    add("counterboreDiameter", SectionMeasure::BoreDiameter, {0, pocket}, {boreEnd, pocket});
+    add("boreDiameter", SectionMeasure::BoreDiameter, {boreEnd, bore}, {end, bore});
+    add("flangeWidth", SectionMeasure::OuterLength, {0, flange}, {flangeEnd, flange});
+    add("counterboreDepth", SectionMeasure::BoreLength, {0, -pocket}, {boreEnd, -pocket});
+    add("length", SectionMeasure::TotalLength, {0, -flange}, {end, -body});
+    return measures;
 }
 } // namespace
 PartCanvas::PartCanvas(QWidget* parent) : QWidget(parent)
 {
     setObjectName("partCanvas");
-    setMinimumSize(320, 300);
+    setMinimumHeight(300);
     setFocusPolicy(Qt::StrongFocus);
     setMouseTracking(true);
 }
@@ -41,12 +59,16 @@ void PartCanvas::setParameters(const Parameters& p)
 {
     if (!drawablePart(p))
         return;
-    bool changed = false;
+    bool changed = false, limitsChanged = false;
     for (const auto& d : dimensions())
+    {
         changed |= parameters.n(d.nominal) != p.n(d.nominal);
+        limitsChanged |= parameters.n(d.lower) != p.n(d.lower) || parameters.n(d.upper) != p.n(d.upper);
+    }
     parameters = p;
-    if (changed && viewReady)
-        keepView();
+    if (!dragging && changed && fittedViewport == size())
+        keepView(true);
+    layoutDirty |= limitsChanged || changed;
     update();
 }
 QRectF PartCanvas::dimensionBounds(const QString& key) const
@@ -55,11 +77,32 @@ QRectF PartCanvas::dimensionBounds(const QString& key) const
 }
 QPointF PartCanvas::projectPoint(double z, double radius) const
 {
-    return {width() / 2. + (parameters.n("length") / 2 + z) * scale, originY - radius * scale};
+    return sheetPoint(z, radius) * sheetFactor + pan.offset;
+}
+QPointF PartCanvas::sheetPoint(double z, double radius) const
+{
+    return {originX + z * scale, originY - radius * scale};
 }
 void PartCanvas::setShowTolerances(bool value)
 {
+    if (showTolerances == value)
+        return;
     showTolerances = value;
+    layoutDirty = true;
+    update();
+}
+static QStringList surfacesForSize(const QString& key)
+{
+    if (key == "length") return {"front", "back"};
+    if (key == "flangeWidth") return {"flangeDiameter"};
+    if (key == "counterboreDepth") return {"counterboreDiameter"};
+    return key.isEmpty() ? QStringList{} : QStringList{key};
+}
+void PartCanvas::setSelection(const QString& key, const QStringList& surfaces)
+{
+    revealSelection |= selectedSize != key;
+    selectedSize = key;
+    highlightedSurfaces = surfaces;
     update();
 }
 void PartCanvas::paintEvent(QPaintEvent*)
@@ -67,14 +110,44 @@ void PartCanvas::paintEvent(QPaintEvent*)
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
     p.fillRect(rect(), paper());
+    drawCoordinateAxes(p, size());
     hits.clear();
+    dimensionLines.clear();
     const auto length = parameters.n("length"), diameter = parameters.n("flangeDiameter");
-    if (!viewReady)
-        resetView();
-    else
-        keepView();
-    const auto map = [&](double z, double radius) { return projectPoint(z, radius); };
-    const auto contour = axisContour(parameters);
+    if (!dragging && fittedViewport != size())
+    {
+        pan.fitAll = false;
+        pan.offset = {};
+        keepView(true);
+        revealSelection = true;
+    }
+    if (!dragging && layoutDirty)
+    {
+        const SectionDimensions annotations(sleeveMeasures(parameters), fontMetrics(), showTolerances,
+                                            sleeveOutline(parameters).points, sectionProjectionEdges(parameters));
+        layoutMarks = annotations.place({1, scale, {originX, originY}}, &pan.extent, size());
+        const auto standard = dimensionSheetArea(size(), 1, fontMetrics(), 1, contentsMargins().top());
+        sheetFactor = pan.arrange(standard, dimensionSheetArea(size(), 1, fontMetrics(), 1, contentsMargins().top(), true),
+                                  layoutMarks, size());
+        Q_EMIT fitAvailabilityChanged(pan.available());
+        layoutDirty = false;
+    }
+    if (revealSelection && !dragging)
+    {
+        for (const auto& mark : layoutMarks)
+            if (mark.id == selectedSize)
+                pan.reveal(mark.caption);
+        revealSelection = false;
+    }
+    if (pan.available())
+        p.setClipRect(pan.page);
+    p.translate(pan.offset);
+    p.scale(sheetFactor, sheetFactor);
+    const auto map = [&](double z, double radius) { return sheetPoint(z, radius); };
+    const auto outline = sleeveOutline(parameters);
+    const auto& contour = outline.points;
+    const double pitch = sectionHatchPitch(QSizeF(length * scale, diameter * scale));
+    QPainterPath material;
     for (const int sign : {1, -1})
     {
         QPainterPath path;
@@ -82,133 +155,73 @@ void PartCanvas::paintEvent(QPaintEvent*)
         for (qsizetype i = 1; i < contour.size(); ++i)
             path.lineTo(map(contour[i].x(), contour[i].y() * sign));
         path.closeSubpath();
-        drawHatching(p, path, projectPoint(0, 0), scale);
-        p.setPen(QPen(ink(), 1.7));
-        p.drawPath(path);
+        material.addPath(path);
+        drawHatching(p, path, map(0, 0), pitch);
     }
+    auto marks = layoutMarks;
+    if (dragging && moved)
+    {
+        const SectionDimensions annotations(sleeveMeasures(parameters), fontMetrics(), showTolerances,
+                                            sleeveOutline(parameters).points, sectionProjectionEdges(parameters));
+        marks = annotations.place({1, scale, {originX, originY}}, nullptr, size(), baseline.n("length"));
+    }
+    for (auto& mark : marks)
+    {
+        mark.text.emphasis = dimensionEmphasis(mark.id == selectedSize, mark.id == hoveredSize);
+        hits.insert(mark.id, p.transform().mapRect(mark.caption));
+        dimensionLines.insert(mark.id, p.transform().map(mark.stroke()));
+    }
+    SectionLinework linework;
+    linework.contourWidth = linework.projectionWidth = 1.7;
+    linework.contour = material;
     // A section also shows the circular edges behind its cutting plane.
     // Their projections join the material halves at the two faces and the bore shoulder.
-    p.setPen(QPen(ink(), 1.7));
     for (const auto& edge : sectionProjectionEdges(parameters))
-        p.drawLine(map(edge.x1(), edge.y1()), map(edge.x2(), edge.y2()));
-    drawCenterLine(p, map(-length, 0) - QPointF(18, 0), map(0, 0) + QPointF(22, 0), scale);
-    const auto labelSize = [&](const QString& key)
     {
-        const auto metrics = p.fontMetrics();
-        double deviationWidth = 0;
-        if (showTolerances)
+        linework.projections.moveTo(map(edge.x1(), edge.y1()));
+        linework.projections.lineTo(map(edge.x2(), edge.y2()));
+    }
+    const auto hoverSurfaces = surfacesForSize(hoveredSize);
+    for (qsizetype i = 0; i < contour.size(); ++i)
+    {
+        const auto surface = outline.selectableSurface(i);
+        const bool selected = highlightedSurfaces.contains(outline.surfaces[i]);
+        if (selected || hoverSurfaces.contains(surface))
         {
-            const auto& d = dimension(key);
-            for (const auto& line : toleranceText(parameters.n(d.lower), parameters.n(d.upper)).split('\n'))
-                deviationWidth = std::max(deviationWidth, double(metrics.horizontalAdvance(line)) + 6);
-        }
-        return QSizeF(metrics.horizontalAdvance(caption(parameters, key)) + deviationWidth + 10,
-                      showTolerances ? metrics.height() * 1.65 : metrics.height() + 4);
-    };
-    const auto dimensionLine =
-        [&](const QString& key, QPointF a, QPointF b, QPointF fromA, QPointF fromB, bool vertical)
-    {
-        p.setPen(QPen(muted(), .9));
-        for (const auto& line : {QLineF(fromA, a), QLineF(fromB, b)})
-            if (line.length() > 3)
+            auto& path = selected ? linework.selected : linework.hovered;
+            const auto a = contour[i], b = contour[(i + 1) % contour.size()];
+            for (int sign : {-1, 1})
             {
-                const auto direction = (line.p2() - line.p1()) / line.length();
-                p.drawLine(line.p1() + direction * 2, line.p2() + direction * 3);
+                path.moveTo(map(a.x(), sign * a.y()));
+                path.lineTo(map(b.x(), sign * b.y()));
             }
-        drawDimensionArrow(p, a, b, true, 12);
-        auto mid = (a + b) / 2;
-        const auto text = caption(parameters, key);
-        const auto& d = dimension(key);
-        const auto lo = parameters.n(d.lower), hi = parameters.n(d.upper);
-        p.save();
-        p.setPen(ink());
-        if (vertical)
-        {
-            p.translate(mid);
-            p.rotate(-90);
-            mid = {0, 0};
         }
-        const auto size = labelSize(key);
-        const auto labelWidth = size.width(), labelHeight = size.height();
-        const auto deviationWidth = labelWidth - p.fontMetrics().horizontalAdvance(text) - 10;
-        const auto bounds = QRectF(-labelWidth / 2., -labelHeight - 4, labelWidth, labelHeight).translated(mid);
-        p.fillRect(bounds, paper());
-        p.drawText(bounds.adjusted(5, 0, -deviationWidth - 5, 0), Qt::AlignCenter, text);
-        if (showTolerances)
-            drawDeviation(p, QRectF(bounds.right() - deviationWidth - 3, bounds.top(), deviationWidth, labelHeight), lo,
-                          hi, ink());
-        p.restore();
-        const auto screenBounds =
-            vertical ? QRectF((a + b) / 2 - QPointF(labelHeight + 4, labelWidth / 2.), QSizeF(labelHeight, labelWidth))
-                     : bounds;
-        hits[key] = screenBounds;
-    };
-    const auto maxR = diameter / 2, bodyR = parameters.n("bodyDiameter") / 2, boreR = parameters.n("boreDiameter") / 2,
-               cbR = parameters.n("counterboreDiameter") / 2;
-    const auto back = map(-length, 0).x(), front = map(0, 0).x(), top = map(0, maxR).y(), bottom = map(0, -maxR).y();
-    const auto widthX = map(-parameters.n("flangeWidth"), 0).x(),
-               depthX = map(-parameters.n("counterboreDepth"), 0).x();
-    dimensionLine("length", {back, bottom + 42}, {front, bottom + 42}, map(-length, -bodyR), map(0, -maxR), false);
-    const bool flangeWidthIsInner = parameters.n("flangeWidth") <= parameters.n("counterboreDepth");
-    const auto widthY = top - (flangeWidthIsInner ? 25 : 61);
-    const auto depthY = top - (flangeWidthIsInner ? 61 : 25);
-    dimensionLine("flangeWidth", {widthX, widthY}, {front, widthY}, map(-parameters.n("flangeWidth"), maxR),
-                  map(0, maxR), false);
-    dimensionLine("counterboreDepth", {depthX, depthY}, {front, depthY},
-                  map(-parameters.n("counterboreDepth"), flangeWidthIsInner ? bodyR : maxR), map(0, maxR), false);
-    const auto insideDiameterFits = [&](const QString& key, double x, double start, double end, double radius)
-    {
-        const auto size = labelSize(key);
-        const QRectF mask(x - size.height() - 4, map(0, 0).y() - size.width() / 2, size.height(), size.width());
-        const QRectF opening(QPointF(start, map(0, radius).y()), QPointF(end, map(0, -radius).y()));
-        return opening.adjusted(5, 5, -5, -5).contains(mask);
-    };
-    const auto innerBoreX = back + (depthX - back) * .42, innerCounterboreX = (depthX + front) / 2;
-    const bool boreOutside = !insideDiameterFits("boreDiameter", innerBoreX, back, depthX, boreR);
-    const bool counterboreOutside = !insideDiameterFits("counterboreDiameter", innerCounterboreX, depthX, front, cbR);
-    const auto flangeLineX = front + (counterboreOutside ? 80 : 48);
-    const auto bodyLineX = back - (boreOutside ? 78 : 40);
-    dimensionLine("flangeDiameter", {flangeLineX, top}, {flangeLineX, bottom}, map(0, maxR), map(0, -maxR), true);
-    dimensionLine("bodyDiameter", {bodyLineX, map(-length, bodyR).y()}, {bodyLineX, map(-length, -bodyR).y()},
-                  map(-length, bodyR), map(-length, -bodyR), true);
-    const auto xBore = boreOutside ? back - 34 : innerBoreX;
-    const auto xCb = counterboreOutside ? front + 36 : innerCounterboreX;
-    dimensionLine("boreDiameter", {xBore, map(0, boreR).y()}, {xBore, map(0, -boreR).y()},
-                  map(boreOutside ? -length : (xBore - front) / scale, boreR),
-                  map(boreOutside ? -length : (xBore - front) / scale, -boreR), true);
-    dimensionLine("counterboreDiameter", {xCb, map(0, cbR).y()}, {xCb, map(0, -cbR).y()},
-                  map(counterboreOutside ? 0 : (xCb - front) / scale, cbR),
-                  map(counterboreOutside ? 0 : (xCb - front) / scale, -cbR), true);
+    }
+    paintSectionDimensions(p, marks, material, linework, {map(-length, 0) - QPointF(18, 0), map(0, 0) + QPointF(22, 0)}, scale);
     drawWorkOrigin(p, map(0, 0));
-    drawCoordinateAxes(p, QPointF(28, height() - 24.));
 }
 void PartCanvas::resetView()
 {
-    constexpr double horizontalMargin = 119;
-    const double verticalMargin = 61 + QFontMetrics(font()).height() * 1.65 + 12;
-    const auto length = parameters.n("length"), diameter = parameters.n("flangeDiameter");
-    scale = std::max(.1, std::min((width() - 2 * horizontalMargin) / std::max(length, 1.),
-                                  (height() - 2 * verticalMargin) / std::max(diameter, 1.)));
-    originY = verticalMargin + diameter * scale / 2;
-    viewReady = true;
+    pan.fitAll = false;
+    fittedViewport = {};
+    pan.offset = {};
+    keepView(true);
     update();
 }
-void PartCanvas::keepView()
+void PartCanvas::keepView(bool centerLength)
 {
-    const auto length = parameters.n("length"), radius = parameters.n("flangeDiameter") / 2;
-    const auto y = originY;
-    if (!dragging)
-    {
-        const double margin = 61 + QFontMetrics(font()).height() * 1.65 + 12;
-        const auto availableRadius = std::max(1., std::min(y - margin, height() - margin - y));
-        scale = std::max(.1, std::min({scale, (width() - 238.) / length, availableRadius / radius}));
-    }
-}
-void PartCanvas::resizeEvent(QResizeEvent* e)
-{
-    QWidget::resizeEvent(e);
-    if (!dragging)
-        viewReady = false;
+    const auto available = dimensionSheetArea(size(), 1, fontMetrics(), 1, contentsMargins().top());
+    pan.page = available;
+    layoutDirty = true;
+    const SectionDimensions annotations(sleeveMeasures(parameters), fontMetrics(), showTolerances, sleeveOutline(parameters).points, sectionProjectionEdges(parameters));
+    if (!centerLength && annotations.fits({1, scale, {originX, originY}}, available))
+        return;
+    const auto limit = fittedViewport == size() ? scale : std::numeric_limits<double>::infinity();
+    const auto frame = annotations.fit(available, limit, true);
+    scale = frame.scale;
+    originX = frame.origin.x();
+    originY = frame.origin.y();
+    fittedViewport = size();
 }
 QPointF PartCanvas::edgePoint(const QString& key, int side) const
 {
@@ -231,6 +244,8 @@ QPointF PartCanvas::edgePoint(const QString& key, int side) const
 }
 QVector<std::pair<QString, int>> PartCanvas::edgesAt(QPointF pos) const
 {
+    if (pan.available() && !pan.page.contains(pos))
+        return {};
     QVector<std::pair<QString, int>> result;
     QVector<std::pair<double, std::pair<QString, int>>> nearest;
     const auto contour = axisContour(parameters);
@@ -253,13 +268,6 @@ QVector<std::pair<QString, int>> PartCanvas::edgesAt(QPointF pos) const
         result.append(edge.second);
     return result;
 }
-namespace
-{
-bool axial(const QString& key)
-{
-    return key == "length" || key == "flangeWidth" || key == "counterboreDepth";
-}
-} // namespace
 double PartCanvas::constrainedValue(const QString& key, double requested, double step) const
 {
     const auto& f = field(key);
@@ -293,30 +301,50 @@ double PartCanvas::constrainedValue(const QString& key, double requested, double
     }
     return roundTo(start + direction * low * step);
 }
+QString PartCanvas::dimensionAt(QPointF point) const
+{
+    if (pan.available() && !pan.page.contains(point))
+        return {};
+    for (auto it = hits.cbegin(); it != hits.cend(); ++it)
+        if (it.value().contains(point))
+            return it.key();
+    for (auto it = dimensionLines.cbegin(); it != dimensionLines.cend(); ++it)
+    {
+        const auto line = it.value();
+        const auto d = line.p2() - line.p1();
+        const double t =
+            std::clamp(QPointF::dotProduct(point - line.p1(), d) / std::max(.001, QPointF::dotProduct(d, d)), 0., 1.);
+        if (QLineF(point, line.p1() + t * d).length() <= 5)
+            return it.key();
+    }
+    return {};
+}
 void PartCanvas::mousePressEvent(QMouseEvent* e)
 {
+    if (e->button() == Qt::MiddleButton && pan.available() && !dragging)
+    {
+        pan.held = true;
+        pan.heldAt = e->position();
+        setCursor(Qt::ClosedHandCursor);
+        return;
+    }
     if (e->button() != Qt::LeftButton)
         return;
-    down = e->position();
+    lastDragPos = down = e->position();
     moved = false;
     dragKey.clear();
     pressedDimension.clear();
     candidates.clear();
-    if (e->button() == Qt::LeftButton)
-    {
-        for (auto i = hits.begin(); i != hits.end(); ++i)
-            if (i.value().contains(down))
-            {
-                pressedDimension = i.key();
-                return;
-            }
-        if (dragAllowed)
-            candidates = edgesAt(down);
-    }
-    dragging = !candidates.isEmpty();
-    if (!dragging)
+    if (dragAllowed)
+        candidates = edgesAt(down);
+    pressedDimension = dimensionAt(down);
+    if (!pressedDimension.isEmpty() && (candidates.isEmpty() || hits.value(pressedDimension).contains(down)))
         return;
+    if (candidates.isEmpty())
+        return;
+    dragging = true;
     baseline = parameters;
+    dragPixelsPerMm = scale * sheetFactor;
     dragKey = candidates.first().first;
     dragSide = candidates.first().second;
     setFocus();
@@ -324,7 +352,15 @@ void PartCanvas::mousePressEvent(QMouseEvent* e)
 }
 void PartCanvas::mouseMoveEvent(QMouseEvent* e)
 {
-    if (!pressedDimension.isEmpty())
+    if (pan.held)
+    {
+        pan.offset += e->position() - pan.heldAt;
+        pan.heldAt = e->position();
+        pan.constrain();
+        update();
+        return;
+    }
+    if (!dragging && !pressedDimension.isEmpty())
     {
         if ((e->position() - down).manhattanLength() >= QApplication::startDragDistance())
             pressedDimension.clear();
@@ -333,16 +369,27 @@ void PartCanvas::mouseMoveEvent(QMouseEvent* e)
     if (!dragging)
     {
         const auto edges = dragAllowed ? edgesAt(e->position()) : QVector<std::pair<QString, int>>{};
-        bool label = false;
-        for (const auto& hit : hits)
-            label |= hit.contains(e->position());
-        setCursor(label                        ? Qt::IBeamCursor
-                  : edges.isEmpty()            ? Qt::ArrowCursor
-                  : axial(edges.first().first) ? Qt::SizeHorCursor
-                                               : Qt::SizeVerCursor);
+        const auto dimension = dimensionAt(e->position());
+        if (dimension != hoveredSize)
+        {
+            hoveredSize = dimension;
+            update();
+        }
+        const bool onLabel = !dimension.isEmpty() && hits.value(dimension).contains(e->position());
+        if (!edges.isEmpty() && !onLabel)
+            setCursor(axial(edges.first().first) ? Qt::SizeHorCursor : Qt::SizeVerCursor);
+        else
+            setCursor(!dimension.isEmpty() ? Qt::PointingHandCursor : pan.available() ? Qt::OpenHandCursor : Qt::ArrowCursor);
         return;
     }
-    const auto delta = e->position() - down;
+    dragTo(e->position(), e->modifiers());
+}
+void PartCanvas::dragTo(QPointF point, Qt::KeyboardModifiers modifiers)
+{
+    if (lastDragPos == point)
+        return;
+    lastDragPos = point;
+    const auto delta = point - down;
     if (!moved)
     {
         if (std::hypot(delta.x(), delta.y()) < 3)
@@ -355,13 +402,14 @@ void PartCanvas::mouseMoveEvent(QMouseEvent* e)
                 break;
             }
         moved = true;
+        pressedDimension.clear();
         Q_EMIT dragStarted();
     }
     setCursor(axial(dragKey) ? Qt::SizeHorCursor : Qt::SizeVerCursor);
-    const auto change =
-        axial(dragKey) ? -delta.x() / scale * (dragKey == "length" ? 2 : 1) : -2 * dragSide * delta.y() / scale;
-    const auto step = e->modifiers().testFlag(Qt::ControlModifier) ? .01
-                      : e->modifiers().testFlag(Qt::ShiftModifier) ? .1
+    const auto change = axial(dragKey) ? -delta.x() / dragPixelsPerMm
+                                       : -2 * dragSide * delta.y() / dragPixelsPerMm;
+    const auto step = modifiers.testFlag(Qt::ControlModifier) ? .01
+                      : modifiers.testFlag(Qt::ShiftModifier) ? .1
                                                                    : 1.;
     const auto value = constrainedValue(dragKey, baseline.n(dragKey) + std::round(change / step) * step, step);
     if (value != parameters.n(dragKey))
@@ -369,27 +417,43 @@ void PartCanvas::mouseMoveEvent(QMouseEvent* e)
 }
 void PartCanvas::mouseReleaseEvent(QMouseEvent* e)
 {
+    if (e->button() == Qt::MiddleButton && pan.held)
+    {
+        pan.held = false;
+        unsetCursor();
+        return;
+    }
     if (e->button() != Qt::LeftButton)
         return;
+    if (dragging)
+        dragTo(e->position(), e->modifiers());
     const auto dimension = pressedDimension;
     pressedDimension.clear();
     if (!dimension.isEmpty())
     {
-        if (hits.value(dimension).contains(e->position()) &&
+        if (dragging)
+        {
+            dragging = false;
+            releaseMouse();
+            unsetCursor();
+        }
+        if (dimensionAt(e->position()) == dimension &&
             (e->position() - down).manhattanLength() < QApplication::startDragDistance())
             Q_EMIT editRequested(dimension);
         return;
     }
-    const bool changed = dragging && moved;
     if (!dragging)
         return;
+    const bool changed = moved;
     dragging = false;
     releaseMouse();
     unsetCursor();
     if (changed)
+    {
         keepView();
-    if (changed)
+        update();
         Q_EMIT dragFinished();
+    }
 }
 void PartCanvas::keyPressEvent(QKeyEvent* e)
 {
@@ -399,21 +463,46 @@ void PartCanvas::keyPressEvent(QKeyEvent* e)
         dragging = false;
         releaseMouse();
         parameters = baseline;
-        keepView();
+        pressedDimension.clear();
+        unsetCursor();
         if (changed)
             Q_EMIT dragCancelled(baseline);
         update();
         return;
     }
     if (e->key() == Qt::Key_Escape)
+    {
         pressedDimension.clear();
+        if (pan.fitAll)
+        {
+            resetView();
+            return;
+        }
+    }
     QWidget::keyPressEvent(e);
 }
 bool PartCanvas::event(QEvent* event)
 {
+    if (pan.available() && event->type() == QEvent::ToolTip)
+    {
+        QToolTip::showText(static_cast<QHelpEvent*>(event)->globalPos(),
+                           tr("Сдвиг средней кнопкой мыши"), this);
+        return true;
+    }
+    if (event->type() == QEvent::FontChange || event->type() == QEvent::DevicePixelRatioChange ||
+        event->type() == QEvent::ContentsRectChange)
+        fittedViewport = {};
+    if (event->type() == QEvent::Leave || event->type() == QEvent::Hide || event->type() == QEvent::WindowDeactivate)
+    {
+        hoveredSize.clear();
+        update();
+    }
     if (event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
         event->type() == QEvent::Hide)
+    {
+        pan.held = false;
         pressedDimension.clear();
+    }
     if ((event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
          event->type() == QEvent::Hide) &&
         dragging)
@@ -423,9 +512,11 @@ bool PartCanvas::event(QEvent* event)
         releaseMouse();
         unsetCursor();
         if (changed)
+        {
             keepView();
-        if (changed)
+            update();
             Q_EMIT dragFinished();
+        }
     }
     return QWidget::event(event);
 }
@@ -436,167 +527,71 @@ void PartCanvas::wheelEvent(QWheelEvent* e)
 PartView::PartView(QWidget* parent) : QWidget(parent)
 {
     auto layout = new QHBoxLayout(this);
+    layout->setSpacing(0);
     layout->setContentsMargins(0, 0, 0, 0);
-    auto sidebar = new QWidget(this);
-    sidebar->setFixedWidth(336);
-    auto sidebarLayout = new QVBoxLayout(sidebar);
-    sidebarLayout->setContentsMargins(12, 10, 0, 12);
-    sidebarLayout->setSpacing(6);
-    layout->addWidget(sidebar);
-    auto headingsWidget = new QWidget(sidebar);
-    headingsWidget->setFixedHeight(36);
-    sidebarLayout->addWidget(headingsWidget);
-    auto panel = new QWidget(sidebar);
-    panel->setObjectName("partParameters");
-    auto panelLayout = new QVBoxLayout(panel);
-    panelLayout->setContentsMargins(0, 0, 0, 0);
-    panelLayout->setSpacing(0);
-    sidebarLayout->addWidget(panel, 1);
-    scroll = new QScrollArea(panel);
-    scroll->setWidgetResizable(true);
-    auto formWidget = new QWidget(scroll);
-    form = new QVBoxLayout(formWidget);
-    form->setContentsMargins(0, 0, 0, 0);
-    form->setSpacing(2);
-    scroll->setWidget(formWidget);
-    panelLayout->addWidget(scroll, 1);
-    auto collapsedSpace = new QWidget(panel);
-    collapsedSpace->hide();
-    panelLayout->addWidget(collapsedSpace, 1);
-    auto collapse = new QToolButton(sidebar);
-    collapse->setObjectName("collapseParameters");
-    collapse->setArrowType(Qt::LeftArrow);
-    collapse->setToolTip("Свернуть параметры");
-    collapse->setFixedSize(28, 24);
-    panelLayout->addWidget(collapse, 0, Qt::AlignRight);
-    connect(collapse, &QToolButton::clicked, this,
-            [this, sidebar, collapse, headingsWidget, collapsedSpace]
-            {
-                const bool show = scroll->isHidden();
-                closeDimension(false);
-                scroll->setVisible(show);
-                collapsedSpace->setVisible(!show);
-                sidebar->setFixedWidth(show ? 336 : 40);
-                for (auto label : headingsWidget->findChildren<QLabel*>())
-                    label->setVisible(show);
-                collapse->setArrowType(show ? Qt::LeftArrow : Qt::RightArrow);
-                collapse->setToolTip(show ? "Свернуть параметры" : "Показать параметры");
-            });
-    auto headings = new QHBoxLayout(headingsWidget);
-    headings->setContentsMargins(6, 0, 6, 2);
-    headings->addWidget(new QLabel("Параметр", headingsWidget), 1);
-    auto valueHeader = new QLabel("Размер", headingsWidget);
-    valueHeader->setFixedWidth(128);
-    valueHeader->setAlignment(Qt::AlignCenter);
-    headings->addWidget(valueHeader);
+    sizePanel = new DimensionPanel(this);
     for (const auto& d : dimensions())
-    {
-        auto item = new ParameterRow(field(d.nominal), true, formWidget);
-        rows.append(item);
-        form->addWidget(item);
-        connect(item, &ParameterRow::edited, this, &PartView::numberEdited);
-        connect(item, &ParameterRow::parentRequested, this, &PartView::parentRequested);
-        connect(item, &ParameterRow::dimensionRequested, this, &PartView::openDimension);
-        connect(item, &ParameterRow::replaceRequested, this,
-                [this](const QString& key, const QString& text)
-                {
-                    openDimension(key);
-                    if (dimensionPane)
-                    {
-                        QKeyEvent event(QEvent::KeyPress, 0, Qt::NoModifier, text);
-                        QApplication::sendEvent(dimensionPane->nominal, &event);
-                    }
-                });
-        connect(item, &ParameterRow::navigate, this,
-                [this, item](int delta)
-                {
-                    const auto index = (rows.indexOf(item) + delta + rows.size()) % rows.size();
-                    rows[index]->setFocus();
-                });
-    }
-    form->addStretch();
+        sizePanel->addRow(field(d.nominal));
+    connect(sizePanel, &DimensionPanel::editRequested, this, &PartView::openDimension);
+    connect(sizePanel, &DimensionPanel::numberEdited, this, &PartView::numberEdited);
+    connect(sizePanel, &DimensionPanel::designationEdited, this, &PartView::designationEdited);
+    connect(sizePanel, &DimensionPanel::editorOpened, this, &PartView::dimensionOpened);
     auto preview = new QWidget(this);
-    auto previewLayout = new QVBoxLayout(preview);
-    previewLayout->setContentsMargins(12, 10, 12, 12);
-    previewLayout->setSpacing(6);
-    auto toolbarWidget = new QWidget(preview);
-    toolbarWidget->setFixedHeight(36);
-    auto toolbar = new QHBoxLayout(toolbarWidget);
-    toolbar->setContentsMargins(0, 0, 0, 0);
-    auto section = new QCheckBox("Разрез", this);
-    section->setObjectName("modelSection");
-    section->setVisible(false);
-    toolbar->addStretch();
-    auto tolerances = new QCheckBox("Допуски", this);
-    tolerances->setObjectName("drawingTolerances");
-    tolerances->setChecked(true);
-    auto options = new QStackedWidget(toolbarWidget);
-    options->addWidget(tolerances);
-    options->addWidget(section);
-    options->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Preferred);
-    toolbar->addWidget(options);
-    auto group = new QButtonGroup(this);
-    for (int i = 0; i < 2; ++i)
-    {
-        auto b = new QToolButton(this);
-        b->setText(i == 0 ? "2D" : "3D");
-        b->setCheckable(true);
-        b->setChecked(i == 0);
-        b->setObjectName(i == 0 ? "view2D" : "view3D");
-        group->addButton(b, i);
-        toolbar->addWidget(b);
-    }
-    previewLayout->addWidget(toolbarWidget);
+    auto previewLayout = new QGridLayout(preview);
+    previewLayout->setContentsMargins(0, 0, 0, 0);
     views = new QStackedWidget(preview);
     canvas = new PartCanvas(views);
-    connect(tolerances, &QCheckBox::toggled, canvas, &PartCanvas::setShowTolerances);
+    layout->insertWidget(0, sizePanel);
     model = new Part3D(views);
+    connect(sizePanel, &DimensionPanel::activeDimensionChanged, this, [this](const QString& key)
+    {
+        const auto surfaces = surfacesForSize(key);
+        canvas->setSelection(key, surfaces);
+        model->setHighlightedSurfaces(surfaces);
+    });
     views->addWidget(canvas);
     views->addWidget(model);
-    previewLayout->addWidget(views, 1);
-    connect(group, &QButtonGroup::idClicked, this,
-            [this, section](int i)
-            {
-                views->setCurrentIndex(i);
-                section->setVisible(i == 1);
-            });
+    previewLayout->addWidget(views, 0, 0);
+    toolbar = new DrawingToolbar({}, canvas, model, preview);
+    connect(toolbar, &DrawingToolbar::modeChanged, views, &QStackedWidget::setCurrentIndex);
+    connect(toolbar, &DrawingToolbar::tolerancesChanged, canvas, &PartCanvas::setShowTolerances);
+    connect(views, &QStackedWidget::currentChanged, toolbar, &DrawingToolbar::selectMode);
     connect(views, &QStackedWidget::currentChanged, this,
-            [this, group, section, tolerances, options](int i)
+            [this](int i)
             {
-                options->setCurrentIndex(i);
-                if (group->button(i))
-                    group->button(i)->setChecked(true);
-                section->setVisible(i == 1);
-                tolerances->setVisible(i == 0);
-                if (i == 1)
+                if (i)
                     model->setParameters(validParameters);
             });
-    connect(section, &QCheckBox::toggled, model, &Part3D::setSection);
     connect(canvas, &PartCanvas::nominalDragged, this, &PartView::nominalDragged);
     connect(canvas, &PartCanvas::editRequested, this, &PartView::focusField);
     connect(canvas, &PartCanvas::dragStarted, this, &PartView::dragStarted);
     connect(canvas, &PartCanvas::dragFinished, this, &PartView::dragFinished);
     connect(canvas, &PartCanvas::dragCancelled, this, &PartView::dragCancelled);
     layout->addWidget(preview, 1);
-    qApp->installEventFilter(this);
     setParameters(parameters);
 }
 void PartView::setParameters(const Parameters& p)
 {
     parameters = p;
-    for (auto row : rows)
+    for (auto row : rows())
+    {
         row->setParameters(p);
+        row->setCaption(sleeveDimensionLabel(p, row->key).section(' ', 0, -2));
+    }
     if (drawablePart(p))
         validParameters = p;
+    const auto& dims = dimensions();
+    toolbar->setDimensionOptions(std::any_of(dims.cbegin(), dims.cend(), [&](const Dimension& dim)
+        { return validParameters.n(dim.lower) || validParameters.n(dim.upper); }));
     canvas->setParameters(validParameters);
     if (views->currentIndex() == 1 && !canvas->isDragging())
         model->setParameters(validParameters);
-    if (dimensionPane)
-        dimensionPane->setParameters(p);
+    if (auto* pane = dimensionPane())
+        pane->setParameters(p);
 }
 void PartView::setErrors(const QVector<Error>& errors)
 {
-    for (auto row : rows)
+    for (auto row : rows())
     {
         bool bad = false;
         const auto& d = dimension(row->key);
@@ -608,106 +603,22 @@ void PartView::setErrors(const QVector<Error>& errors)
 }
 void PartView::focusField(const QString& key)
 {
-    for (auto row : rows)
+    for (auto* row : rows())
     {
-        const auto& descriptor = dimension(row->key);
-        if (key == descriptor.nominal || key == descriptor.lower || key == descriptor.upper)
-        {
-            scroll->ensureWidgetVisible(row);
-            if (!dimensionPane || openedDimension != row->key)
-                openDimension(row->key);
-            (key == descriptor.lower   ? dimensionPane->lower
-             : key == descriptor.upper ? dimensionPane->upper
-                                       : dimensionPane->nominal)
-                ->setFocus();
-            return;
-        }
+        const auto& d = dimension(row->key);
+        if (key != d.nominal && key != d.lower && key != d.upper)
+            continue;
+        openDimension(row->key);
+        if (auto* pane = dimensionPane())
+            pane->focusField(key == d.lower ? pane->lower : key == d.upper ? pane->upper : pane->nominal);
+        return;
     }
 }
 void PartView::openDimension(const QString& key)
 {
-    if (scroll->isHidden())
-    {
-        findChild<QToolButton*>("collapseParameters")->click();
-        layout()->activate();
-    }
-    if (dimensionPane && openedDimension == key)
-    {
-        closeDimension();
+    auto* item = sizePanel->row(key);
+    if (!item)
         return;
-    }
-    closeDimension(false);
-    const auto iterator = std::find_if(rows.begin(), rows.end(), [&](auto row) { return row->key == key; });
-    if (iterator == rows.end())
-        return;
-    openedDimension = key;
-    dimensionPane = new DimensionPane(dimension(key), parameters, this);
-    dimensionPane->adjustSize();
-    dimensionPane->setFixedSize(dimensionPane->sizeHint());
-    auto anchor = (*iterator)->mapTo(this, QPoint((*iterator)->width(), 0));
-    anchor.setX(std::min(anchor.x() + 8, width() - dimensionPane->width() - 8));
-    anchor.setY(std::clamp(anchor.y(), 8, std::max(8, height() - dimensionPane->height() - 8)));
-    dimensionPane->move(anchor);
-    connect(dimensionPane, &DimensionPane::designationEdited, this, &PartView::designationEdited);
-    connect(dimensionPane, &DimensionPane::numberEdited, this, &PartView::numberEdited);
-    connect(dimensionPane, &DimensionPane::closeRequested, this, [this] { closeDimension(); });
-    dimensionPane->show();
-    dimensionPane->raise();
-    Q_EMIT dimensionOpened();
-    dimensionPane->nominal->setFocus();
-}
-void PartView::closeDimension(bool restoreFocus)
-{
-    if (!dimensionPane)
-        return;
-    auto old = dimensionPane;
-    dimensionPane = nullptr;
-    old->hide();
-    old->deleteLater();
-    if (restoreFocus)
-        for (auto row : rows)
-            if (row->key == openedDimension)
-                row->setFocus();
-}
-bool PartView::eventFilter(QObject* object, QEvent* event)
-{
-    if (event->type() == QEvent::MouseButtonPress &&
-        static_cast<QMouseEvent*>(event)->button() == Qt::LeftButton && scroll->isVisible() &&
-        (object == scroll->widget() || object == scroll->viewport() || object == scroll ||
-         object == scroll->parentWidget()))
-    {
-        closeDimension(false);
-        rows.first()->setFocus(Qt::MouseFocusReason);
-        return true;
-    }
-    if (dimensionPane && event->type() == QEvent::MouseButtonPress)
-    {
-        auto target = qobject_cast<QWidget*>(object);
-        bool owned = false;
-        for (auto owner = object; owner; owner = owner->parent())
-            owned |= owner == dimensionPane;
-        if (target && !owned)
-        {
-            bool sameToggle = false;
-            for (auto row : rows)
-                if (row->key == openedDimension && (target == row->dimensionValue || target == row))
-                    sameToggle = true;
-            if (!sameToggle)
-                closeDimension(false);
-        }
-    }
-    if (dimensionPane && event->type() == QEvent::ApplicationDeactivate)
-        closeDimension(false);
-    return QWidget::eventFilter(object, event);
-}
-void PartView::resizeEvent(QResizeEvent* event)
-{
-    closeDimension(false);
-    QWidget::resizeEvent(event);
-}
-void PartView::hideEvent(QHideEvent* event)
-{
-    closeDimension(false);
-    QWidget::hideEvent(event);
+    sizePanel->showEditor(item, dimension(key), parameters);
 }
 } // namespace pf::ui

@@ -11,19 +11,17 @@ class NumericEdit final : public QLineEdit
   public:
     explicit NumericEdit(QWidget* parent = nullptr);
     void prepareReplacement();
+    void setCommittedText(const QString& text) { original = text; }
     bool replacementArmed() const
     {
         return hasFocus() && replaceOnType;
     }
-    bool navigationMode() const
-    {
-        return keyboardNavigation;
-    }
     bool revertOnEscape = true;
+    bool selectOnFocus = false;
+    bool wrapReadout = false;
   Q_SIGNALS:
-    void navigate(int direction);
-    void horizontalNavigate(int direction);
     void leaveEditor();
+    void editingCancelled();
 
   protected:
     void focusInEvent(QFocusEvent*) override;
@@ -40,7 +38,6 @@ class NumericEdit final : public QLineEdit
   private:
     QString original;
     bool freshFocus = true, replaceOnType = false, firstPress = false, pressed = false;
-    bool keyboardNavigation = true;
     QPoint mouseDown;
     int dragAnchor = 0;
     QRect textBounds() const;

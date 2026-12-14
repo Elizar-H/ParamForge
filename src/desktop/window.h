@@ -7,11 +7,18 @@
 #include <QLabel>
 #include <QMainWindow>
 #include <QPushButton>
+#include <QPointer>
 #include <QTableWidget>
 #include <QTimer>
+#include <stop_token>
+
+class QProgressDialog;
 
 namespace pf::ui
 {
+class ProfileView;
+class DocumentationView;
+class NavigationSidebar;
 class Window final : public QMainWindow
 {
     Q_OBJECT
@@ -28,7 +35,8 @@ class Window final : public QMainWindow
     }
     bool isReady() const
     {
-        return project.has_value() && invalidDraft.isEmpty() && project->parameters == working;
+        return documentOpen && rejectedStep.isEmpty() && project.has_value() &&
+               invalidDraft.isEmpty() && project->parameters == working;
     }
     void setParameters(const Parameters&, bool modified = true);
     void editValue(const QString&, const QString&);
@@ -36,6 +44,9 @@ class Window final : public QMainWindow
     void setController(const QString&);
     bool saveProject(const QString&);
     bool openProject(const QString&);
+    bool openInitialPart(const QString& file = {});
+    void selectMachiningSection(int);
+    void selectDocumentationSection(int);
     bool exportTo(const QString&);
     void showExportResult();
     PartView* part;
@@ -46,12 +57,21 @@ class Window final : public QMainWindow
     QVector<QToolButton*> pageButtons;
 
   protected:
+    void showEvent(QShowEvent*) override;
     void closeEvent(QCloseEvent*) override;
+    void keyPressEvent(QKeyEvent*) override;
     void resizeEvent(QResizeEvent*) override;
     bool eventFilter(QObject*, QEvent*) override;
 
   private:
+    void updateMinimumSize(QScreen*);
+    bool initialPositionSet = false;
     Parameters working;
+    QList<Parameters> undoHistory, redoHistory;
+    Parameters dragStart;
+    QPointer<QWidget> typingIn;
+    void recordEdit(const Parameters& before, bool liveInput = false);
+    void replayEdit(bool redo);
     std::optional<Project> project;
     struct InvalidDraft
     {
@@ -60,6 +80,60 @@ class Window final : public QMainWindow
     QMap<QString, InvalidDraft> invalidDraft;
     QVector<Error> errors;
     QStackedWidget* pages;
+    QWidget* startPage = nullptr;
+    QLabel* startMessage = nullptr;
+    QFrame* stepDropArea = nullptr;
+    QLabel* dropTitle = nullptr;
+    QLabel* stepDropFile = nullptr;
+    bool handleFileDrop(QEvent*);
+    bool openChosenFile(const QString& path, const QString& replacedRecent = {});
+    void startStepImport(const QString& path, const QString& replacedRecent = {});
+    void cancelStepImport();
+    void acceptStep(const QString& path, const Parameters& parameters, QByteArray source);
+    QProgressDialog* stepProgress = nullptr;
+    std::stop_source stepStop;
+    QAction *saveAction = nullptr, *saveAsAction = nullptr, *stepExportAction = nullptr;
+    bool documentOpen = false;
+    void createStartPage(QAction* create, QAction* open);
+    void showStartPage(const QString& message = {});
+    bool hasUnsavedChanges() const;
+    void updateDocumentActions();
+    void setPartFile(const QString& path);
+    NavigationSidebar* sidebar;
+    int currentPage = 0, machiningSection = 0, documentationSection = 0;
+    QList<int> sectionHistory;
+    void followMachiningLink(int section);
+    DocumentationView* documentation = nullptr;
+    QWidget* dimensionsPane = nullptr;
+    ProfileView* cardProfile = nullptr;
+    PartView* cardPart = nullptr;
+    void connectProfileEdits(ProfileView*);
+    void connectPartEdits(PartView*);
+    void openCardDimensions(const QString& sizeId, bool diameter);
+    void closeCardDimensions();
+    void renameCardSurface(const QString& surfaceId, const QString& name);
+    QWidget *legacyMetadata, *profileMetadata = nullptr;
+    void showSection();
+    ProfileView *profilePart = nullptr, *profileProcess = nullptr;
+    void createProfileViews();
+    void selectPartSection(bool chamfers);
+    bool chamferSection = false;
+    QString rejectedStep;
+    QWidget* rejectedPage = nullptr;
+    QLabel* rejectedMessage = nullptr;
+    void rejectStep(const QString& file, const QString& message, const QJsonArray& geometry = {});
+    void dismissStepError();
+    QLabel* rejectedGeometry = nullptr;
+    Parameters savedBase;
+    QByteArray sourceStep;
+    QMenu* recentMenu = nullptr;
+    void installRecentMenu(QMenu* menu);
+    void rememberPart(const QString& path);
+    void openRecent(const QString& path);
+    void showAllParts();
+    void commitFocusedInput();
+    bool storeProject(const QString& path);
+    QString choosePartPath(bool variant);
     QPushButton* status = nullptr;
     QToolButton* statusToggle = nullptr;
     QFrame* statusDetails = nullptr;
@@ -67,8 +141,9 @@ class Window final : public QMainWindow
     QTableWidget* statusDetailsTable = nullptr;
     QVector<Error> statusEntries;
     bool statusError = false;
+    bool showingErrors = false;
     bool updatingStatusDetails = false;
-    ResizeGrip* windowGrip = nullptr;
+    int statusOpenHeight = 0;
     QTimer generationTimer;
     QFutureWatcher<Generation> watcher;
     quint64 revision = 0, workerRevision = 0;
@@ -76,19 +151,23 @@ class Window final : public QMainWindow
     bool interactiveDrag = false, modifiedBeforeDrag = false;
     QStringList exportedFiles;
     bool ensureReady();
-    QString currentPath, themePreference;
+    QString themePreference;
     void refresh();
     void schedule();
     void startGeneration();
     void generationFinished();
     void showErrors(const QVector<Error>&);
+    void openProgramBlock(const QString& setup, const QString& surface, int line);
     void setStatusMessage(const QString&, bool error = false, const QVector<Error>& entries = {});
     void updateStatusDetails();
+    void updateStatusLine();
     QVector<Error> currentErrors() const;
-    void focusErrorField(const QString&);
+    void focusFirstProblem();
+    void focusErrorField(const Error&);
     void editTolerance(const QString&, const QString&);
-    void openDialog();
+    void openDialog(bool stepOnly);
     void saveDialog(bool saveAs = false);
+    void exportStepDialog();
     void exportDialog();
     bool chooseExportDirectory();
     bool confirmSave();

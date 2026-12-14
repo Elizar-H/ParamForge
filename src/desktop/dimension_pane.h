@@ -2,20 +2,26 @@
 #include "core/model.h"
 #include <QFrame>
 
-class QListWidget;
+class QHBoxLayout;
+class QToolButton;
+class QTableWidget;
+class QTableWidgetItem;
 
 namespace pf::ui
 {
 class NumericEdit;
+class DimensionFlyout;
 
 class DimensionPane final : public QFrame
 {
     Q_OBJECT
   public:
     explicit DimensionPane(const Dimension&, const Parameters&, QWidget* parent = nullptr);
+    QToolButton* toleranceToggle;
+    void focusField(NumericEdit* field);
     void setParameters(const Parameters&);
     void setDraftText(const QString& key, const QString& text);
-    QListWidget* standards;
+    QTableWidget* standards;
     NumericEdit* lower;
     NumericEdit* upper;
     NumericEdit* nominal;
@@ -29,8 +35,9 @@ class DimensionPane final : public QFrame
 
   private:
     Dimension descriptor;
-    QStringList designations;
+    DimensionFlyout* details;
+    QString currentGrade, originalGrade;
     void refreshGrades(const Parameters&);
-    void chooseStandard(int row);
+    void chooseStandard(QTableWidgetItem*);
 };
 } // namespace pf::ui

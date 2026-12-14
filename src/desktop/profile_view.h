@@ -1,0 +1,177 @@
+#pragma once
+#include "core/turning_profile.h"
+#include <QMap>
+#include <QWidget>
+class QCheckBox;
+class QComboBox;
+class QDoubleSpinBox;
+class QFormLayout;
+class QHBoxLayout;
+class QLabel;
+class QLineEdit;
+class QScrollArea;
+class QPushButton;
+class QToolButton;
+class QStackedWidget;
+class QStackedLayout;
+class QTimer;
+class QVBoxLayout;
+namespace pf::ui
+{
+class Part3D;
+class DrawingToolbar;
+class SetupSelector;
+class DimensionPanel;
+class ProfileDimensions;
+class ProfileChamferList;
+class ProfileLengthEditor;
+class ProfileSection;
+class RouteList;
+class ToolTable;
+class ToolAssignments;
+class ToolPages;
+class Splitter;
+class ToolCatalog;
+enum class ToolKind;
+class CutPreview;
+class ProfileView final : public QWidget
+{
+    Q_OBJECT
+  public:
+    explicit ProfileView(bool technology, QWidget* parent = nullptr);
+    void setParameters(const Parameters&);
+    void selectCut(const QString&);
+    void editCut(const QString& setup, const QString& surface, int line, const QString& field);
+    void setSection(int index);
+    QWidget* takeMetadataPage();
+    void focusFirstEnd();
+    bool isProcessingField(const QString& key) const;
+    void focusStockField(const QString& key);
+    void focusToolField(const QString& id, const QString& key);
+    bool focusActiveOperation(const QString& id, const QString& key);
+    void chooseBoringTool(const QString& oldId);
+    void setPasses(const Project*, const QString& error);
+    void clearDrafts();
+    void bindSurfaceEdits(ProfileView* part);
+    void commitSurfaceEdit();
+    void setDimensionDraft(const QString& key, const QString& text, bool invalid);
+    void focusSize(const QString& id, bool diameter, const QString& field = "nominal");
+    void showDrawingSize(const QString& id, bool diameter);
+    void showCardSurfaces(QStringList surfaces);
+    void resetView();
+    bool hasChamfers() const;
+    void showChamfers(bool show, const QString& edge = {});
+    DimensionPanel* dimensionPanel() const;
+  Q_SIGNALS:
+    void changed(const Parameters&);
+    void programRequested(const QString& setup, const QString& surface, int line);
+    void partSectionRequested(bool chamfers);
+    void toolsRequested();
+    void drillingRequested();
+    void problemRequested();
+    void draftChanged(const QString& key, const QString& text, const QString& message);
+
+  protected:
+    bool eventFilter(QObject*, QEvent*) override;
+
+  private:
+    void focusEditor(const QString& key);
+    bool technology, loading = false;
+    Parameters params;
+    TurningProfile profile;
+    QString selectedCut, selectedTool, selectedUse;
+    QStringList groupCuts;
+    QStringList editSurfaces() const;
+    Part3D* model = nullptr;
+    DrawingToolbar* toolbar;
+    ProfileSection* section;
+    QTimer* drawingDelay = nullptr;
+    RouteList* list = nullptr;
+    CutPreview* passes = nullptr;
+    QStackedWidget *panels = nullptr, *views = nullptr;
+    ProfileDimensions* dimensions = nullptr;
+    ProfileChamferList* chamferList = nullptr;
+    ProfileLengthEditor* lengthEditor = nullptr;
+    QToolButton* endChoices[2]{};
+    QPushButton *datumNote = nullptr, *drillLink = nullptr, *drillSettings = nullptr;
+    QPushButton *assignDrill = nullptr, *replaceHolder = nullptr;
+    ToolAssignments* toolUses = nullptr;
+    QPushButton *removeTool = nullptr, *pickHolder = nullptr;
+    QMap<QString, QToolButton*> stockGroups;
+    QMap<QString, QLineEdit*> cardFields;
+    SetupSelector* setupSelector = nullptr;
+    int previewSetup = 0;
+    QString activeStockField;
+    void previewFixture(int setupIndex);
+    QLineEdit *toolName = nullptr, *toolSearch = nullptr;
+    QComboBox *cutTool = nullptr, *finishTool = nullptr, *stockType = nullptr;
+    QWidget* passOptions = nullptr;
+    QToolButton *finishPass = nullptr, *noFinish = nullptr;
+    ToolTable* library = nullptr;
+    ToolPages* toolPages = nullptr;
+    QComboBox* toolFilter = nullptr;
+    ToolCatalog* toolCatalog = nullptr;
+    QLabel* emptyTools = nullptr;
+    QWidget *cutBody = nullptr, *toolSheet = nullptr;
+    QVBoxLayout* catalogSlot = nullptr;
+    QLabel* setup = nullptr;
+    QDoubleSpinBox *depth = nullptr, *feed = nullptr, *finishFeed = nullptr, *speed = nullptr;
+    QDoubleSpinBox *toolNo = nullptr, *corrector = nullptr, *minBore = nullptr, *reach = nullptr, *nose = nullptr;
+    QDoubleSpinBox* grooveWidth = nullptr;
+    QDoubleSpinBox *drillDiameter = nullptr, *pointAngle = nullptr, *drillRpm = nullptr;
+    QMap<QString, QDoubleSpinBox*> stock;
+    QMap<QString, QCheckBox*> stockFlags;
+    QFormLayout* cutForm = nullptr;
+    QDoubleSpinBox* fixedRpm = nullptr;
+    QWidget* rpmRow = nullptr;
+    QPushButton* autoRpm = nullptr;
+    QMap<QDoubleSpinBox*, QLabel*> toolLabels;
+    QLabel *toolHeading = nullptr, *widthCheck = nullptr, *depthCheck = nullptr;
+    QWidget *toolHeader = nullptr, *catalogPreview = nullptr;
+    Splitter* technologySplit = nullptr;
+    int projectPaneWidth = -1, catalogPaneWidth = 0;
+    void sizeCatalog();
+    QStringList removableTools() const;
+    void updateToolRemoval();
+    void showCatalogPreview(bool browsing);
+    QStringList selectedToolIds() const;
+    void refreshToolHeading();
+    QScrollArea* cutFields = nullptr;
+    int stockBoreRow = -1;
+    double manualOpening = 0;
+    QWidget* detailsPanel();
+    QWidget* cutsPanel();
+    void changeCutField(QWidget*);
+    void refreshCutFields(const Calculations&, const QHash<QString, SplitBore>&);
+    QWidget* stockPanel();
+    QWidget* toolsPanel();
+    QComboBox* createToolPicker(QWidget* parent, bool finishing = false);
+    void refresh();
+    void refreshDrawing();
+    void finishDrawingEdit();
+    void updateFixture();
+    void selectSurface(const QString& id);
+    void refreshTools(const Calculations&, const QHash<QString, SplitBore>&);
+    void refreshToolTable();
+    void showToolPrograms();
+    QStackedLayout* selectionStack = nullptr;
+    QString selectionTarget;
+    bool selectingFinish = false;
+    void chooseFromCatalog(const QString& surface, bool finishing = false);
+    void leaveCatalogPicker();
+    void insertTool(ProfileTool tool, bool assign);
+    void clearToolFilter();
+    bool drillSelected() const;
+    QString assignedTool(bool finishing = false);
+    void updateToolSelection(const ProfileTool&, const QHash<QString, SplitBore>&);
+    void previewCatalogTool();
+    void previewDrill(const ProfileTool&);
+    std::optional<Calculations> previewStock;
+    void showStockCalculation(const Calculations&);
+    void publish();
+    void editChamfer(const QString& edgeId, Chamfer value);
+    void changeEnd();
+    SurfaceCut* cut();
+    Land* land(const QString& id);
+};
+} // namespace pf::ui

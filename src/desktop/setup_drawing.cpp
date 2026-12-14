@@ -13,53 +13,74 @@
 
 namespace pf::ui
 {
-SetupMapping fitSetup(const QRectF& bounds, const Parameters& parameters, const Setup& setup, bool positiveOnly,
-                      bool keepPartOrientation, const SetupMapping* previous)
+SetupMapping fitSetup(const QRectF& bounds, const Parameters& parameters, const Setup& setup, SetupView mode,
+                      bool commonFrame, const SetupMapping* previous, const Calculations* result)
 {
-    const auto c = calculate(parameters);
-    const auto radius = std::max(parameters.n("stockDiameter"), parameters.n("flangeDiameter")) / 2;
-    const auto left = keepPartOrientation
-                          ? std::min(-c.stockLength - 14, -c.targetLength - parameters.n("trimAllowance") - 12)
-                      : setup.flipped ? -c.targetLength - 20
-                                      : -c.stockLength - 14;
-    const auto right = keepPartOrientation ? std::max(20., parameters.n("frontFacingAllowance") + 12)
-                       : setup.flipped     ? parameters.n("trimAllowance") + 12
-                                           : parameters.n("frontFacingAllowance") + 12;
+    const auto c = result ? *result : calculate(parameters);
+    const auto radius =
+        (hasProfile(parameters) ? parameters.n("stockDiameter")
+                                : std::max(parameters.n("stockDiameter"), parameters.n("flangeDiameter"))) /
+        2;
+    auto left = commonFrame
+                    ? std::min(-c.stockLength - 14, -c.targetLength - parameters.n("trimAllowance") - 12)
+                : setup.flipped ? -c.targetLength - 20
+                                : -c.stockLength - 14;
+    auto right = commonFrame ? std::max(20., parameters.n("frontFacingAllowance") + 12)
+                 : setup.flipped     ? parameters.n("trimAllowance") + 12
+                                     : parameters.n("frontFacingAllowance") + 12;
+    if (commonFrame || !setup.flipped)
+        left = std::min(left, c.jawsFrontZ - parameters.n("gripLength") - 14);
     SetupMapping m;
-    if (keepPartOrientation && setup.flipped)
-    {
-        m.zDirection = -1;
-        m.zOffset = -c.targetLength;
-    }
     const double marginScale = std::clamp(bounds.width() / 500, 0., 1.);
-    const auto plot = bounds.adjusted((positiveOnly ? 45 : 60) * marginScale, 0,
-                                      -(positiveOnly ? 45 : 110) * marginScale, 0);
-    m.scale = std::max(.1, std::min(plot.width() / (right - left),
-                                    (bounds.height() - (positiveOnly ? 70 : SetupTopMargin + SetupBottomMargin)) /
-                                        (positiveOnly ? radius + 25 : 2 * radius + 30)));
-    double axisY = positiveOnly ? bounds.bottom() - 35 : bounds.top() + SetupTopMargin + (radius + 15) * m.scale;
-    if (previous && !positiveOnly)
+    const bool path = mode != SetupView::Fixture;
+    const double inset = path ? 0 : .065 * std::min(bounds.width(), bounds.height());
+    const auto plot = bounds.adjusted(((path ? 45 : 60) + inset) * marginScale, SetupTopMargin + inset,
+                                      -((path ? 45 : 110) + inset) * marginScale, -SetupBottomMargin - inset);
+    double axisY;
+    if (path)
     {
-        axisY = previous->origin.y();
-        const double room = std::min(axisY - bounds.top() - SetupTopMargin, bounds.bottom() - SetupBottomMargin - axisY);
-        m.scale = std::max(.1, std::min({m.scale, previous->scale, room / (radius + 15)}));
+        // Include the approach planes on both ends in the common NC view.
+        if (commonFrame)
+        {
+            left = std::min(left, -c.targetLength - parameters.n("trimAllowance") - parameters.n("clearanceZ"));
+            right = std::max(right, parameters.n("frontFacingAllowance") + parameters.n("clearanceZ"));
+        }
+        const double top = std::max(radius + 25, c.clearOut / 2);
+        const double bottom = radius + 15;
+        const double radialSpan = top + bottom;
+        const double widthScale = plot.width() / (right - left);
+        m.scale = std::max(.0001, std::min(widthScale, (bounds.height() - 70) / radialSpan));
+        axisY = bounds.center().y() + (top - bottom) * m.scale / 2;
     }
-    m.origin = {positiveOnly ? plot.left() - left * m.scale : plot.center().x() - (left + right) / 2 * m.scale, axisY};
+    else
+    {
+        const double outerRadius = std::max(radius, setup.gripDiameter / 2) + 15;
+        axisY = previous ? previous->origin.y() : plot.center().y();
+        const double room = std::min(axisY - plot.top(), plot.bottom() - axisY);
+        m.scale = std::max(.0001, std::min(plot.width() / (right - left), room / outerRadius));
+        if (previous)
+            m.scale = std::min(m.scale, previous->scale);
+    }
+    m.origin = {plot.center().x() - (left + right) / 2 * m.scale, axisY};
     return m;
 }
 SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& parameters, const Setup& setup,
-                       const QString& highlight, bool positiveOnly, std::optional<SetupMapping> viewport)
+                       const QString& highlight, SetupView mode, std::optional<SetupMapping> viewport,
+                       const QStringList& surfaces, const Calculations* result)
 {
-    const auto c = calculate(parameters);
-    const auto radius = std::max(parameters.n("stockDiameter"), parameters.n("flangeDiameter")) / 2;
+    const auto c = result ? *result : calculate(parameters);
+    const auto radius =
+        (hasProfile(parameters) ? parameters.n("stockDiameter")
+                                : std::max(parameters.n("stockDiameter"), parameters.n("flangeDiameter"))) /
+        2;
     const auto left = setup.flipped ? -c.targetLength - 20 : -c.stockLength - 14;
     const auto right = setup.flipped ? parameters.n("trimAllowance") + 12 : parameters.n("frontFacingAllowance") + 12;
-    auto m = viewport ? *viewport : fitSetup(bounds, parameters, setup, positiveOnly);
+    auto m = viewport ? *viewport : fitSetup(bounds, parameters, setup, mode, false, nullptr, &c);
     const auto map = [&](double z, double r) { return m.map(z, r); };
     const bool depthView = highlight == "depthOutside" || highlight == "depthInside";
     const bool inside = highlight == "depthInside";
     const auto passStart = setup.flipped ? parameters.n("trimAllowance")
-                           : inside      ? c.targetBoreDiameter / 2
+                           : inside      ? c.targetBoreDiameter / 2 - parameters.n("finishAllowance")
                                          : parameters.n("stockDiameter") / 2;
     const auto passFinish = setup.flipped ? parameters.n("finishAllowance")
                             : inside      ? c.targetCounterboreDiameter / 2 - parameters.n("finishAllowance")
@@ -82,33 +103,41 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
     p.setPen(QPen(border(), 1, Qt::DashLine));
     if (!setup.flipped)
     {
-        const QRectF stock(map(-c.stockLength, radius), map(0, positiveOnly ? 0 : -radius));
+        const auto stock = QRectF(map(-c.stockLength, radius), map(0, -radius)).normalized();
         p.fillRect(stock, QColor(dark() ? "#303030" : "#f0f0f0"));
         p.drawRect(stock);
-        const QRectF hole(map(-c.stockLength, parameters.n("stockBore") / 2),
-                          map(0, positiveOnly ? 0 : -parameters.n("stockBore") / 2));
-        p.fillRect(hole, paper());
-        p.drawRect(hole);
+        const double holeRadius = parameters.n("stockBore") / 2;
+        if (holeRadius > 0)
+        {
+            const auto hole = QRectF(map(-c.stockLength, holeRadius), map(0, -holeRadius)).normalized();
+            p.fillRect(hole, paper());
+            p.drawRect(hole);
+        }
         const auto raw =
-            QRectF(map(0, radius), map(parameters.n("frontFacingAllowance"), positiveOnly ? 0 : -radius)).normalized();
+            QRectF(map(0, radius), map(parameters.n("frontFacingAllowance"), -radius)).normalized();
         p.setBrush(Qt::NoBrush);
-        p.drawRect(raw);
+        if (highlight != "drill")
+            p.drawRect(raw);
     }
     else
     {
-        for (const int sign : {1, -1})
+        const auto drawAllowance = [&](double r1, double r2)
         {
-            if (positiveOnly && sign < 0)
-                continue;
-            const auto allowance = QRectF(map(0, sign * c.targetBodyDiameter / 2),
-                                          map(parameters.n("trimAllowance"), sign * c.targetBoreDiameter / 2))
+            const auto allowance = QRectF(map(0, r1), map(parameters.n("trimAllowance"), r2))
                                        .normalized();
             p.fillRect(allowance, selection());
             p.drawRect(allowance);
+        };
+        const double inner = c.targetBoreDiameter / 2, outer = c.targetBodyDiameter / 2;
+        if (inner == 0)
+            drawAllowance(-outer, outer);
+        else
+        {
+            drawAllowance(inner, outer);
+            drawAllowance(-outer, -inner);
         }
     }
     // Removed material is shown before the finished contour, so the latter stays readable.
-    if (!positiveOnly)
     {
         const QColor allowance = dark() ? QColor("#b7863d") : QColor("#efc57e");
         const auto region = [&](double z1, double z2, double inner, double outer)
@@ -121,7 +150,24 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
                 p.fillRect(area, allowance);
             }
         };
-        if (highlight == "trimAllowance")
+        if (hasProfile(parameters) && !setup.flipped &&
+            (highlight == "stockDiameter" || highlight == "stockBore" || highlight == "finishAllowance"))
+        {
+            const auto pr = profileOf(parameters);
+            const bool bore = highlight == "stockBore";
+            double z = 0;
+            for (const auto& land : bore ? pr.inner : pr.outer)
+            {
+                const double next = z - land.length.aim();
+                const double r = land.diameter.aim() / 2;
+                if (bore)
+                    region(z, next, parameters.n("stockBore") / 2, r);
+                else
+                    region(z, next, r, highlight == "finishAllowance" ? std::min(radius, r + parameters.n(highlight)) : radius);
+                z = next;
+            }
+        }
+        else if (highlight == "trimAllowance")
             region(setup.flipped ? 0 : -c.cutLength, setup.flipped ? parameters.n("trimAllowance") : -c.targetLength,
                    c.targetBoreDiameter / 2, c.targetBodyDiameter / 2);
         else if (highlight == "frontFacingAllowance" && !setup.flipped)
@@ -143,7 +189,8 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
                 if (setup.flipped)
                     region(levels.first(), passStart, c.targetBoreDiameter / 2, c.targetBodyDiameter / 2);
                 else
-                    region(inside ? 0 : -c.targetFlangeWidth, inside ? -c.targetCounterboreDepth : -c.cutLength,
+                    region(inside ? 0 : -roughFlangeWidth(parameters, c),
+                           inside ? -roughPocketDepth(parameters, c) : -c.cutLength,
                            std::min(passStart, levels.first()), std::max(passStart, levels.first()));
             }
             else if (setup.flipped)
@@ -170,28 +217,51 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
                            kerf);
         }
     }
+    const auto drilled = highlight == "drill" ? drilledStock(parameters, c) : ProfileOutline{};
+    const bool drilling = !drilled.points.isEmpty();
+    const auto outline = drilling ? drilled : hasProfile(parameters) ? profileOutline(profileOf(parameters), true)
+                                                                   : sleeveOutline(parameters, true);
+    const QPolygonF contour(outline.points);
+    m.selectableEdges.clear();
+    const auto envelope = contour.boundingRect();
+    const auto pitch = sectionHatchPitch(QSizeF(envelope.width() * m.scale, 2 * envelope.bottom() * m.scale));
+    QPainterPath material, visibleEdges, holeEdges;
     for (int sign : {1, -1})
     {
-        if (positiveOnly && sign < 0)
-            continue;
-        const auto contour = axisContour(parameters, true);
-        QPainterPath path;
+        QPolygonF wall;
         for (qsizetype i = 0; i < contour.size(); ++i)
         {
             const auto point =
                 map(setup.flipped ? -c.targetLength - contour[i].x() : contour[i].x(), contour[i].y() * sign);
-            if (i == 0)
-                path.moveTo(point);
-            else
-                path.lineTo(point);
+            wall.append(point);
         }
-        path.closeSubpath();
-        p.fillPath(path, paper());
-        drawHatching(p, path, map(setup.flipped ? -c.targetLength : 0, 0), m.scale);
-        p.setPen(QPen(positiveOnly ? contourColor() : ink(), 1.5));
-        p.drawPath(path);
+        material.addPolygon(wall);
+        material.closeSubpath();
+        for (qsizetype i = 0; i < wall.size(); ++i)
+        {
+            const auto next = (i + 1) % wall.size();
+            if (contour[i].y() == 0 && contour[next].y() == 0)
+                continue; // Closure of the half-section inside solid material.
+            const auto surface = outline.selectableSurface(i);
+            if (mode == SetupView::FullPath && !surface.isEmpty())
+                m.selectableEdges.append({surface, QLineF(wall[i], wall[next])});
+            const bool marked = drilling ? !drilled.surfaces[i].isEmpty()
+                                         : !surfaces.isEmpty() && surfaces.contains(outline.surfaces[i]);
+            auto& path = marked ? holeEdges : visibleEdges;
+            path.moveTo(wall[i]);
+            path.lineTo(wall[next]);
+        }
     }
-    if (!positiveOnly)
+    p.fillPath(material, paper());
+    drawHatching(p, material, map(setup.flipped ? -c.targetLength : 0, 0), pitch);
+    p.setPen(QPen(mode != SetupView::Fixture && holeEdges.isEmpty() ? contourColor() : ink(), 1.5));
+    p.drawPath(visibleEdges);
+    if (!holeEdges.isEmpty())
+    {
+        p.setPen(QPen(accentColor(), 2));
+        p.drawPath(holeEdges);
+    }
+    if (!drilling)
     {
         p.setPen(QPen(ink(), 1.5));
         for (const auto& edge : sectionProjectionEdges(parameters, true))
@@ -209,36 +279,55 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
             const QLineF line = setup.flipped
                                     ? QLineF(map(level, c.targetBodyDiameter / 2), map(level, c.targetBoreDiameter / 2))
                                     : QLineF(map(inside ? 0 : -c.cutLength, level),
-                                             map(inside ? -c.targetCounterboreDepth : -c.targetFlangeWidth, level));
+                                             map(inside ? -roughPocketDepth(parameters, c) : -roughFlangeWidth(parameters, c), level));
             m.cuttingPasses.append(line);
             p.drawLine(line);
         }
     }
-    const auto jawRadius = setup.gripDiameter / 2;
-    p.setPen(QPen(muted(), 1.2));
-    for (const int sign : {1, -1})
-    {
-        if (positiveOnly && sign < 0)
-            continue;
-        const auto jaw = QRectF(map(setup.jawsFrontZ - setup.gripLength, sign * (jawRadius + 15)),
-                                map(setup.jawsFrontZ, sign * jawRadius))
-                             .normalized();
-        p.fillRect(jaw, dark() ? QColor("#536774") : QColor("#b8cad5"));
-        QPainterPath path;
-        path.addRect(jaw);
-        drawHatching(p, path, map(setup.jawsFrontZ, 0), m.scale, dark() ? QColor("#8497a4") : QColor("#8093a0"));
-        p.drawRect(jaw);
-    }
     drawCenterLine(p, map(left, 0), map(right, 0), m.scale);
-    p.setPen(muted());
-    const QString jawText = QStringLiteral("Кулачки патрона");
-    const auto jawTextWidth = p.fontMetrics().horizontalAdvance(jawText) + 4;
-    auto jawCaption = QRectF(map(setup.jawsFrontZ - setup.gripLength / 2, radius + 19) - QPointF(jawTextWidth / 2., 28),
-                             QSizeF(jawTextWidth, 24));
-    jawCaption.moveLeft(
-        std::clamp(jawCaption.left(), bounds.left(), std::max(bounds.left(), bounds.right() - jawCaption.width())));
-    p.drawText(jawCaption, Qt::AlignCenter, jawText);
+    const auto jawRadius = setup.gripDiameter / 2;
+    // Extra stock can extend behind the jaws; their axial width is set by the fixture.
+    const auto jawWidth = setup.flipped ? setup.gripLength : parameters.n("gripLength");
+    m.jawLabel = {};
+    if (jawRadius > 0 && jawWidth > 0)
+    {
+        const QString jawText = QStringLiteral("Кулачки патрона");
+        const auto fm = p.fontMetrics();
+        const QSizeF captionSize(fm.horizontalAdvance(jawText) + 4, fm.height());
+        p.setPen(QPen(muted(), 1.2));
+        for (const int sign : {1, -1})
+        {
+            const auto jaw = QRectF(map(setup.jawsFrontZ - jawWidth, sign * (jawRadius + 15)),
+                                    map(setup.jawsFrontZ, sign * jawRadius))
+                                 .normalized();
+            const auto visibleJaw = jaw.intersected(bounds);
+            if (visibleJaw.isEmpty())
+                continue;
+            p.fillRect(jaw, dark() ? QColor("#536774") : QColor("#b8cad5"));
+            QPainterPath path;
+            path.addRect(jaw);
+            drawHatching(p, path, map(setup.jawsFrontZ, 0), sectionHatchPitch(jaw.size()),
+                         dark() ? QColor("#8497a4") : QColor("#8093a0"));
+            p.drawRect(jaw);
+            if (m.jawLabel.isEmpty() && captionSize.width() <= bounds.width())
+            {
+                const double x = std::clamp(visibleJaw.center().x() - captionSize.width() / 2,
+                                            bounds.left(), bounds.right() - captionSize.width());
+                const double y = sign > 0 ? jaw.top() - 6 - captionSize.height() : jaw.bottom() + 6;
+                const QRectF caption(QPointF(x, y), captionSize);
+                if (bounds.contains(caption))
+                    m.jawLabel = caption;
+            }
+        }
+        if (!m.jawLabel.isEmpty())
+            p.drawText(m.jawLabel, Qt::AlignCenter, jawText);
+    }
     drawWorkOrigin(p, map(0, 0));
+    if (mode != SetupView::Fixture || (hasProfile(parameters) && highlight.isEmpty()))
+    {
+        p.restore();
+        return m;
+    }
     const auto label = [&](QPointF a, QPointF b, const QString& text, bool centered = false)
     {
         m.parameterIndicator = QLineF(a, b);
@@ -305,9 +394,18 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
         p.setPen(ink());
         p.drawText(caption, Qt::AlignVCenter | Qt::AlignLeft, text);
     };
-    if (highlight == "gripLength")
-        axialDimension(setup.jawsFrontZ - setup.gripLength, setup.jawsFrontZ, -jawRadius - 15, -jawRadius - 15,
-                       localized(setup.gripLength) + " мм", true);
+    if (drilling)
+    {
+        const auto r = c.boreEntryDiameter / 2;
+        radialDimension(0, r, -r, "Ø" + localized(2 * r), true);
+        axialDimension(-c.drillDepth, 0, 0, -radius, localized(c.drillDepth), true);
+    }
+    else if (highlight == "gripLength")
+    {
+        const double contact = std::max(0., std::min(setup.gripLength, jawWidth));
+        axialDimension(setup.jawsFrontZ - contact, setup.jawsFrontZ, -jawRadius - 15, -jawRadius - 15,
+                       localized(contact) + " мм", true);
+    }
     else if (highlight == "chuckClearance" && !setup.flipped)
     {
         p.setPen(QPen(ink(), .9));
@@ -327,13 +425,19 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
         axialDimension(a, b, -c.targetBodyDiameter / 2, -c.targetBodyDiameter / 2,
                        "Задний припуск " + localized(parameters.n("trimAllowance")) + " мм");
     }
-    else if (highlight == "frontFacingAllowance")
+    else if (highlight == "blankLength" && !setup.flipped)
+        axialDimension(-c.stockLength, parameters.n("frontFacingAllowance"), -radius, -radius,
+                       "Длина заготовки " + localized(c.rawStockLength) + " мм", true);
+    else if (highlight == "frontFacingAllowance" && !setup.flipped)
         axialDimension(0, parameters.n("frontFacingAllowance"), -radius, -radius,
                        "Передний припуск " + localized(parameters.n("frontFacingAllowance")) + " мм");
     else if (highlight == "stockDiameter" || highlight == "stockBore")
     {
         const auto r = parameters.n(highlight) / 2;
-        radialDimension(0, r, -r, "Ø" + localized(2 * r));
+        if (r > 0)
+            radialDimension(parameters.n("frontFacingAllowance"), r, -r, "Ø" + localized(2 * r), true);
+        else
+            p.drawText(bounds.adjusted(8, 8, -8, 0), Qt::AlignTop | Qt::AlignHCenter, "Сплошная заготовка");
     }
     else if (highlight == "clearanceZ" || highlight == "clearanceX")
     {
@@ -365,10 +469,11 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
     }
     else if (highlight == "feedRough" || highlight == "feedFinish")
     {
+        const double bodyLength = c.targetLength - c.targetFlangeWidth;
         const auto a = setup.flipped ? map(setup.stockFrontZ + 6, c.targetBodyDiameter / 2)
-                                     : map(-c.targetLength * .2, radius + 8);
+                                     : map(-c.targetLength + bodyLength * .2, radius + 8);
         const auto b = setup.flipped ? map(setup.stockFrontZ + 6, c.targetBoreDiameter / 2)
-                                     : map(-c.targetLength * .7, radius + 8);
+                                     : map(-c.targetFlangeWidth - bodyLength * .2, radius + 8);
         m.parameterIndicator = QLineF(a, b);
         p.setPen(QPen(ink(), 1.3));
         drawDimensionArrow(p, a, b, false);
@@ -408,7 +513,8 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
             const auto start = depthView && !levels.isEmpty() ? passStart : r;
             const auto end =
                 depthView && !levels.isEmpty() ? levels.first() : std::min(radius, r + parameters.n(highlight));
-            const auto surfaceZ = inside ? 0 : -c.targetFlangeWidth;
+            const auto surfaceZ = hasProfile(parameters) ? -c.targetLength :
+                                  inside ? 0 : depthView ? -roughFlangeWidth(parameters, c) : -c.targetFlangeWidth;
             const auto text = (highlight == "finishAllowance" ? QString("a = ") : QString("За проход ")) +
                               localized(std::abs(end - start)) + " мм";
             radialDimension(surfaceZ, start, end, text, true);
@@ -435,14 +541,13 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
             std::clamp(center.x() - textWidth / 2, bounds.left(), std::max(bounds.left(), bounds.right() - textWidth));
         p.drawText(QRectF(textLeft, center.y() - 50, textWidth, 24), Qt::AlignCenter, text);
     }
-    else if (!positiveOnly)
+    else
         axialDimension(setup.flipped ? -c.targetLength : -c.stockLength,
                        setup.flipped ? setup.stockFrontZ : parameters.n("frontFacingAllowance"), -radius, -radius,
                        setup.flipped ? "После отделения " + localized(c.cutLength) + " мм"
                                      : "Заготовка " + localized(c.rawStockLength) + " мм");
-    if ((highlight == "tooling" || highlight == "outerTooling" || highlight == "bodyTooling" ||
-         highlight == "boringTooling") &&
-        !positiveOnly)
+    if (highlight == "tooling" || highlight == "outerTooling" || highlight == "bodyTooling" ||
+        highlight == "boringTooling")
     {
         const QColor toolColor = dark() ? QColor("#79babb") : QColor("#256e73");
         p.setPen(QPen(toolColor, 1.3));
@@ -495,8 +600,6 @@ SetupMapping drawSetup(QPainter& p, const QRectF& bounds, const Parameters& para
             p.drawText(caption, Qt::AlignLeft | Qt::AlignVCenter, title + "\n" + subtitle);
         }
     }
-    m.axesOrigin = QPointF(bounds.left() + (m.zDirection > 0 ? 20 : 78), bounds.bottom() - 16);
-    drawCoordinateAxes(p, m.axesOrigin, m.zDirection);
     p.restore();
     return m;
 }

@@ -3,6 +3,8 @@
 
 namespace pf
 {
+inline constexpr double SleeveNoseRadius = .4; // Fixed tool geometry in the original sleeve template.
+
 struct BoringTool
 {
     QString id, name;

@@ -32,6 +32,14 @@ void NumericEdit::focusInEvent(QFocusEvent* e)
     }
     original = text();
     freshFocus = true;
+    if (selectOnFocus)
+    {
+        replaceOnType = false;
+        QLineEdit::focusInEvent(e);
+        setCursor(Qt::IBeamCursor);
+        selectAll();
+        return;
+    }
     prepareReplacement();
     // QLineEdit selects all on Tab/shortcut focus. This field has a separate replacement state.
     QFocusEvent focus(e->type(), Qt::OtherFocusReason);
@@ -44,7 +52,7 @@ void NumericEdit::focusOutEvent(QFocusEvent* e)
     {
         freshFocus = true;
         pressed = firstPress = false;
-        setCursor(Qt::ArrowCursor);
+        setCursor(selectOnFocus ? Qt::IBeamCursor : Qt::ArrowCursor);
         deselect();
         setCursorPosition(0);
     }
@@ -74,8 +82,21 @@ void NumericEdit::paintEvent(QPaintEvent* event)
     painter.setClipRect(bounds);
     painter.setPen(palette().color(text().isEmpty() ? QPalette::PlaceholderText : QPalette::Text));
     const auto value = text().isEmpty() ? placeholderText() : displayText();
-    painter.drawText(bounds, alignment() | Qt::AlignVCenter,
-                     fontMetrics().elidedText(value, Qt::ElideRight, bounds.width()));
+    const auto fm = fontMetrics();
+    if (wrapReadout && !hasFocus() && bounds.height() >= fm.height() + fm.lineSpacing() &&
+        fm.horizontalAdvance(value) > bounds.width())
+    {
+        QTextLayout layout(value, font());
+        layout.beginLayout();
+        auto first = layout.createLine();
+        first.setLineWidth(bounds.width());
+        layout.endLayout();
+        const auto split = first.textLength();
+        const auto second = fm.elidedText(value.mid(split).trimmed(), Qt::ElideRight, bounds.width());
+        painter.drawText(bounds, alignment() | Qt::AlignVCenter, value.left(split).trimmed() + '\n' + second);
+        return;
+    }
+    painter.drawText(bounds, alignment() | Qt::AlignVCenter, fm.elidedText(value, Qt::ElideRight, bounds.width()));
 }
 int NumericEdit::positionInReadout(QPoint point) const
 {
@@ -113,7 +134,6 @@ void NumericEdit::replaceValue(const QString& value)
 }
 void NumericEdit::prepareReplacement()
 {
-    keyboardNavigation = true;
     replaceOnType = true;
     setCursor(Qt::ArrowCursor);
     deselect();
@@ -133,10 +153,14 @@ void NumericEdit::mousePressEvent(QMouseEvent* e)
     const auto position = replaceOnType ? positionInReadout(e->pos()) : cursorPositionAt(e->pos());
     dragAnchor = position;
     if (firstPress)
-        prepareReplacement();
+    {
+        if (selectOnFocus)
+            selectAll();
+        else
+            prepareReplacement();
+    }
     else
     {
-        keyboardNavigation = false;
         beginEditing();
         if (e->modifiers().testFlag(Qt::ShiftModifier))
         {
@@ -167,7 +191,6 @@ void NumericEdit::mouseMoveEvent(QMouseEvent* e)
     if (firstPress && (e->pos() - mouseDown).manhattanLength() <= QApplication::startDragDistance())
         return;
     const auto position = replaceOnType ? positionInReadout(e->pos()) : cursorPositionAt(e->pos());
-    keyboardNavigation = false;
     beginEditing();
     firstPress = false;
     setSelection(dragAnchor, position - dragAnchor);
@@ -188,7 +211,6 @@ void NumericEdit::mouseDoubleClickEvent(QMouseEvent* e)
         return;
     }
     const auto position = replaceOnType ? positionInReadout(e->pos()) : cursorPositionAt(e->pos());
-    keyboardNavigation = false;
     beginEditing();
     pressed = true;
     firstPress = false;
@@ -207,6 +229,7 @@ void NumericEdit::keyPressEvent(QKeyEvent* e)
             setText(original);
             Q_EMIT textEdited(original);
         }
+        Q_EMIT editingCancelled();
         Q_EMIT leaveEditor();
         e->accept();
         return;
@@ -215,20 +238,6 @@ void NumericEdit::keyPressEvent(QKeyEvent* e)
     {
         Q_EMIT editingFinished();
         Q_EMIT leaveEditor();
-        e->accept();
-        return;
-    }
-    if ((e->key() == Qt::Key_Up || e->key() == Qt::Key_Down) && e->modifiers() == Qt::NoModifier)
-    {
-        Q_EMIT editingFinished();
-        Q_EMIT navigate(e->key() == Qt::Key_Up ? -1 : 1);
-        e->accept();
-        return;
-    }
-    if (keyboardNavigation && e->modifiers() == Qt::NoModifier &&
-        (e->key() == Qt::Key_Left || e->key() == Qt::Key_Right))
-    {
-        Q_EMIT horizontalNavigate(e->key() == Qt::Key_Left ? -1 : 1);
         e->accept();
         return;
     }

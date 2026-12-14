@@ -11,7 +11,7 @@ permissions:
 jobs:
   windows:
     runs-on: windows-2022
-    timeout-minutes: 30
+    timeout-minutes: 120
     env:
       QT_OPENGL: software
     steps:
@@ -21,6 +21,12 @@ jobs:
         run: |
           "PARAMFORGE_WORK_ROOT=$env:RUNNER_TEMP\ParamForge" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           "PARAMFORGE_QT_ROOT=$env:RUNNER_TEMP\Qt\6.12.0\msvc2022_64" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+      # The first configure builds OCCT from source for all three presets.
+      - name: Reuse the STEP reader SDK
+        uses: actions/cache@v6
+        with:
+          path: build/dependencies/occt-sdk-8.0.1
+          key: windows-2022-msvc-x64-occt-${{ hashFiles('scripts/step-sdk.cmake') }}
       - name: Install Qt 6.12 for MSVC 2022 x64
         shell: powershell
         run: |
@@ -52,5 +58,6 @@ jobs:
             ${{ runner.temp }}/ParamForge/qa/**
             ${{ runner.temp }}/ParamForge/logs/**
             ${{ runner.temp }}/ParamForge/staging/package-*/startup-checks/**
+            ${{ runner.temp }}/ParamForge/staging/package-*/step-checks/**
             ${{ runner.temp }}/ParamForge/packages/*
           retention-days: 14

@@ -1,4 +1,6 @@
 #include "planning.h"
+#include "card_additions.h"
+#include "plan_builder.h"
 #include "tooling.h"
 #include <cmath>
 #include <numbers>
@@ -6,7 +8,7 @@
 
 namespace pf
 {
-QVector<double> passes(double start, double finish, double depth, PassAxis axis)
+qint64 passCount(double start, double finish, double depth, PassAxis axis)
 {
     constexpr double coordinateLimit = 10000;
     if (!std::isfinite(start) || !std::isfinite(finish) || !std::isfinite(depth) || depth <= 0 ||
@@ -16,9 +18,14 @@ QVector<double> passes(double start, double finish, double depth, PassAxis axis)
     const auto step = (axis == PassAxis::Diameter ? 2 : 1) * dimensionTicks(std::min(depth, 2 * coordinateLimit));
     if (step <= 0)
         throw std::invalid_argument("Глубина прохода слишком мала.");
-    const auto count = (std::abs(b - a) + step - 1) / step;
+    return (std::abs(b - a) + step - 1) / step;
+}
+QVector<double> passes(double start, double finish, double depth, PassAxis axis)
+{
+    const auto count = passCount(start, finish, depth, axis);
     if (count > 400)
         throw std::invalid_argument("Число проходов превышает 400.");
+    const auto a = dimensionTicks(start), b = dimensionTicks(finish);
     QVector<double> result;
     for (qint64 i = 1; i <= count; ++i)
     {
@@ -28,113 +35,87 @@ QVector<double> passes(double start, double finish, double depth, PassAxis axis)
     }
     return result;
 }
-namespace
-{
-class Builder
-{
-  public:
-    Plan plan;
-    std::optional<std::pair<double, double>> position;
-    void emit(InstructionKind kind, int tool = 0, double value = 0, const QString& text = {})
-    {
-        plan.instructions.append({kind, {}, tool, value, text});
-    }
-    void move(const QString& mode, double x, double z, Transition* t)
-    {
-        x = roundTo(x);
-        z = roundTo(z);
-        if (mode == "G1" && position)
-            t->cutMinutes += std::hypot((x - position->first) / 2, z - position->second) / (t->feed * t->rpm);
-        Move motion{x,
-                    z,
-                    mode,
-                    t ? t->id : QString(),
-                    0,
-                    mode == "G1" ? std::optional<double>(t->feed) : std::nullopt,
-                    t ? t->rpm : 0};
-        plan.instructions.append({InstructionKind::Motion, motion});
-        position = {{x, z}};
-    }
-    void prepare()
-    {
-        emit(InstructionKind::Prepare);
-        emit(InstructionKind::Diameter);
-        emit(InstructionKind::FeedPerMinute);
-        emit(InstructionKind::CoolantOff);
-        emit(InstructionKind::Stop);
-    }
-    void selectTool(const Parameters& p, int role)
-    {
-        const QString prefix = role == 2 ? "boring" : role == 3 ? "body" : "outer";
-        Instruction instruction{InstructionKind::Tool, {}};
-        instruction.tool = static_cast<int>(p.n(prefix + "ToolNumber"));
-        instruction.corrector = static_cast<int>(p.n(prefix + "Corrector"));
-        plan.instructions.append(instruction);
-    }
-    void end()
-    {
-        emit(InstructionKind::FeedPerMinute);
-        emit(InstructionKind::CoolantOff);
-        emit(InstructionKind::Stop);
-        emit(InstructionKind::End);
-    }
-};
-} // namespace
 Setup firstSetupFixture(const Parameters& p, const Calculations& c)
 {
-    return {"010", "Первый установ", false, 0, c.jawsFrontZ, c.gripLength, p.n("stockDiameter"), -c.stockLength};
+    return {operationNumber(p, "010"), false, 0, c.jawsFrontZ, c.gripLength, p.n("stockDiameter"), -c.stockLength};
 }
 Setup secondSetupFixture(const Parameters& p, const Calculations& c)
 {
-    return {"020", "Второй установ", true, p.n("trimAllowance"), roundTo(-c.targetLength + c.secondClampEnd),
+    return {operationNumber(p, "020"), true, p.n("trimAllowance"), roundTo(-c.targetLength + c.secondClampEnd),
             25, c.targetBodyDiameter, -c.targetLength};
 }
-Plan firstSetup(const Parameters& p, const Calculations& c, const QString& id)
+struct SleeveStage
 {
-    struct Definition
-    {
-        QString id, title, tag, kind;
-        int tool;
-        double start, target, zStart, zEnd, depth, reference;
-        bool finish;
-    };
+    QString templateRow, title, tag, kind;
+    int tool;
+    double start, target, zStart, zEnd, depth, reference;
+    bool finish;
+};
+double roughPocketDepth(const Parameters& p, const Calculations& c)
+{
+    return roundTo(c.targetCounterboreDepth - std::min(p.n("finishAllowance"), c.targetCounterboreDepth / 2));
+}
+double roughFlangeWidth(const Parameters& p, const Calculations& c)
+{
+    return roundTo(c.targetFlangeWidth + std::min(p.n("finishAllowance"), (c.targetLength - c.targetFlangeWidth) / 2));
+}
+static QVector<SleeveStage> firstSetupStages(const Parameters& p, const Calculations& c)
+{
     const auto allowance = p.n("finishAllowance");
-    const QVector<Definition> definitions = {
+    const auto roughBore = roundTo(c.targetBoreDiameter - 2 * allowance);
+    const auto finishEnd = std::min(c.cutLength, roundTo(c.targetLength + SleeveNoseRadius));
+    const auto flangeEnd = std::min(c.cutLength, roundTo(c.targetFlangeWidth + SleeveNoseRadius));
+    // The original row keys are used by saved card text. Number the NC transitions
+    // separately so that the surface and its overrides stay together.
+    return {
         {"010.01", "Буртик — черновое точение", "FLANGE ROUGH", "outer", 1, p.n("stockDiameter"),
-         c.targetFlangeDiameter + 2 * allowance, 0, c.targetFlangeWidth, p.n("depthOutside"), p.n("stockDiameter"),
+         c.targetFlangeDiameter + 2 * allowance, 0, flangeEnd, p.n("depthOutside"), p.n("stockDiameter"),
          false},
-        {"010.02", "Буртик — чистовое точение", "FLANGE FINISH", "outer", 1, c.targetFlangeDiameter + 2 * allowance,
-         c.targetFlangeDiameter, 0, c.targetFlangeWidth, allowance, c.targetFlangeDiameter, true},
         {"010.03", "Тело — черновое точение", "BODY ROUGH", "body", 3, p.n("stockDiameter"),
-         c.targetBodyDiameter + 2 * allowance, c.cutLength, c.targetFlangeWidth, p.n("depthOutside"),
+         c.targetBodyDiameter + 2 * allowance, c.cutLength, roughFlangeWidth(p, c), p.n("depthOutside"),
          p.n("stockDiameter"), false},
         {"010.04", "Тело — чистовое точение", "BODY FINISH", "body", 3, c.targetBodyDiameter + 2 * allowance,
-         c.targetBodyDiameter, c.cutLength, c.targetFlangeWidth, allowance, c.targetBodyDiameter, true},
+         c.targetBodyDiameter, finishEnd, c.targetFlangeWidth, allowance, c.targetBodyDiameter, true},
+        {"010.02", "Буртик — чистовое точение", "FLANGE FINISH", "outer", 1, c.targetFlangeDiameter + 2 * allowance,
+         c.targetFlangeDiameter, 0, flangeEnd, allowance, c.targetFlangeDiameter, true},
         {"010.05", "Основное отверстие — черновое растачивание", "BORE ROUGH", "inner", 2, p.n("stockBore"),
-         c.targetBoreDiameter - 2 * allowance, 0, c.cutLength, p.n("depthInside"), c.targetBoreDiameter, false},
-        {"010.06", "Основное отверстие — чистовое растачивание", "BORE FINISH", "inner", 2,
-         c.targetBoreDiameter - 2 * allowance, c.targetBoreDiameter, 0, c.cutLength, p.n("finishAllowance"),
-         c.targetBoreDiameter, true},
-        {"010.07", "Внутренняя ступень — черновое растачивание", "STEP ROUGH", "inner", 2, c.targetBoreDiameter,
-         c.targetCounterboreDiameter - 2 * allowance, 0, c.targetCounterboreDepth, p.n("depthInside"),
+         roughBore, 0, c.cutLength, p.n("depthInside"), c.targetBoreDiameter, false},
+        {"010.07", "Внутренняя ступень — черновое растачивание", "STEP ROUGH", "inner", 2, roughBore,
+         c.targetCounterboreDiameter - 2 * allowance, 0, roughPocketDepth(p, c), p.n("depthInside"),
          c.targetCounterboreDiameter, false},
         {"010.08", "Внутренняя ступень — чистовое растачивание", "STEP FINISH", "inner", 2,
          c.targetCounterboreDiameter - 2 * allowance, c.targetCounterboreDiameter, 0, c.targetCounterboreDepth,
-         allowance, c.targetCounterboreDiameter, true}};
-    Builder b;
-    b.plan.id = id;
+         allowance, c.targetCounterboreDiameter, true},
+        {"010.06", "Основное отверстие — чистовое растачивание", "BORE FINISH", "inner", 2, roughBore,
+         c.targetBoreDiameter, c.targetCounterboreDepth, finishEnd,
+         allowance, c.targetBoreDiameter, true}};
+}
+qint64 sleevePassCount(const Parameters& p, const Calculations& c)
+{
+    // The second setup roughs to the finishing stock, then faces to Z0 in one pass.
+    qint64 count = 1 + passCount(p.n("trimAllowance"), p.n("finishAllowance"), p.n("depthOutside"), PassAxis::Z);
+    for (const auto& stage : firstSetupStages(p, c))
+        count += passCount(stage.start, stage.target, stage.depth, PassAxis::Diameter);
+    return count;
+}
+Plan firstSetup(const Parameters& p, const Calculations& c)
+{
+    PlanBuilder b;
     b.plan.setup = firstSetupFixture(p, c);
     if (p.b("simulationBlank"))
         b.plan.blank = Plan::Blank{0, -c.stockLength, c.jawsFrontZ, p.n("stockDiameter"), p.n("stockBore")};
     b.prepare();
     int activeTool = 0;
-    for (const auto& d : definitions)
+    for (const auto& d : firstSetupStages(p, c))
     {
         Transition t;
-        t.id = d.id;
-        t.title = d.title;
+        t.id = b.nextId();
+        t.templateRow = d.templateRow;
+        t.finishing = d.finish;
         t.tool = "T" + number(p.n(d.tool == 2 ? "boringToolNumber" : d.tool == 3 ? "bodyToolNumber" : "outerToolNumber"));
         t.kind = d.kind;
+        t.title = p.json().value("surfaceNames").toObject().value(t.sleeveSurface())
+                      .toString(d.title.section(" —", 0, 0)) + d.title.mid(d.title.indexOf(" —"));
         t.diameter = roundTo(d.target);
         t.startDiameter = roundTo(d.start);
         t.rpm = std::min(p.n("rpmMax"), std::floor(1000 * p.n("cuttingSpeed") / (std::numbers::pi * d.reference)));
@@ -144,11 +125,11 @@ Plan firstSetup(const Parameters& p, const Calculations& c, const QString& id)
         t.passes = passes(d.start, d.target, d.depth);
         t.zStart = -d.zStart;
         t.zEnd = -d.zEnd;
-        if (d.tool != activeTool)
+        const bool changed = d.tool != activeTool;
+        if (changed)
         {
             if (activeTool != 0)
             {
-                b.move("G0", c.clearOut, p.n("clearanceZ"), nullptr);
                 b.emit(InstructionKind::FeedPerMinute);
                 b.emit(InstructionKind::CoolantOff);
                 b.emit(InstructionKind::Stop);
@@ -170,46 +151,65 @@ Plan firstSetup(const Parameters& p, const Calculations& c, const QString& id)
             b.emit(InstructionKind::CoolantOn);
             activeTool = d.tool;
         }
-        b.emit(InstructionKind::Comment, 0, 0, "TR " + d.id + " " + d.tag);
+        b.emit(InstructionKind::Comment, 0, 0, "TR " + t.id + " " + d.tag);
         b.emit(InstructionKind::Speed, 0, t.rpm);
         b.emit(InstructionKind::FeedPerRevolution);
-        b.move("G0", d.kind == "inner" ? c.clearIn : c.clearOut, p.n("clearanceZ"), &t);
+        const bool pocket = t.sleeveSurface() == "counterboreDiameter";
+        const bool linked = d.kind == "inner" && d.finish && !pocket;
+        if (pocket)
+        {
+            t.finishesShoulder = d.finish;
+            t.axialAllowance = roundTo(c.targetCounterboreDepth - d.zEnd);
+        }
+        if (d.kind == "body")
+        {
+            t.finishesShoulder = d.finish;
+            t.axialAllowance = roundTo(d.zEnd - c.targetFlangeWidth);
+        }
+        const auto clear = d.kind == "inner" ? c.clearIn : c.clearOut;
+        const auto safeZ = p.n("clearanceZ");
+        if (changed)
+            b.move("G0", clear, safeZ, &t);
         for (const auto diameter : t.passes)
         {
-            if (d.kind == "body")
+            const bool body = d.kind == "body"; // The left-hand tool cuts towards the front face.
+            if (body)
             {
-                b.move("G0", c.clearOut, -d.zStart, &t);
+                b.move("G0", clear, -d.zStart, &t);
+                if (d.finish && c.cutLength - d.zStart > SleeveNoseRadius)
+                    b.move("G0", std::min(clear, d.start + 2 * p.n("clearanceX")), -d.zStart, &t);
                 b.move("G1", diameter, -d.zStart, &t);
-                b.move("G1", diameter, -d.zEnd, &t);
-                b.move("G0", c.clearOut, -d.zEnd, &t);
-                b.move("G0", c.clearOut, p.n("clearanceZ"), &t);
             }
-            else if (d.kind == "outer")
+            else if (!linked)
+                b.move("G0", diameter, safeZ, &t);
+            b.move("G1", diameter, -d.zEnd, &t);
+            if (t.finishesShoulder)
             {
-                b.move("G0", diameter, p.n("clearanceZ"), &t);
-                b.move("G1", diameter, -d.zEnd, &t);
-                b.move("G0", c.clearOut, -d.zEnd, &t);
-                b.move("G0", c.clearOut, p.n("clearanceZ"), &t);
+                if (pocket)
+                {
+                    b.move("G1", c.targetBoreDiameter, -d.zEnd, &t);
+                    continue; // The same bar continues directly along the through bore.
+                }
+                b.move("G1", clear, -d.zEnd, &t);
             }
             else
             {
-                b.move("G0", diameter, p.n("clearanceZ"), &t);
-                b.move("G1", diameter, -d.zEnd, &t);
-                b.move("G1", c.clearIn, -d.zEnd, &t);
-                b.move("G0", c.clearIn, p.n("clearanceZ"), &t);
+                // Step back along the cut before traversing radially at rapid speed.
+                const auto release = body ? std::max(-d.zStart, -d.zEnd - .2) : std::min(0., .2 - d.zEnd);
+                b.move("G1", diameter, release, &t);
+                b.move("G0", clear, release, &t);
             }
+            b.move("G0", clear, safeZ, &t);
         }
         b.plan.transitions.append(t);
     }
-    b.move("G0", c.clearIn, p.n("clearanceZ"), nullptr);
     b.move("G0", c.clearOut, p.n("clearanceZ"), nullptr);
     b.end();
     return b.plan;
 }
-Plan secondSetup(const Parameters& p, const Calculations& c, const QString& id)
+Plan secondSetup(const Parameters& p, const Calculations& c)
 {
-    Builder b;
-    b.plan.id = id;
+    PlanBuilder b;
     b.plan.setup = secondSetupFixture(p, c);
     const auto safeX = roundTo(c.targetBodyDiameter + 2 * p.n("clearanceX"));
     const auto insideX = roundTo(c.targetBoreDiameter - 2 * p.n("clearanceX"));
@@ -226,8 +226,11 @@ Plan secondSetup(const Parameters& p, const Calculations& c, const QString& id)
         if (stage == 0 && roughPasses.isEmpty())
             continue;
         Transition t;
-        t.id = stage == 0 ? "020.01" : "020.02";
-        t.title = stage == 0 ? "Задний торец — черновое торцевание" : "Задний торец — чистовое торцевание";
+        t.finishing = stage == 1;
+        t.templateRow = stage == 0 ? "020.01" : "020.02";
+        t.id = b.plan.setup.id + (stage == 0 ? ".01" : ".02");
+        t.title = p.json().value("surfaceNames").toObject().value("face.left").toString("Задний торец") +
+                  (stage == 0 ? " — черновое торцевание" : " — чистовое торцевание");
         t.tool = "T" + number(p.n("outerToolNumber"));
         t.kind = "face";
         t.diameter = c.targetBodyDiameter;

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_WIN32)
     execute_process(COMMAND cmd.exe /d /c "chcp 65001 >nul")
 endif()
-project(ParamForge VERSION 3.0.1 LANGUAGES C CXX)
+project(ParamForge VERSION 4.0.0 LANGUAGES C CXX)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set_property(GLOBAL PROPERTY PREDEFINED_TARGETS_FOLDER "CMake")
 if(DEFINED PARAMFORGE_MSVC_INCLUDES_PREFIX)
@@ -38,8 +38,12 @@ set(BUILD_EXAMPLES OFF CACHE BOOL "" FORCE)
 set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(miniz URL https://github.com/richgel999/miniz/archive/refs/tags/3.1.2.tar.gz URL_HASH SHA256=98468f8924934b723276680f85238b6c78bf1f8b49b4459cc9b7214a20e2e9fb DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(json miniz)
+include(src/files/step.cmake)
 add_library(ParamForge.Core STATIC
-    src/core/model.h src/core/geometry.h
+    src/core/documentation.h src/core/documentation.cpp
+    src/core/card_additions.h src/core/card_additions.cpp
+    src/core/model.h src/core/geometry.h src/core/turning_profile.h src/core/turning_profile.cpp
+    src/core/profile_planning.cpp src/core/profile_validation.cpp src/core/plan_builder.h
     src/core/engine.h src/core/tolerances.h src/core/tooling.h src/core/planning.h src/core/postprocessor.h src/core/verifier.h src/core/operations.h
     src/core/model.cpp src/core/tolerances.cpp src/core/engine.cpp src/core/tooling.cpp
     src/core/planning.cpp src/core/postprocessor.cpp src/core/verifier.cpp src/core/operations.cpp
@@ -47,23 +51,48 @@ add_library(ParamForge.Core STATIC
 target_include_directories(ParamForge.Core PUBLIC src)
 target_link_libraries(ParamForge.Core PUBLIC Qt6::Core)
 target_compile_definitions(ParamForge.Core PUBLIC QT_NO_KEYWORDS PARAMFORGE_VERSION="${PROJECT_VERSION}")
-add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp src/files/cards.cpp)
+add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp src/files/cards.cpp
+    src/files/kit_location.h src/files/kit_location.cpp
+    src/files/step_import.cpp src/files/step_import.h src/files/part_file.cpp src/files/part_file.h)
+add_dependencies(ParamForge.Files ParamForge.Step)
 target_link_libraries(ParamForge.Files PUBLIC ParamForge.Core PRIVATE miniz nlohmann_json::nlohmann_json)
 if(WIN32)
     target_link_libraries(ParamForge.Files PRIVATE gdi32)
 endif()
 if(PARAMFORGE_BUILD_DESKTOP)
     add_library(ParamForge.Desktop STATIC
+        src/desktop/documentation_view.h src/desktop/documentation_view.cpp src/desktop/documentation_steps.cpp
+        src/desktop/profile_length_editor.cpp src/desktop/profile_length_editor.h
+        src/desktop/profile_dimensions.cpp src/desktop/profile_dimensions.h
+        src/desktop/profile_chamfer_list.cpp src/desktop/profile_chamfer_list.h
+        src/desktop/route_list.cpp src/desktop/route_list.h
+        src/desktop/profile_view.cpp src/desktop/profile_view.h src/desktop/profile_section.cpp src/desktop/profile_section.h
+        src/desktop/profile_measures.cpp src/desktop/profile_measures.h
+        src/desktop/profile_boring_tool.cpp src/desktop/profile_tools.cpp src/desktop/profile_tools.h
+        src/desktop/tool_table.cpp src/desktop/tool_table.h
+        src/desktop/tool_pages.cpp src/desktop/tool_pages.h
+        src/desktop/tool_catalog.cpp src/desktop/tool_catalog.h
+        src/desktop/tool_catalog_editor.cpp src/desktop/decimal_edit.h
+        src/desktop/cut_preview.h src/desktop/cut_preview.cpp
+        src/desktop/tool_sketch.cpp src/desktop/tool_sketch.h
+        src/desktop/tool_illustration.cpp src/desktop/tool_illustration.h
         src/desktop/window.h src/desktop/part_view.h src/desktop/process_view.h
         src/desktop/inspection_view.h src/desktop/part_3d.h src/desktop/controls.h
-        src/desktop/window.cpp src/desktop/part_view.cpp
-        src/desktop/process_view.cpp src/desktop/inspection_view.cpp
+        src/desktop/window.cpp src/desktop/window_projects.cpp src/desktop/window_export.cpp
+        src/desktop/part_view.cpp
+        src/desktop/navigation_sidebar.cpp src/desktop/navigation_sidebar.h
+        src/desktop/process_view.cpp src/desktop/inspection_view.cpp src/desktop/trajectory_canvas.cpp
+        src/desktop/machining_tree.cpp src/desktop/machining_tree.h
+        src/desktop/nc_playback.cpp src/desktop/nc_playback.h
         src/desktop/part_3d.cpp src/desktop/controls.cpp
-        src/desktop/theme.h src/desktop/theme.cpp
+        src/desktop/theme.h src/desktop/theme.cpp src/desktop/control_frame.h src/desktop/control_frame.cpp
         src/desktop/drawing.h src/desktop/drawing.cpp
+        src/desktop/section_dimensions.h src/desktop/section_dimensions.cpp
         src/desktop/numeric_edit.h src/desktop/numeric_edit.cpp
         src/desktop/parameter_row.h src/desktop/parameter_row.cpp
+        src/desktop/dimension_panel.h src/desktop/dimension_panel.cpp
         src/desktop/dimension_pane.h src/desktop/dimension_pane.cpp
+        src/desktop/dimension_flyout.h src/desktop/dimension_flyout.cpp
         src/desktop/setup_drawing.h src/desktop/setup_drawing.cpp)
     target_link_libraries(ParamForge.Desktop PUBLIC ParamForge.Files Qt6::Widgets Qt6::OpenGLWidgets Qt6::Concurrent)
     add_executable(ParamForge WIN32 src/desktop/main.cpp)
@@ -80,7 +109,7 @@ if(BUILD_TESTING)
     add_test(NAME core COMMAND ParamForge.Tests)
     if(PARAMFORGE_BUILD_DESKTOP)
         add_executable(ParamForge.UiTests tests/ui_tests.cpp)
-        target_link_libraries(ParamForge.UiTests PRIVATE ParamForge.Desktop Qt6::Test)
+        target_link_libraries(ParamForge.UiTests PRIVATE ParamForge.Desktop Qt6::Test miniz)
         add_test(NAME ui COMMAND ParamForge.UiTests)
     endif()
 endif()

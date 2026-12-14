@@ -3,11 +3,14 @@
 #include "core/geometry.h"
 #include "core/planning.h"
 #include "core/tooling.h"
+#include "drawing.h"
 #include "numeric_edit.h"
 #include "theme.h"
-#include <QKeyEvent>
+#include "tool_sketch.h"
+#include "tool_pages.h"
+#include <QEvent>
+#include <QGridLayout>
 #include <QLabel>
-#include <QMouseEvent>
 #include <QPainter>
 #include <QScrollArea>
 #include <QSignalBlocker>
@@ -19,8 +22,12 @@ namespace pf::ui
 ProcessDiagram::ProcessDiagram(QWidget* parent) : QWidget(parent)
 {
     setObjectName("processDiagram");
-    setMinimumHeight(300);
     setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Expanding);
+    setMinimumHeight(300);
+}
+QRect ProcessDiagram::drawingRect() const
+{
+    return rect().adjusted(PanelInset, PanelInset, -PanelInset, -PanelInset);
 }
 void ProcessDiagram::setParameters(const Parameters& p)
 {
@@ -47,9 +54,10 @@ void ProcessDiagram::paintEvent(QPaintEvent*)
     painter.fillRect(rect(), paper());
     const auto c = calculate(parameters);
     const auto setup = setupIndex == 0 ? firstSetupFixture(parameters, c) : secondSetupFixture(parameters, c);
-    const auto bounds = QRectF(rect().adjusted(8, 8, -8, -8));
-    viewport = fitSetup(bounds, parameters, setup, false, true, viewport ? &*viewport : nullptr);
-    drawSetup(painter, bounds, parameters, setup, focusedKey, false, viewport);
+    const QRectF bounds(drawingRect());
+    viewport = fitSetup(bounds, parameters, setup, SetupView::Fixture, true, viewport ? &*viewport : nullptr);
+    drawSetup(painter, bounds, parameters, setup, focusedKey, SetupView::Fixture, viewport);
+    drawCoordinateAxes(painter, size(), viewport->zDirection);
 }
 void ProcessDiagram::resizeEvent(QResizeEvent* e)
 {
@@ -60,38 +68,33 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
 {
     auto layout = new QHBoxLayout(this);
     layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(6);
-    sections = new QListWidget(this);
-    sections->setObjectName("processSections");
-    sections->addItems({"Подготовка", "Инструмент", "Режимы", "Реквизиты"});
-    sections->setMinimumWidth(100);
-    sections->setMaximumWidth(128);
-    sections->setItemDelegate(new ItemDelegate(sections));
-    sections->installEventFilter(this);
-    layout->addWidget(sections, 1);
-    pages = new QStackedWidget(this);
+    layout->setSpacing(0);
+    auto* left = new QWidget(this);
+    left->setMinimumWidth(284);
+    left->setMaximumWidth(320);
+    auto* column = new QVBoxLayout(left);
+    column->setContentsMargins(0, 0, 1, 0);
+    column->setSpacing(0);
+    auto* selector = new QHBoxLayout;
+    selector->setContentsMargins(ContentSideInset, PanelInset, ContentSideInset, 0);
+    selector->addWidget(new QLabel(tr("Установ"), left));
+    setupChoice = new SetupSelector(left);
+    setupChoice->setObjectName("fixtureSetup");
+    setupChoice->setAccessibleName(tr("Установ"));
+    selector->addWidget(setupChoice);
+    selector->addStretch();
+    column->addLayout(selector);
+    pages = new QStackedWidget(left);
     pages->setObjectName("processParameters");
-    pages->installEventFilter(this);
-    pages->setMinimumWidth(284);
-    pages->setMaximumWidth(320);
-    layout->addWidget(pages, 3);
+    column->addWidget(pages, 1);
+    layout->addWidget(left, 3);
+    addPanelDivider(left, Qt::RightEdge);
     const QVector<QStringList> keys = {
         {"stockDiameter", "stockBore", "blankLength", "blankOverhang", "trimAllowance", "frontFacingAllowance"},
-        {"outerTool",
-         "customOuterName",
-         "outerToolNumber",
-         "outerCorrector",
-         "bodyTool",
-         "customBodyName",
-         "bodyToolNumber",
-         "bodyCorrector",
-         "boringToolNumber",
-         "boringCorrector",
-         "boringTool",
-         "boringOverhang",
-         "boringClamp",
-         "customBoringName",
-         "customBoringDiameter",
+        {"outerToolNumber", "outerCorrector", "outerTool", "customOuterName",
+         "bodyToolNumber", "bodyCorrector", "bodyTool", "customBodyName",
+         "boringToolNumber", "boringCorrector", "boringTool", "customBoringName",
+         "boringOverhang", "boringClamp", "customBoringDiameter",
          "customBoringMinBore",
          "customBoringOffset",
          "customBoringLength",
@@ -104,25 +107,22 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
     for (int index = 0; index < keys.size(); ++index)
     {
         auto scroll = new QScrollArea(pages);
-        scroll->installEventFilter(this);
-        scroll->viewport()->installEventFilter(this);
         scroll->setWidgetResizable(true);
         scroll->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
         auto content = new QWidget(scroll);
-        content->installEventFilter(this);
         auto form = new QVBoxLayout(content);
-        form->setContentsMargins(14, 12, 14, 12);
+        form->setContentsMargins(ContentSideInset, 12, ContentSideInset, 12);
         form->setSpacing(3);
         QVector<ParameterRow*> group;
         QVBoxLayout* rowForm = form;
         QWidget* rowHost = content;
-        const auto parameterGroup = [this, content, form, &rowForm, &rowHost](const QString& title, const QString& name)
+        const auto parameterGroup = [content, form, &rowForm, &rowHost](const QString& title, const QString& name)
         {
             if (form->count())
                 form->addSpacing(8);
             rowHost = new QWidget(content);
             rowHost->setObjectName(name);
-            rowHost->installEventFilter(this);
+            rowHost->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
             rowForm = new QVBoxLayout(rowHost);
             rowForm->setContentsMargins(0, 0, 0, 8);
             rowForm->setSpacing(3);
@@ -137,11 +137,6 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
         if (index == Preparation)
         {
             auto heading = parameterGroup("Заготовка", "stockParameters");
-            secondStock = new QLabel(rowHost);
-            secondStock->setObjectName("secondStock");
-            secondStock->setWordWrap(true);
-            secondStock->setMargin(6);
-            rowForm->addWidget(secondStock);
             resetStock = new QToolButton(rowHost);
             resetStock->setObjectName("resetStock");
             resetStock->setText("Сбросить");
@@ -154,70 +149,44 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
             rowForm->insertLayout(0, header);
             connect(resetStock, &QToolButton::clicked, this, &ProcessView::stockResetRequested);
         }
+        QGridLayout* toolGrid = nullptr;
         if (index == Tooling)
         {
-            const auto toolCard = [content, form](const QString& title, const QStringList& facts)
+            // The original sleeve has three fixed roles. Keep the existing field bindings for each position.
+            rowHost = new QWidget(content);
+            rowHost->setObjectName("setupToolTable");
+            toolGrid = new QGridLayout(rowHost);
+            toolGrid->setContentsMargins(0, 0, 0, 0);
+            toolGrid->setHorizontalSpacing(4);
+            toolGrid->setVerticalSpacing(3);
+            toolGrid->setColumnStretch(2, 1);
+            const QStringList titles{"T", "D", tr("Инструмент")};
+            for (int col = 0; col < titles.size(); ++col)
             {
-                auto card = new QFrame(content);
-                card->setObjectName("toolCard");
-                auto group = new QVBoxLayout(card);
-                group->setContentsMargins(10, 10, 10, 10);
-                group->setSpacing(5);
-                auto heading = new QLabel(title, card);
-                auto font = heading->font();
-                font.setBold(true);
-                heading->setFont(font);
-                heading->setWordWrap(true);
-                group->addWidget(heading);
-                for (const auto& text : facts)
-                {
-                    auto label = new QLabel(text, card);
-                    label->setWordWrap(true);
-                    group->addWidget(label);
-                }
-                form->addWidget(card);
-                return card;
-            };
-            auto outerTools = toolCard("Наружное точение", {"Радиус вершины 0,4 мм"});
-            outerTools->setObjectName("outerToolCard");
-            outerTools->installEventFilter(this);
-            const auto toolGroup = [this, outerTools](const QString& title, const QString& explanation)
-            {
-                auto group = new QWidget(outerTools);
-                group->installEventFilter(this);
-                auto layout = new QVBoxLayout(group);
-                layout->setContentsMargins(0, 4, 0, 0);
-                layout->setSpacing(3);
-                auto heading = new QLabel(title, group);
-                heading->setToolTip(explanation);
-                auto font = heading->font();
-                font.setBold(true);
-                heading->setFont(font);
-                layout->addWidget(heading);
-                outerTools->layout()->addWidget(group);
-                return group;
-            };
-            rowHost = toolGroup("Прямой резец", "Обработка буртика в 010 и заднего торца в 020.");
-            rowForm = qobject_cast<QVBoxLayout*>(rowHost->layout());
-            bodyToolCard =
-                toolGroup("Обратный резец", "Продольное точение к буртику с подачей +Z. Другое направление резания.");
-            bodyToolCard->setObjectName("reverseToolParameters");
-            boringToolCard = toolCard("Растачивание", {});
-            boringToolCard->installEventFilter(this);
+                auto* heading = new QLabel(titles[col], rowHost);
+                heading->setProperty("toolHeading", true);
+                heading->setAlignment(col < 2 ? Qt::AlignCenter : Qt::AlignLeft | Qt::AlignVCenter);
+                toolGrid->addWidget(heading, 0, col);
+            }
+            form->addWidget(rowHost);
+            auto* outerSketch = new ToolSketch(content);
+            outerSketch->setObjectName("legacyTurningSketch");
+            ProfileTool outerGeometry;
+            outerGeometry.id = "outer";
+            outerSketch->setTool(outerGeometry);
+            form->addWidget(outerSketch);
         }
         if (index == Regimes)
             parameterGroup("Обработка", "cuttingParameters");
         for (const auto& key : keys[index])
         {
-            if (key == "bodyTool")
+            if (key == "boringOverhang")
             {
-                rowHost = bodyToolCard;
-                rowForm = qobject_cast<QVBoxLayout*>(rowHost->layout());
-            }
-            if (key == "boringToolNumber")
-            {
-                rowHost = boringToolCard;
-                rowForm = qobject_cast<QVBoxLayout*>(rowHost->layout());
+                parameterGroup("Растачивание", "boringParameters");
+                boringToolCard = rowHost;
+                boringSketch = new ToolSketch(rowHost);
+                boringSketch->setObjectName("legacyBoringSketch");
+                toolGrid = nullptr;
             }
             if (key == "clearanceX")
                 parameterGroup("Подходы", "approachParameters");
@@ -249,7 +218,7 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
             {
                 f.label = "Ширина реза";
                 f.note = "Задаётся по отрезному инструменту. Учитывается в длине заготовки и картах. "
-                         "Отрезка выполняется вручную между 010 и 020 и не входит в УП.";
+                         "Отрезка выполняется вручную между установами и не входит в УП.";
             }
             if (index == Tooling && key.endsWith("ToolNumber"))
             {
@@ -259,42 +228,58 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
             if (index == Tooling && key.endsWith("Corrector"))
             {
                 f.label = "Корректор D";
-                f.note = "Номер режущей кромки с сохранёнными размерами и привязкой этого инструмента в ЧПУ.";
+                f.note = toolCorrectorHint();
             }
             auto row = new ParameterRow(f, false, rowHost);
+            if (rowHost == boringToolCard)
+            {
+                static const QHash<QString, ToolSketch::Measure> sizes{
+                    {"customBoringMinBore", ToolSketch::Opening}, {"customBoringDiameter", ToolSketch::Diameter},
+                    {"customBoringLength", ToolSketch::Length}, {"customBoringOffset", ToolSketch::Offset},
+                    {"boringOverhang", ToolSketch::Overhang}, {"boringClamp", ToolSketch::Grip}};
+                if (sizes.contains(key))
+                    boringSketch->watchField(row, sizes.value(key));
+            }
             group.append(row);
             rows.append(row);
             fieldSections[key] = index;
-            rowForm->addWidget(row);
-            connect(row, &ParameterRow::edited, this, &ProcessView::valueEdited);
-            connect(row, &ParameterRow::parentRequested, this, [this] { sections->setFocus(); });
-            connect(row, &ParameterRow::navigate, this,
-                    [this, row, index](int delta)
+            if (toolGrid)
+            {
+                const bool reverse = key.contains("body", Qt::CaseInsensitive);
+                const bool boring = key.contains("boring", Qt::CaseInsensitive);
+                const int line = boring ? 5 : reverse ? 3 : 1;
+                const int col = key.endsWith("ToolNumber") ? 0 : key.endsWith("Corrector") ? 1 : 2;
+                row->useAsToolCell();
+                if (row->choices)
+                {
+                    const auto role = boring ? tr("Оправка") : reverse ? tr("Обратный") : tr("Прямой");
+                    row->choices->setAccessibleName(role);
+                    for (int i = 0; i < row->choices->count(); ++i)
                     {
-                        if (index == Preparation && setupChoice->currentIndex() == 1)
-                        {
-                            secondFixture->setCurrentRow(delta > 0 ? 0 : secondFixture->count() - 1);
-                            secondFixture->setFocus();
-                            return;
-                        }
-                        if (simulationBlank->isVisible() && ((row->key == "frontFacingAllowance" && delta > 0) ||
-                                                             (row->key == "stockDiameter" && delta < 0)))
-                        {
-                            simulationBlank->setFocus();
-                            return;
-                        }
-                        const auto& group = pageRows[index];
-                        int next = static_cast<int>(group.indexOf(row));
-                        for (int visited = 0; visited < group.size(); ++visited)
-                        {
-                            next = (next + delta + group.size()) % group.size();
-                            if (group[next]->input->isEnabled() && !group[next]->isHidden())
-                            {
-                                group[next]->setFocus();
-                                break;
-                            }
-                        }
-                    });
+                        const auto text = role + " · " + row->choices->itemText(i);
+                        row->choices->setItemText(i, text);
+                        row->choices->setItemData(i, text, Qt::ToolTipRole);
+                    }
+                }
+                toolGrid->addWidget(row, line + int(key.endsWith("Name")), col);
+            }
+            else
+                rowForm->addWidget(row);
+            const auto mode = stockAutoFlag(key);
+            if (!mode.isEmpty())
+            {
+                auto* check = new QCheckBox("Авто", row);
+                check->setObjectName(mode);
+                check->setAccessibleName("Авто — " + f.label);
+                check->setToolTip("Рассчитывать по параметрам детали и закрепления");
+                row->layout()->addWidget(check);
+                stockModes.insert(mode, check);
+                connect(check, &QCheckBox::toggled, this, [this, mode](bool on)
+                {
+                    Q_EMIT valueEdited(mode, on ? "true" : "false");
+                });
+            }
+            connect(row, &ParameterRow::edited, this, &ProcessView::valueEdited);
         }
         if (index == Preparation)
         {
@@ -318,34 +303,26 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
             rowForm->addWidget(secondFixture);
         }
         if (index == Tooling)
+            boringToolCard->layout()->addWidget(boringSketch);
+        if (index == Tooling)
         {
-            boringToolFacts = new QLabel(boringToolCard);
-            boringToolFacts->setWordWrap(true);
-            boringToolFacts->setMargin(6);
-            boringToolCard->layout()->addWidget(boringToolFacts);
+            programTools = new ProgramTools(content);
+            form->addWidget(programTools);
         }
         form->addStretch();
         pageRows.append(group);
         scroll->setWidget(content);
         pages->addWidget(scroll);
     }
-    auto preview = new QWidget(this);
-    layout->addWidget(preview, 4);
-    auto previewLayout = new QVBoxLayout(preview);
-    previewLayout->setContentsMargins(10, 10, 10, 10);
-    setupChoice = new ChoiceList(preview);
-    setupChoice->setObjectName("fixtureSetup");
-    setupChoice->addItem("010", "010");
-    setupChoice->addItem("020", "020");
-    setupChoice->setAccessibleName("Установ");
-    previewLayout->addWidget(setupChoice, 0, Qt::AlignLeft);
-    auto sequence = new QLabel("010 → отрезка и ручная переустановка → 020", preview);
-    sequence->setObjectName("setupSequence");
-    sequence->setWordWrap(true);
-    previewLayout->addWidget(sequence);
-    diagram = new ProcessDiagram(preview);
-    previewLayout->addWidget(diagram, 1);
-    connect(setupChoice, &ChoiceList::currentIndexChanged, this, [this] { updateContext(); });
+    diagram = new ProcessDiagram(this);
+    connect(programTools, &ProgramTools::useSelected, this, [this](const QString& id, const QString&, const QString& setup)
+    {
+        if (!setup.isEmpty())
+            setupChoice->setCurrentIndex(setup == setupChoice->button(1)->text() ? 1 : 0);
+        diagram->highlight(id);
+    });
+    layout->addWidget(diagram, 4);
+    connect(setupChoice, &SetupSelector::currentIndexChanged, this, [this] { updateContext(); });
     for (auto row : rows)
         connect(row, &ParameterRow::activated, this,
                 [this, row](const QString& key)
@@ -358,26 +335,29 @@ ProcessView::ProcessView(QWidget* parent) : QWidget(parent)
                                                   ? "bodyTooling"
                                                   : "boringTooling")
                                            : key);
-                    if (auto scroll = qobject_cast<QScrollArea*>(pages->currentWidget()))
-                        scroll->ensureWidgetVisible(row, 0, 12);
+                    for (auto* parent = row->parentWidget(); parent; parent = parent->parentWidget())
+                        if (auto* scroll = qobject_cast<QScrollArea*>(parent))
+                        {
+                            scroll->ensureWidgetVisible(row, 0, 12);
+                            break;
+                        }
                 });
-    connect(sections, &QListWidget::currentRowChanged, this,
-            [this](int i)
-            {
-                pages->setCurrentIndex(i);
-                updateContext();
-            });
-    connect(sections, &QListWidget::itemClicked, this, [this] { focusFirst(); });
+    connect(pages, &QStackedWidget::currentChanged, this, &ProcessView::updateContext);
     connect(secondFixture, &QListWidget::currentRowChanged, this,
             [this](int i) { diagram->highlight(i == 0 ? "gripLength" : ""); });
-    sections->setCurrentRow(0);
     setParameters(Parameters());
 }
 void ProcessView::setParameters(const Parameters& p)
 {
     parameters = p;
+    setupChoice->setOperationNumbers(p);
     const QSignalBlocker blankBlocker(simulationBlank);
     simulationBlank->setChecked(p.b("simulationBlank"));
+    for (auto it = stockModes.cbegin(); it != stockModes.cend(); ++it)
+    {
+        const QSignalBlocker blocker(it.value());
+        it.value()->setChecked(p.b(it.key()));
+    }
     auto display = p;
     const auto sizes = calculate(p);
     display.set("blankLength", sizes.rawStockLength);
@@ -394,37 +374,38 @@ void ProcessView::setParameters(const Parameters& p)
             std::max(0., std::min({p.n("boringOverhang"), tool.maxOverhang,
                                    tool.length - std::max(p.n("boringClamp"), 4 * tool.diameter)}));
         const auto reach = std::max(0., allowedOverhang - 5);
-        boringToolFacts->setText("Диаметр оправки " + localized(tool.diameter) + " мм\nИсходное отверстие от " +
-                                 localized(tool.minBore + 2 * p.n("clearanceX")) +
-                                 " мм с учётом отвода\nГлубина обработки до " + localized(reach) + " мм");
+        boringSketch->setMountedBar(tool, p.n("boringOverhang"), p.n("boringClamp"));
+        boringToolCard->setToolTip(tr("Вылет до %1 мм\nВход с отводом от Ø%2 мм\nГлубина до %3 мм")
+            .arg(localized(tool.maxOverhang), localized(tool.minBore + 2 * p.n("clearanceX")), localized(reach)));
     }
     catch (const std::exception&)
     {
-        boringToolFacts->clear();
+        boringToolCard->setToolTip({});
+        boringSketch->setTool({});
     }
-    secondStock->setText("После отделения и переворота\nДлина " + localized(sizes.cutLength) +
-                         " мм\nЗадний торец — до длины " + localized(sizes.targetLength) + " мм");
+    setupChoice->button(1)->setToolTip(tr("Второй установ после отрезки и переворота\nДлина заготовки %1 мм\nДлина детали %2 мм")
+        .arg(localized(sizes.cutLength), localized(sizes.targetLength)));
     const QSignalBlocker factsBlocker(secondFixture);
     const int selected = secondFixture->currentRow();
     secondFixture->clear();
     secondFixture->addItems(
-        {"Захват за Ø" + localized(sizes.targetBodyDiameter) + ", пояс " + localized(sizes.secondClampStart) + "…" +
-             localized(sizes.secondClampEnd) + " мм от первого торца",
-         "Карман: Ø" + localized(sizes.softJawPocketDiameter) + " × " + localized(sizes.softJawPocketDepth) + " мм",
+        {tr("Захват за Ø%1 × %2 мм").arg(localized(sizes.targetBodyDiameter),
+                                        localized(sizes.secondClampEnd - sizes.secondClampStart)),
+         tr("Карман Ø%1 × %2 мм").arg(localized(sizes.softJawPocketDiameter), localized(sizes.softJawPocketDepth)),
          "Упор по первому торцу"});
+    secondFixture->item(0)->setToolTip(tr("Пояс %1…%2 мм от первого торца")
+        .arg(localized(sizes.secondClampStart), localized(sizes.secondClampEnd)));
     secondFixture->setCurrentRow(std::max(0, selected));
     updateContext();
 }
 void ProcessView::updateContext()
 {
-    const int section = sections->currentRow();
+    const int section = pages->currentIndex();
     if (section < 0)
         return;
     const bool second = setupChoice->currentIndex() == 1;
     resetStock->setVisible(!second);
-    secondStock->setVisible(second);
     boringToolCard->setVisible(!second);
-    bodyToolCard->setVisible(!second);
     partingParameters->setVisible(!second);
     simulationBlank->setVisible(!second && parameters.s("controller") == "sinumerik840dsl");
     diagram->setSetup(second ? 1 : 0);
@@ -494,7 +475,7 @@ void ProcessView::focusField(const QString& key)
         QStringList{"depthInside", "blankLength", "blankOverhang", "stockDiameter", "stockBore", "frontFacingAllowance"}
             .contains(key))
         setupChoice->setCurrentIndex(0);
-    sections->setCurrentRow(fieldSections[key]);
+    setSection(fieldSections[key]);
     for (auto row : rows)
         if (row->key == key)
         {
@@ -502,95 +483,32 @@ void ProcessView::focusField(const QString& key)
             return;
         }
 }
-void ProcessView::focusFirst()
+void ProcessView::setSection(int index)
 {
-    for (auto row : pageRows[sections->currentRow()])
-        if (row->input->isEnabled() && !row->isHidden())
-        {
-            row->setFocus();
-            return;
-        }
-    sections->setFocus();
+    if (index >= Preparation && index <= Regimes)
+        pages->setCurrentIndex(index);
+}
+int ProcessView::sectionIndex() const
+{
+    return pages->currentIndex();
+}
+QWidget* ProcessView::takeMetadataPage()
+{
+    auto* metadata = pages->widget(Metadata);
+    if (metadata)
+        pages->removeWidget(metadata);
+    return metadata;
 }
 bool ProcessView::eventFilter(QObject* object, QEvent* e)
 {
     if (object == simulationBlank && e->type() == QEvent::FocusIn)
         if (auto scroll = qobject_cast<QScrollArea*>(pages->currentWidget()))
             scroll->ensureWidgetVisible(simulationBlank, 0, 12);
-    if (object == simulationBlank && e->type() == QEvent::KeyPress)
-    {
-        const auto key = static_cast<QKeyEvent*>(e)->key();
-        if (key == Qt::Key_Up || key == Qt::Key_Down)
-        {
-            focusField(key == Qt::Key_Up ? "frontFacingAllowance" : "stockDiameter");
-            return true;
-        }
-        if (key == Qt::Key_Left)
-        {
-            sections->setFocus();
-            return true;
-        }
-    }
     if (object == secondFixture && e->type() == QEvent::FocusIn)
     {
         diagram->highlight(secondFixture->currentRow() == 0 ? "gripLength" : "");
         if (auto scroll = qobject_cast<QScrollArea*>(pages->currentWidget()))
             scroll->ensureWidgetVisible(secondFixture, 0, 12);
-    }
-    if (e->type() == QEvent::MouseButtonPress && object != sections && object != secondFixture &&
-        object != simulationBlank && static_cast<QMouseEvent*>(e)->button() == Qt::LeftButton)
-    {
-        if (const auto background = qobject_cast<QWidget*>(object))
-        {
-            for (auto row : background->findChildren<ParameterRow*>())
-                if (row->isVisible() && row->input->isEnabled())
-                {
-                    row->setFocus(Qt::MouseFocusReason);
-                    return true;
-                }
-            if (background->isAncestorOf(secondFixture) && secondFixture->isVisible())
-            {
-                secondFixture->setFocus(Qt::MouseFocusReason);
-                return true;
-            }
-        }
-        focusFirst();
-        return true;
-    }
-    if (object == sections && e->type() == QEvent::KeyPress)
-    {
-        const auto key = static_cast<QKeyEvent*>(e)->key();
-        if (key == Qt::Key_Up || key == Qt::Key_Down)
-        {
-            sections->setCurrentRow((sections->currentRow() + (key == Qt::Key_Down ? 1 : -1) + sections->count()) %
-                                    sections->count());
-            return true;
-        }
-        if (key == Qt::Key_Right || key == Qt::Key_Return)
-        {
-            focusFirst();
-            return true;
-        }
-        if (key == Qt::Key_Left)
-        {
-            Q_EMIT parentRequested();
-            return true;
-        }
-    }
-    if (object == secondFixture && e->type() == QEvent::KeyPress && static_cast<QKeyEvent*>(e)->key() == Qt::Key_Left)
-    {
-        sections->setFocus();
-        return true;
-    }
-    if (object == secondFixture && e->type() == QEvent::KeyPress)
-    {
-        const auto key = static_cast<QKeyEvent*>(e)->key();
-        if ((key == Qt::Key_Up && secondFixture->currentRow() <= 0) ||
-            (key == Qt::Key_Down && secondFixture->currentRow() == secondFixture->count() - 1))
-        {
-            focusFirst();
-            return true;
-        }
     }
     return QWidget::eventFilter(object, e);
 }

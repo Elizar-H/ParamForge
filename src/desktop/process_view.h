@@ -10,11 +10,14 @@
 
 namespace pf::ui
 {
+class ToolSketch;
+class ProgramTools;
 class ProcessDiagram final : public QWidget
 {
     Q_OBJECT
   public:
-    explicit ProcessDiagram(QWidget* parent = nullptr);
+    explicit ProcessDiagram(QWidget* parent);
+    QRect drawingRect() const;
     QSize sizeHint() const override
     {
         return {600, 430};
@@ -61,15 +64,18 @@ class ProcessView final : public QWidget
     void setParameters(const Parameters&);
     void setErrors(const QVector<Error>&);
     void focusField(const QString&);
-    QListWidget* sections;
+    void setSection(int index);
+    int sectionIndex() const;
+    int sectionForField(const QString& key) const { return fieldSections.value(key, Preparation); }
+    QWidget* takeMetadataPage();
     QVector<ParameterRow*> rows;
     QToolButton* resetStock;
-    ChoiceList* setupChoice;
+    SetupSelector* setupChoice;
+    ProgramTools* programTools = nullptr;
     ProcessDiagram* diagram;
   Q_SIGNALS:
     void valueEdited(const QString&, const QString&);
     void stockResetRequested();
-    void parentRequested();
 
   protected:
     bool eventFilter(QObject*, QEvent*) override;
@@ -77,18 +83,16 @@ class ProcessView final : public QWidget
   private:
     QStackedWidget* pages;
     QCheckBox* simulationBlank;
+    QMap<QString, QCheckBox*> stockModes;
     QListWidget* secondFixture;
     QWidget* fixtureParameters = nullptr;
-    QLabel* secondStock;
     QWidget* boringToolCard = nullptr;
-    QWidget* bodyToolCard = nullptr;
     QWidget* partingParameters = nullptr;
-    QLabel* boringToolFacts = nullptr;
+    ToolSketch* boringSketch = nullptr;
     Parameters parameters;
     QMap<QString, int> fieldSections;
     QString focusedField;
     QVector<QVector<ParameterRow*>> pageRows;
-    void focusFirst();
     void updateContext();
 };
 } // namespace pf::ui

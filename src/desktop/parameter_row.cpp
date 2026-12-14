@@ -1,6 +1,6 @@
 #include "parameter_row.h"
-#include "core/tooling.h"
 #include "controls.h"
+#include "core/tooling.h"
 #include "numeric_edit.h"
 #include "theme.h"
 #include <QAbstractItemView>
@@ -8,42 +8,69 @@
 #include <QFocusEvent>
 #include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMouseEvent>
+#include <QPainter>
 #include <QSignalBlocker>
 #include <QVBoxLayout>
+#include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace pf::ui
 {
 ParameterRow::ParameterRow(const Field& f, bool hasTolerance, QWidget* parent) : QWidget(parent), key(f.key)
 {
     setObjectName("row_" + key);
-    setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+    setSizePolicy(QSizePolicy::Preferred, hasTolerance ? QSizePolicy::Preferred : QSizePolicy::Fixed);
     setFocusPolicy(Qt::StrongFocus);
     setToolTip(f.note);
     auto layout = new QHBoxLayout(this);
-    layout->setContentsMargins(6, 4, 6, 4);
-    layout->setSpacing(8);
-    QString name = f.label;
     if (hasTolerance)
+    {
+        layout->setContentsMargins(ContentSideInset, 0, 3, 0);
+        layout->setSpacing(3);
+    }
+    else
+    {
+        layout->setContentsMargins(6, 4, 6, 4);
+        layout->setSpacing(8);
+    }
+    QHBoxLayout* captionLayout = layout;
+    if (hasTolerance)
+    {
+        caption = new QWidget(this);
+        caption->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+        caption->setAttribute(Qt::WA_TransparentForMouseEvents);
+        captionLayout = new QHBoxLayout(caption);
+        captionLayout->setContentsMargins(0, 2, 0, 2);
+        captionLayout->setSpacing(layout->spacing());
+        layout->addWidget(caption, 1);
+    }
+    QString name = f.label;
+    if (hasTolerance && name.contains(' '))
     {
         const auto split = name.lastIndexOf(' ');
         symbol = new QLabel(name.mid(split + 1), this);
-        symbol->setFixedWidth(26);
-        symbol->setAlignment(Qt::AlignCenter);
+        symbol->setFixedWidth(20);
+        symbol->setAlignment(Qt::AlignLeft | Qt::AlignVCenter);
         symbol->setAttribute(Qt::WA_TransparentForMouseEvents);
-        layout->addWidget(symbol);
+        captionLayout->addWidget(symbol);
         name = name.left(split);
     }
+    captionText = name;
     label = new QLabel(name + (!hasTolerance && !f.unit.isEmpty() ? ", " + f.unit : QString()), this);
+    label->setTextFormat(Qt::PlainText);
     label->setAttribute(Qt::WA_TransparentForMouseEvents);
     label->setWordWrap(true);
-    layout->addWidget(label, 1);
+    if (hasTolerance)
+        label->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    captionLayout->addWidget(label, 1);
     if (hasTolerance)
     {
         dimensionValue = new DimensionButton(this);
         dimensionValue->setObjectName("dimension_" + key);
-        dimensionValue->setFixedSize(128, 40);
+        dimensionValue->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
         dimensionValue->setFocusPolicy(Qt::StrongFocus);
         dimensionValue->setAccessibleName("Размер: " + f.label);
         layout->addWidget(dimensionValue);
@@ -57,6 +84,8 @@ ParameterRow::ParameterRow(const Field& f, bool hasTolerance, QWidget* parent) :
     input->setAccessibleName(f.label);
     input->setFixedSize(88, 30);
     textValue = schema()["defaults"].toObject().value(key).isString();
+    if (!textValue)
+        sizeNumberInput();
     const bool stacked = textValue && key != "boringTool" && key != "outerTool" && key != "bodyTool" &&
                          key != "customBoringName" && key != "customOuterName" && key != "customBodyName";
     if (stacked)
@@ -123,7 +152,20 @@ ParameterRow::ParameterRow(const Field& f, bool hasTolerance, QWidget* parent) :
     }
     else
         layout->addWidget(input);
-    connect(input, &QLineEdit::textEdited, this, [this](const QString& text) { Q_EMIT edited(key, text); });
+    if (stockAutoFlag(key).isEmpty())
+        connect(input, &QLineEdit::textEdited, this, [this](const QString& text) { Q_EMIT edited(key, text); });
+    else
+    {
+        input->setProperty("stockField", key);
+        connect(input, &QLineEdit::editingFinished, this, [this]
+        {
+            if (input->isModified())
+            {
+                input->setModified(false);
+                Q_EMIT edited(key, input->text());
+            }
+        });
+    }
     if (stacked)
     {
         (choices ? static_cast<QWidget*>(choices) : input)->setMinimumWidth(0);
@@ -131,25 +173,13 @@ ParameterRow::ParameterRow(const Field& f, bool hasTolerance, QWidget* parent) :
         (choices ? static_cast<QWidget*>(choices) : input)->setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
     }
     setFocusProxy(choices && !choices->isEditable() ? static_cast<QWidget*>(choices) : input);
-    connect(input, &NumericEdit::horizontalNavigate, this,
-            [this](int direction)
-            {
-                if (direction < 0)
-                    Q_EMIT parentRequested();
-                else if (choices)
-                    choices->showPopup();
-            });
     connect(input, &NumericEdit::leaveEditor, this, [this] { input->prepareReplacement(); });
-    connect(input, &NumericEdit::navigate, this,
-            [this](int d)
-            {
-                setFocus();
-                Q_EMIT navigate(d);
-            });
     input->installEventFilter(this);
 }
 void ParameterRow::setParameters(const Parameters& p)
 {
+    if (input && !stockAutoFlag(key).isEmpty())
+        input->setCommittedText(localized(p.n(key)));
     if (input && textValue)
     {
         const auto initial = schema()["defaults"].toObject().value(key).toString();
@@ -175,7 +205,7 @@ void ParameterRow::setParameters(const Parameters& p)
     {
         const auto& d = dimension(key);
         const auto lo = p.n(d.lower), hi = p.n(d.upper);
-        dimensionValue->setValue(localized(p.n(key)), lo, hi);
+        dimensionValue->setValue(localized(p.n(key)), lo, hi, p.s(d.designation));
     }
 }
 void ParameterRow::setError(bool value)
@@ -184,33 +214,136 @@ void ParameterRow::setError(bool value)
         return;
     erroneous = value;
     auto editor = choices ? static_cast<QWidget*>(choices) : input ? static_cast<QWidget*>(input) : dimensionValue;
-    editor->setStyleSheet(value ? "border-color: #bd6161;" : "");
+    editor->setProperty("invalidFrame", value);
+    editor->update();
     update();
 }
-void ParameterRow::setCaption(const QString& text)
+int ParameterRow::dimensionHeaderHeight() const
 {
-    label->setText(text);
+    return caption->height();
+}
+
+void ParameterRow::setDimensionEditor(QWidget* editor)
+{
+    auto* line = static_cast<QHBoxLayout*>(layout());
+    const auto cell = dimensionValue->sizeHint();
+    editor->setFixedSize(cell);
+    dimensionValue->hide();
+    line->addWidget(editor);
+    editor->show();
+    setFocusProxy(editor->focusProxy());
+}
+
+void ParameterRow::removeDimensionEditor(QWidget* editor)
+{
+    auto* line = static_cast<QHBoxLayout*>(layout());
+    line->removeWidget(editor);
+    dimensionValue->show();
+    setFocusProxy(dimensionValue);
+}
+void ParameterRow::beginRename(const QString& name)
+{
+    if (nameEdit)
+        return;
+    nameEdit = new QLineEdit(name, this);
+    nameEdit->setObjectName("surfaceNameEdit");
+    nameEdit->setAccessibleName("Название участка");
+    nameEdit->setToolTip(tr("Введите только название участка. Оно относится ко всем его размерам и переходам. "
+                            "Чтобы вернуть исходное название, оставьте поле пустым."));
+    nameEdit->setMaxLength(45);
+    nameEdit->setGeometry(QRect(label->mapTo(this, QPoint()), label->size()));
+    nameEdit->installEventFilter(this);
+    nameEdit->show();
+    nameEdit->setFocus();
+    nameEdit->selectAll();
+}
+void ParameterRow::finishRename(bool commit, bool restoreFocus)
+{
+    auto* edit = std::exchange(nameEdit, nullptr);
+    const auto name = edit->text().trimmed();
+    edit->hide();
+    edit->deleteLater();
+    if (restoreFocus)
+        setFocus();
+    if (commit)
+        Q_EMIT nameEdited(name);
+}
+void ParameterRow::setCaption(const QString& text, const QString& notation)
+{
+    captionText = text;
+    if (symbol && !notation.isEmpty())
+        symbol->setText(notation);
+    updateCaption();
+    if (dimensionValue)
+        dimensionValue->setAccessibleName(text);
+}
+
+void ParameterRow::useAsToolCell()
+{
+    label->hide();
+    layout()->setContentsMargins(0, 0, 0, 0);
+    if (!textValue)
+        sizeNumberInput();
+    else
+    {
+        auto* editor = choices ? static_cast<QWidget*>(choices) : input;
+        editor->setMinimumWidth(0);
+        editor->setMaximumWidth(QWIDGETSIZE_MAX);
+        editor->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Fixed);
+        if (!choices)
+            input->setPlaceholderText(tr("Название инструмента"));
+    }
+}
+void ParameterRow::sizeNumberInput()
+{
+    const auto& limits = field(key);
+    const auto fm = input->fontMetrics();
+    if (label->isHidden())
+    {
+        input->setFixedSize(fm.horizontalAdvance(QString::number(limits.maximum)) + 20, std::max(30, input->sizeHint().height()));
+        return;
+    }
+    const int digits = std::max(fm.horizontalAdvance(QString::number(limits.minimum, 'f', 4)),
+                                fm.horizontalAdvance(QString::number(limits.maximum, 'f', 4)));
+    input->setFixedSize(std::max(88, digits + 18), std::max(30, input->sizeHint().height()));
+}
+void ParameterRow::updateCaption()
+{
+    label->setText(captionText);
+}
+void ParameterRow::paintEvent(QPaintEvent* event)
+{
+    QWidget::paintEvent(event);
+    if (dimensionValue)
+    {
+        QPainter p(this);
+        if (isEnabled() && property("dimensionHover").toBool() && !dimensionValue->isChecked())
+            p.fillRect(rect(), selection());
+        auto rule = border();
+        rule.setAlphaF(.55f);
+        const qreal pixel = 1. / devicePixelRatioF();
+        p.fillRect(QRectF(0, height() - pixel, width(), pixel), rule);
+    }
+}
+bool ParameterRow::event(QEvent* event)
+{
+    if (dimensionValue && (event->type() == QEvent::Enter || event->type() == QEvent::Leave))
+    {
+        dimensionValue->update();
+        update();
+    }
+    return QWidget::event(event);
 }
 void ParameterRow::keyPressEvent(QKeyEvent* e)
 {
-    if (e->key() == Qt::Key_Up || e->key() == Qt::Key_Down)
-    {
-        Q_EMIT navigate(e->key() == Qt::Key_Up ? -1 : 1);
-        return;
-    }
-    if (e->key() == Qt::Key_Left)
-    {
-        Q_EMIT parentRequested();
-        return;
-    }
-    if (dimensionValue && (e->key() == Qt::Key_Right || e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter))
+    if (dimensionValue && (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter))
     {
         Q_EMIT dimensionRequested(key);
         return;
     }
-    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter || e->key() == Qt::Key_Right)
+    if (e->key() == Qt::Key_Return || e->key() == Qt::Key_Enter)
     {
-        if (choices && (e->key() == Qt::Key_Right || !choices->isEditable()))
+        if (choices && !choices->isEditable())
         {
             choices->showPopup();
             return;
@@ -249,7 +382,7 @@ void ParameterRow::mousePressEvent(QMouseEvent* e)
     {
         dimensionPressed = true;
         dimensionDown = e->position();
-        dimensionValue->setFocus(Qt::MouseFocusReason);
+        setFocus(Qt::MouseFocusReason);
         e->accept();
         return;
     }
@@ -281,32 +414,31 @@ void ParameterRow::focusInEvent(QFocusEvent* e)
 }
 bool ParameterRow::eventFilter(QObject* object, QEvent* e)
 {
-    if (choices && (object == choices || object == input) && e->type() == QEvent::KeyPress &&
-        !choices->view()->isVisible() && (object != input || input->navigationMode()))
+    if (object == input && !textValue && e->type() == QEvent::FontChange)
+        sizeNumberInput();
+    if (object == nameEdit)
     {
-        const auto keyEvent = static_cast<QKeyEvent*>(e);
-        if (keyEvent->key() == Qt::Key_Left)
+        if (e->type() == QEvent::KeyPress)
         {
-            Q_EMIT parentRequested();
-            return true;
+            const auto pressedKey = static_cast<QKeyEvent*>(e)->key();
+            if (pressedKey == Qt::Key_Escape || pressedKey == Qt::Key_Return || pressedKey == Qt::Key_Enter)
+            {
+                finishRename(pressedKey != Qt::Key_Escape, true);
+                return true;
+            }
         }
-        if (keyEvent->key() == Qt::Key_Up || keyEvent->key() == Qt::Key_Down)
-        {
-            Q_EMIT navigate(keyEvent->key() == Qt::Key_Up ? -1 : 1);
-            return true;
-        }
-        if (keyEvent->key() == Qt::Key_Right ||
-            (!choices->isEditable() && (keyEvent->key() == Qt::Key_Return || keyEvent->key() == Qt::Key_Enter)))
+        if (e->type() == QEvent::FocusOut && static_cast<QFocusEvent*>(e)->reason() != Qt::PopupFocusReason)
+            finishRename(true, false);
+        return QWidget::eventFilter(object, e);
+    }
+    if (choices && object == choices && !choices->isEditable() && e->type() == QEvent::KeyPress)
+    {
+        const auto pressedKey = static_cast<QKeyEvent*>(e)->key();
+        if (pressedKey == Qt::Key_Return || pressedKey == Qt::Key_Enter)
         {
             choices->showPopup();
             return true;
         }
-    }
-    if (object == input && choices && e->type() == QEvent::KeyPress &&
-        static_cast<QKeyEvent*>(e)->key() == Qt::Key_Right && input->navigationMode())
-    {
-        choices->showPopup();
-        return true;
     }
     if (e->type() == QEvent::FocusIn)
     {
@@ -315,17 +447,6 @@ bool ParameterRow::eventFilter(QObject* object, QEvent* e)
     }
     if (object == dimensionValue && e->type() == QEvent::KeyPress)
     {
-        const auto keyEvent = static_cast<QKeyEvent*>(e);
-        if (keyEvent->key() == Qt::Key_Right)
-        {
-            Q_EMIT dimensionRequested(key);
-            return true;
-        }
-        if (keyEvent->key() == Qt::Key_Left)
-        {
-            Q_EMIT parentRequested();
-            return true;
-        }
         keyPressEvent(static_cast<QKeyEvent*>(e));
         return e->isAccepted();
     }

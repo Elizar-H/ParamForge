@@ -76,6 +76,7 @@ function Copy-ParamForgeApplication([hashtable]$Tools, [string]$ProjectRoot, [st
     if ($Tools.Preset -eq 'windows-debug') { throw 'Use the Release configuration for a standalone application.' }
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null
     Copy-Item -LiteralPath (Join-Path $Tools.Build 'bin\ParamForge.exe') -Destination $Destination
+    Copy-Item -LiteralPath (Join-Path $Tools.Build 'bin\cad') -Destination $Destination -Recurse
     $log = Join-Path $Tools.Work 'logs\deploy.log'
     & (Join-Path $Tools.Qt 'bin\windeployqt.exe') --release --no-compiler-runtime --no-translations --no-quick-import --skip-plugin-types generic,networkinformation,tls --verbose 1 (Join-Path $Destination 'ParamForge.exe') *> $log
     if ($LASTEXITCODE -ne 0) { Get-Content -LiteralPath $log -Tail 30; throw ('Qt deployment failed: ' + $log) }

@@ -1,0 +1,2 @@
+# Preserve the CAD export byte for byte, including the writer's padded STEP records.
+*.step -text -whitespace

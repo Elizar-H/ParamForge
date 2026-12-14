@@ -6,3 +6,4 @@ CMakeUserPresets.json
 *.user
 *.suo
 *.aps
+*.pfpart
