@@ -588,7 +588,8 @@ class UiTests final : public QObject
                         view.selectSurface(result.project->programs[setup].setupId, t.surface, t.blocks.first());
                         QApplication::processEvents();
                         QVERIFY(view.code->accessibleDescription().startsWith("N" + QString::number(t.blocks.first())));
-                        QVERIFY(view.code->accessibleDescription().endsWith(" мин"));
+                        const auto time = "G1 " + pf::localized(t.cutMinutes, 3) + " мин";
+                        QVERIFY(view.code->accessibleDescription().split('\n').filter(time).size() == 1);
                         QCOMPARE(origin(), initial);
                     }
                 }
@@ -1950,7 +1951,10 @@ class UiTests final : public QObject
         QCOMPARE(seen, (QSet<QString>{front, other}));
         auto font = table->horizontalHeader()->font();
         font.setBold(true);
-        QVERIFY(table->columnWidth(3) >= QFontMetrics(font).horizontalAdvance("об/мин") + 16);
+        QCOMPARE(table->horizontalHeaderItem(3)->text(), QString("об/мин"));
+        // The pass table uses 4 px on each side, unlike the default 8 px header.
+        QVERIFY(table->columnWidth(3) >= QFontMetrics(font).horizontalAdvance("об/мин") + 2 * 4);
+        QVERIFY(table->columnWidth(3) >= table->horizontalHeader()->sectionSizeHint(3));
         const auto beforeSort = w.parameters();
         for (const auto& action : {"surfaceToolOrder", "surfaceOperationOrder", "surfaceProgramOrder"})
         {
