@@ -1,3 +1,4 @@
+#include "step_analytic_preview.h"
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -177,7 +178,8 @@ nlohmann::json previewEdges(const TopoDS_Shape& shape, const TopoDS_Face& suspec
             append(edges(i), false);
     return drawing;
 }
-nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect)
+nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
+                         std::optional<pf_step::FilletDetail>& detail)
 {
     STEPControl_Reader reader;
     if (reader.ReadStream("part.step", std::cin) != IFSelect_RetDone)
@@ -241,9 +243,17 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect)
         if (s.GetType() == GeomAbs_Sphere)
             throw std::runtime_error("Сферическая поверхность пока не поддерживается. УП для неё не сформирована.");
         if (s.GetType() == GeomAbs_Torus)
+        {
+            try
+            {
+                detail = pf_step::recognizeFilletDetail(solid, face, *axis);
+            }
+            catch (const Standard_Failure&)
+            { /* The optional analytical detail must not replace the existing rejection. */ }
             throw std::runtime_error("Тело прошло проверку. Выделена тороидальная поверхность с радиусом профиля " +
                                      diagnosticLength(s.Torus().MinorRadius()) + " мм. "
                                      "ParamForge пока не рассчитывает обработку таких скруглений.");
+        }
         if (s.GetType() == GeomAbs_SurfaceOfRevolution)
             throw std::runtime_error("В профиле есть фасонная поверхность вращения. Пока поддерживаются "
                                      "цилиндры, торцы и прямолинейные фаски.");
@@ -391,10 +401,11 @@ int main(int argc, char** argv)
     nlohmann::json reply;
     TopoDS_Shape preview;
     TopoDS_Face suspect;
+    std::optional<pf_step::FilletDetail> detail;
     try
     {
         if (argc == 1)
-            reply = recognize(preview, suspect);
+            reply = recognize(preview, suspect, detail);
         else if (argc == 2 && std::string_view(argv[1]) == "--write")
             reply = {{"step", writeStepModel(std::cin)}};
         else
@@ -419,6 +430,14 @@ int main(int argc, char** argv)
         { /* The diagnostic text is still available for a damaged B-rep. */
         }
     }
+    if (reply.contains("error") && detail)
+        reply["analyticPreview"] = {
+            {"version", 1}, {"units", "mm"}, {"scope", "fillet-detail"}, {"motionAllowed", false},
+            {"reference", "Z=0 at the fillet tangent plane; not a machining datum."},
+            {"curves", nlohmann::json::array({{{"type", "arc"}, {"from", detail->from},
+                                             {"to", detail->to}, {"center", detail->center},
+                                             {"sweepRadians", detail->sweepRadians}}})},
+        };
     std::cout << "\nPF_STEP " << reply.dump() << '\n';
     return reply.contains("error") ? 1 : 0;
 }

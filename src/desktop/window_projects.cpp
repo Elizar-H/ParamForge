@@ -29,6 +29,8 @@
 #include <QtConcurrent>
 #include <QProgressDialog>
 #include <algorithm>
+#include <cmath>
+#include <numbers>
 #include <tuple>
 
 namespace pf::ui
@@ -46,18 +48,18 @@ StepRead readStep(const QString& path, std::stop_token stop = {})
     {
         QByteArray source;
         auto parameters = importStep(path, &source, stop);
-        return {PartFile{std::move(parameters), std::move(source)}, {}, {}};
+        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}};
     }
     catch (const StepGeometryError& e)
     {
-        return {{}, QString::fromUtf8(e.what()), e.preview};
+        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview};
     }
     catch (const std::exception& e)
     {
-        return {{}, QString::fromUtf8(e.what()), {}};
+        return {{}, QString::fromUtf8(e.what()), {}, {}};
     }
 }
-QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi)
+QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi, QSize size = {440, 245})
 {
     if (geometry.isEmpty())
         return {};
@@ -82,13 +84,14 @@ QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi)
         bounds = bounds.united(path.boundingRect());
         paths.append({path, record["highlight"].toBool()});
     }
-    QPixmap image(qRound(440 * dpi), qRound(245 * dpi));
+    QPixmap image(qRound(size.width() * dpi), qRound(size.height() * dpi));
     image.setDevicePixelRatio(dpi);
     image.fill(paper());
     QPainter painter(&image);
     painter.setRenderHint(QPainter::Antialiasing);
-    const auto scale = std::min(406. / std::max(.001, bounds.width()), 213. / std::max(.001, bounds.height()));
-    painter.translate(220, 122);
+    const auto scale = std::min((size.width() - 34.) / std::max(.001, bounds.width()),
+                                (size.height() - 32.) / std::max(.001, bounds.height()));
+    painter.translate(size.width() / 2, size.height() / 2);
     painter.scale(scale, scale);
     painter.translate(-bounds.center());
     for (bool highlight : {false, true})
@@ -154,6 +157,142 @@ bool differentSizes(const Parameters& a, const Parameters& b)
     return false;
 }
 } // namespace
+
+// The auxiliary meridian belongs to the rejection page only. It is not a
+// section of the editable part, a 3D model or a tool trajectory.
+class StepArcPreview final : public QWidget
+{
+  public:
+    explicit StepArcPreview(QWidget* parent) : QWidget(parent)
+    {
+        setObjectName("rejectedStepAnalyticPreview");
+        setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Fixed);
+        setMinimumWidth(184);
+        setMaximumWidth(244);
+        setFocusPolicy(Qt::NoFocus);
+    }
+
+    QSize sizeHint() const override { return {244, 180}; }
+
+    void setDetail(const std::optional<step_detail::StepAnalyticPreview>& detail)
+    {
+        arcs = detail ? detail->curves : std::vector<compute::MeridianArc>{};
+        if (arcs.size() == 1)
+        {
+            const auto& arc = arcs.front();
+            const auto radius = std::hypot(arc.from.z - arc.center.z, arc.from.r - arc.center.r);
+            title = tr("Скругление · радиус %1 мм").arg(localized(radius));
+        }
+        else
+            title = tr("Фрагмент скругления");
+        const auto description = tr("Локальные координаты детали в миллиметрах. Не ноль станка.");
+        setAccessibleName(title);
+        setAccessibleDescription(description);
+        setToolTip(description);
+        setVisible(!arcs.empty());
+        update();
+    }
+
+  protected:
+    void paintEvent(QPaintEvent*) override
+    {
+        if (arcs.empty())
+            return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const auto card = QRectF(rect()).adjusted(.5, .5, -.5, -.5);
+        p.setPen(border());
+        p.setBrush(paper());
+        p.drawRoundedRect(card, 6, 6);
+
+        const QFontMetricsF metrics(p.font());
+        const auto row = metrics.height();
+        p.setPen(ink());
+        p.drawText(card.adjusted(10, 7, -10, 0), Qt::AlignHCenter | Qt::AlignTop,
+                   metrics.elidedText(title, Qt::ElideRight, card.width() - 20));
+        p.setPen(muted());
+        p.drawText(card.adjusted(8, 0, -8, -8), Qt::AlignHCenter | Qt::AlignBottom,
+                   tr("Локальные Z и R, мм\nНе ноль станка."));
+
+        const auto plot = card.adjusted(36, row + 15, -29, -3 * row - 17);
+        if (plot.width() < 12 || plot.height() < 12)
+            return;
+        auto bounds = compute::meridianBounds(arcs.front());
+        for (const auto& arc : arcs)
+        {
+            const auto box = compute::meridianBounds(arc);
+            bounds.minZ = std::min(bounds.minZ, box.minZ);
+            bounds.maxZ = std::max(bounds.maxZ, box.maxZ);
+            bounds.minR = std::min(bounds.minR, box.minR);
+            bounds.maxR = std::max(bounds.maxR, box.maxR);
+        }
+        const auto spanZ = bounds.maxZ - bounds.minZ, spanR = bounds.maxR - bounds.minR;
+        const auto scale = std::min((plot.width() - 10) / std::max(spanZ, 1.e-8),
+                                    (plot.height() - 10) / std::max(spanR, 1.e-8));
+        if (!(scale > 0) || !std::isfinite(scale))
+            return;
+        const auto origin = plot.center();
+        const auto pixel = [&](compute::Point pt)
+        {
+            return origin + QPointF((pt.z - bounds.minZ - spanZ / 2) * scale,
+                                    -(pt.r - bounds.minR - spanR / 2) * scale);
+        };
+        const auto lo = pixel({bounds.minZ, bounds.minR}), hi = pixel({bounds.maxZ, bounds.maxR});
+        p.setPen(border());
+        p.drawLine(plot.topLeft(), plot.bottomLeft());
+        p.drawLine(plot.bottomLeft(), plot.bottomRight());
+        if (bounds.minZ <= 0 && bounds.maxZ >= 0)
+        {
+            const auto z0 = pixel({0, bounds.minR}).x();
+            p.setPen(QPen(border(), 1, Qt::DashLine));
+            p.drawLine(QPointF(z0, plot.top()), QPointF(z0, plot.bottom()));
+        }
+        p.setPen(muted());
+        const auto tickR = [&](qreal y, double value)
+        {
+            p.drawText(QRectF(1, y - row / 2, plot.left() - 6, row), Qt::AlignRight | Qt::AlignVCenter,
+                       localized(value, 2));
+            p.drawLine(QPointF(plot.left() - 3, y), QPointF(plot.left(), y));
+        };
+        const auto tickZ = [&](qreal x, double value)
+        {
+            p.drawText(QRectF(x - 21, plot.bottom() + 4, 42, row), Qt::AlignHCenter | Qt::AlignTop,
+                       localized(value, 2));
+            p.drawLine(QPointF(x, plot.bottom()), QPointF(x, plot.bottom() + 3));
+        };
+        tickR(hi.y(), bounds.maxR);
+        if (lo.y() - hi.y() > row)
+            tickR(lo.y(), bounds.minR);
+        tickZ(hi.x(), bounds.maxZ);
+        if (hi.x() - lo.x() > 35)
+            tickZ(lo.x(), bounds.minZ);
+        p.drawText(QRectF(plot.left() - 8, plot.top() - row, 16, row), Qt::AlignCenter, "R");
+        p.drawText(QRectF(plot.right() + 3, plot.bottom() - row / 2, 18, row), Qt::AlignCenter, "Z");
+
+        p.setPen(QPen(rapidColor(), 2.4, Qt::SolidLine, Qt::RoundCap));
+        p.setBrush(Qt::NoBrush);
+        constexpr auto toDegrees = 180. / std::numbers::pi;
+        for (const auto& arc : arcs)
+        {
+            const auto dx = arc.from.z - arc.center.z, dy = arc.from.r - arc.center.r;
+            const auto radius = std::hypot(dx, dy) * scale;
+            const auto c = pixel(arc.center);
+            if (!std::isfinite(radius) || !std::isfinite(c.x()) || !std::isfinite(c.y()))
+                continue;
+            const QRectF circle(c.x() - radius, c.y() - radius, 2 * radius, 2 * radius);
+            // Qt's arc angles are mathematical CCW even though the canvas has Y down.
+            const auto start = std::atan2(dy, dx) * toDegrees;
+            QPainterPath path;
+            path.arcMoveTo(circle, start);
+            path.arcTo(circle, start, arc.signedSweepRadians * toDegrees);
+            p.drawPath(path);
+        }
+    }
+
+  private:
+    std::vector<compute::MeridianArc> arcs;
+    QString title;
+};
 
 void Window::recordEdit(const Parameters& before, bool liveInput)
 {
@@ -443,7 +582,7 @@ bool Window::openProject(const QString& path)
         auto result = readStep(path);
         if (!result.part)
         {
-            rejectStep(path, result.error, result.preview);
+            rejectStep(path, result);
             return false;
         }
         acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
@@ -536,7 +675,7 @@ void Window::finishStepImport(const QString& path, StepRead result, const QStrin
 {
     if (!result.part)
     {
-        rejectStep(path, result.error, result.preview);
+        rejectStep(path, result);
         return;
     }
     acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
@@ -547,10 +686,10 @@ void Window::finishStepImport(const QString& path, StepRead result, const QStrin
         QSettings().setValue("files/recentParts", paths);
     }
 }
-void Window::rejectStep(const QString& file, const QString& message, const QJsonArray& geometry)
+void Window::rejectStep(const QString& file, const StepRead& result)
 {
     closeCardDimensions();
-    rejectedStep = message;
+    rejectedStep = result.error.trimmed().isEmpty() ? tr("Не удалось открыть модель STEP.") : result.error;
     ++revision;
     generationTimer.stop();
     project.reset();
@@ -560,10 +699,20 @@ void Window::rejectStep(const QString& file, const QString& message, const QJson
         rejectedPage = new QWidget(pages);
         auto* layout = new QVBoxLayout(rejectedPage);
         layout->addStretch();
+        auto* pictures = new QHBoxLayout;
+        pictures->setSpacing(10);
+        pictures->addStretch();
         rejectedGeometry = new QLabel(rejectedPage);
+        rejectedGeometry->setObjectName("rejectedStepGeometry");
+        rejectedGeometry->setAccessibleName(tr("Рёбра исходной модели STEP"));
         rejectedGeometry->setAlignment(Qt::AlignCenter);
-        layout->addWidget(rejectedGeometry);
+        pictures->addWidget(rejectedGeometry);
+        rejectedAnalytic = new StepArcPreview(rejectedPage);
+        pictures->addWidget(rejectedAnalytic, 0, Qt::AlignVCenter);
+        pictures->addStretch();
+        layout->addLayout(pictures);
         rejectedMessage = new QLabel(rejectedPage);
+        rejectedMessage->setTextFormat(Qt::PlainText);
         rejectedMessage->setWordWrap(true);
         rejectedMessage->setAlignment(Qt::AlignCenter);
         layout->addWidget(rejectedMessage);
@@ -574,12 +723,15 @@ void Window::rejectStep(const QString& file, const QString& message, const QJson
         connect(back, &QPushButton::clicked, this, &Window::dismissStepError);
         pages->addWidget(rejectedPage);
     }
-    rejectedGeometry->setPixmap(diagnosticPicture(geometry, devicePixelRatioF()));
-    rejectedGeometry->setVisible(!geometry.isEmpty());
-    rejectedMessage->setText(QFileInfo(file).fileName() + "\n" + message);
+    const bool hasDetail = result.analyticPreview && !result.analyticPreview->curves.empty();
+    rejectedGeometry->setPixmap(diagnosticPicture(result.preview, devicePixelRatioF(),
+                                                  hasDetail ? QSize(244, 180) : QSize(440, 245)));
+    rejectedGeometry->setVisible(!result.preview.isEmpty());
+    rejectedAnalytic->setDetail(result.analyticPreview);
+    rejectedMessage->setText(QFileInfo(file).fileName() + "\n" + rejectedStep);
     pages->setCurrentWidget(rejectedPage);
     updateDocumentActions();
-    setStatusMessage(message, true);
+    setStatusMessage(rejectedStep, true);
 }
 
 void Window::dismissStepError()

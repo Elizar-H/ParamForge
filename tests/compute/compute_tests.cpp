@@ -5,6 +5,7 @@
 #include "compute/generation.h"
 #include "compute/legacy_geometry_validation.h"
 #include "compute/legacy_prepare.h"
+#include "compute/meridian_curve.h"
 #include "compute/legacy_planning.h"
 #include "compute/nc_post.h"
 #include "compute/nc_verify.h"
@@ -356,6 +357,7 @@ void stockAgainstUnitCells()
     }
 }
 #include "geometry_tests.inc"
+#include "meridian_curve_tests.inc"
 #include "stock_setup_tests.inc"
 #include "sleeve_readiness_tests.inc"
 #include "tolerance_math_tests.inc"
@@ -363,6 +365,7 @@ void stockAgainstUnitCells()
 #include "profile_setup_tests.inc"
 #include "nc_post_tests.inc"
 #include "nc_verify_tests.inc"
+#include "linear_rejects_arcs_tests.inc"
 #include "nc_verify_context_tests.inc"
 #include "legacy_wire_e2e_tests.inc"
 #include "legacy_tooling_tests.inc"
@@ -411,11 +414,13 @@ int main()
     run("profiled stock and setup", profileSetupCalculation);
     run("native NC wire and revision", ncPostWire);
     run("NC modal verification", ncVerifyModal);
+    run("linear NC mode refuses arc words without cutting", linearReaderRejectsArcs);
     run("finite NC verification context", ncVerifyContextSanity);
     run("fixed sleeve native planning, posting and verification", legacyWireEndToEnd);
     run("profile geometry tolerance validation", profileGeometryValidation);
     run("legacy sleeve numerical geometry", legacyGeometryValidation);
     run("profile shape checks and ordered editor diagnostics", profileShapeReadiness);
+    run("exact analytic meridian lines, circular arcs and reflections", meridianCurves);
     run("profile setup access and stable cut order", profileRoute);
     run("default route, first-end reversal, and initial drill", profileRouteDefaults);
     run("shared bore-end and virtual tip reach", borePassMath);

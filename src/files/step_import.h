@@ -1,18 +1,22 @@
 #pragma once
 #include "core/model.h"
+#include "step_preview_protocol.h"
 #include <stdexcept>
 #include <stop_token>
+#include <utility>
 
 namespace pf
 {
 class StepGeometryError final : public std::runtime_error
 {
   public:
-    StepGeometryError(const QString& message, const QJsonArray& edges)
-        : std::runtime_error(message.toStdString()), preview(edges)
+    StepGeometryError(const QString& message, QJsonArray edges,
+                      std::optional<step_detail::StepAnalyticPreview> analytic = {})
+        : std::runtime_error(message.toStdString()), preview(std::move(edges)), analyticPreview(std::move(analytic))
     {
     }
     QJsonArray preview;
+    std::optional<step_detail::StepAnalyticPreview> analyticPreview;
 };
 Parameters importStep(const QString& path, QByteArray* source = nullptr, std::stop_token stop = {});
 class StepDimensionError final : public std::runtime_error

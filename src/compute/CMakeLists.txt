@@ -16,6 +16,7 @@ add_library(ParamForge.Compute STATIC
     passes.h passes.cpp
     axial_stock.h axial_stock.cpp
     axial_profile.h axial_profile.cpp axial_metric.h
+    meridian_curve.h meridian_curve.cpp
     profile_dimensions.h profile_dimensions.cpp
     profile_geometry_validation.h profile_geometry_validation.cpp
     profile_shape_readiness.h profile_shape_readiness.cpp
@@ -58,6 +59,7 @@ if(BUILD_TESTING)
     add_executable(ParamForge.Compute.Tests
         ../../tests/compute/compute_tests.cpp
         ../../tests/compute/geometry_tests.inc
+        ../../tests/compute/meridian_curve_tests.inc
         ../../tests/compute/profile_dimensions_tests.inc
         ../../tests/compute/stock_setup_tests.inc
         ../../tests/compute/sleeve_readiness_tests.inc
@@ -66,6 +68,7 @@ if(BUILD_TESTING)
         ../../tests/compute/profile_setup_tests.inc
         ../../tests/compute/nc_post_tests.inc
         ../../tests/compute/nc_verify_tests.inc
+        ../../tests/compute/linear_rejects_arcs_tests.inc
         ../../tests/compute/nc_verify_context_tests.inc
         ../../tests/compute/legacy_wire_e2e_tests.inc
         ../../tests/compute/legacy_tooling_tests.inc

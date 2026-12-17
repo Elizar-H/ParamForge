@@ -61,9 +61,10 @@ target_link_libraries(ParamForge.Core PUBLIC Qt6::Core PRIVATE ParamForge.Comput
 target_compile_definitions(ParamForge.Core PUBLIC QT_NO_KEYWORDS PARAMFORGE_VERSION="${PROJECT_VERSION}")
 add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp src/files/cards.cpp
     src/files/kit_location.h src/files/kit_location.cpp
-    src/files/step_import.cpp src/files/step_import.h src/files/part_file.cpp src/files/part_file.h)
+    src/files/step_import.cpp src/files/step_import.h src/files/part_file.cpp src/files/part_file.h
+    src/files/step_preview_protocol.cpp src/files/step_preview_protocol.h)
 add_dependencies(ParamForge.Files ParamForge.Step)
-target_link_libraries(ParamForge.Files PUBLIC ParamForge.Core PRIVATE miniz nlohmann_json::nlohmann_json)
+target_link_libraries(ParamForge.Files PUBLIC ParamForge.Core PRIVATE ParamForge.Compute miniz nlohmann_json::nlohmann_json)
 if(WIN32)
     target_link_libraries(ParamForge.Files PRIVATE gdi32)
 endif()

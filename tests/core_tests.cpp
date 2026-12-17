@@ -74,6 +74,7 @@ class CoreTests final : public QObject
         }
     }
   private Q_SLOTS:
+    void analyticStepPreviewCannotRelease();
     void verifierRejectsUnsafeVariants()
     {
         for (const auto* controller : {"axioma", "sinumerik840dsl"})
@@ -4842,5 +4843,6 @@ class CoreTests final : public QObject
         }
     }
 };
+#include "step_analytic_ingress_tests.inc"
 QTEST_GUILESS_MAIN(CoreTests)
 #include "core_tests.moc"

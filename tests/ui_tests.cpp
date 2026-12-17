@@ -4550,6 +4550,119 @@ class UiTests final : public QObject
         QVERIFY(w.close());
         QCOMPARE(pf::readPartFile(file).parameters.n("feedFinish"), .09);
     }
+    void stepAnalyticDetailOnlyPreviewsRejectedFile()
+    {
+        const auto arcFile = QFINDTESTDATA("fixtures/analytic/shaft-r2.step");
+        const auto unsupported = QFINDTESTDATA("data/step/cross-drilled-shaft.step");
+        QVERIFY(!arcFile.isEmpty() && !unsupported.isEmpty());
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto source = directory.filePath("Исходная деталь.pfpart");
+        QVERIFY(w.saveProject(source));
+        w.selectMachiningSection(0);
+        QTRY_VERIFY(w.isReady());
+        const auto prior = w.parameters().json();
+        const auto oldProgram = w.inspection->code->toPlainText();
+        QVERIFY(!oldProgram.isEmpty());
+        const auto recent = QSettings().value("files/recentParts");
+        const auto existingFiles = QDir(directory.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+        const auto sourceBytes = [&]
+        {
+            QFile file(source);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        const auto bytes = sourceBytes();
+        QVERIFY(!bytes.isEmpty());
+
+        QVERIFY(!w.openProject(arcFile));
+        auto* detail = w.findChild<QWidget*>("rejectedStepAnalyticPreview");
+        auto* model = w.findChild<QLabel*>("rejectedStepGeometry");
+        auto* back = w.findChild<QPushButton*>("backFromStepError");
+        auto* save = w.findChild<QAction*>("saveProject");
+        auto* saveAs = w.findChild<QAction*>("saveProjectAs");
+        auto* stepExport = w.findChild<QAction*>("exportStep");
+        QVERIFY(detail && model && back && save && saveAs && stepExport);
+        const auto verifyPreview = [&]
+        {
+            QTRY_VERIFY(detail->isVisible() && model->isVisible() && back->isVisible());
+            QVERIFY(!model->pixmap().isNull());
+            QVERIFY(detail->accessibleName().contains("радиус 2 мм"));
+            QVERIFY(detail->accessibleDescription().contains("Не ноль станка"));
+            auto placement = [&](QWidget* widget) { return QRect(widget->mapTo(&w, QPoint()), widget->size()); };
+            QVERIFY(!placement(model).intersects(placement(detail)));
+            QVERIFY(w.rect().contains(placement(back)));
+            QVERIFY(!w.isReady() && !w.currentProject().has_value());
+            QVERIFY(!save->isEnabled() && !saveAs->isEnabled() && !stepExport->isEnabled() &&
+                    !w.exportButton->isEnabled());
+            w.selectMachiningSection(0);
+            QVERIFY(!w.inspection->isVisible());
+            QVERIFY(!w.saveProject(directory.filePath("Дуга.pfpart")));
+            QVERIFY(!w.exportTo(directory.path()));
+            QCOMPARE(w.parameters().json(), prior);
+            QCOMPARE(w.windowFilePath(), source);
+            QCOMPARE(QSettings().value("files/recentParts"), recent);
+            QCOMPARE(QDir(directory.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), existingFiles);
+            QCOMPARE(sourceBytes(), bytes);
+
+            // Inspect the painted shape, not just text or the DTO. The authentic
+            // quarter R2 falls from the upper-right rim toward the lower-left
+            // point. At half its width the arc is well below its straight chord.
+            const auto image = detail->grab().toImage().convertToFormat(QImage::Format_RGB32);
+            const auto color = pf::ui::rapidColor().rgb();
+            QVector<QPoint> line;
+            QRect extents;
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x)
+                    if (image.pixel(x, y) == color)
+                    {
+                        const QPoint point(x, y);
+                        line.append(point);
+                        extents = extents.united(QRect(point, QSize(1, 1)));
+                    }
+            QVERIFY(line.size() > 25 && extents.width() > 20 && extents.height() > 20);
+            QVERIFY(std::abs(extents.width() - extents.height()) < 0.1 * extents.height() + 2);
+            bool curved = false, chord = false;
+            for (const auto& point : line)
+            {
+                const auto x = double(point.x() - extents.left()) / extents.width();
+                const auto y = double(point.y() - extents.top()) / extents.height();
+                if (x >= .44 && x <= .56)
+                {
+                    curved |= y > .72 && y < .98;
+                    chord |= y > .35 && y < .65;
+                }
+            }
+            QVERIFY(curved && !chord);
+        };
+        verifyPreview();
+        screenshot(w, "step-r2-read-only-light");
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.inspection->code->toPlainText(), oldProgram);
+        QCOMPARE(w.parameters().json(), prior);
+
+        const auto previousTheme = pf::ui::dark() ? QStringLiteral("dark") : QStringLiteral("light");
+        const auto restoreTheme = qScopeGuard([&] { pf::ui::applyTheme(previousTheme); });
+        pf::ui::applyTheme("dark");
+        const pf::ui::InitialPart initial(arcFile);
+        QVERIFY(initial.step.isValid());
+        QVERIFY(w.openInitialPart(initial));
+        verifyPreview();
+        screenshot(w, "step-r2-read-only-dark");
+
+        // A subsequent ordinary rejection must never inherit the old detail;
+        // it keeps the original B-rep explanation and the way back.
+        QVERIFY(!w.openProject(unsupported));
+        QVERIFY(!detail->isVisible() && model->isVisible() && back->isVisible());
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.inspection->code->toPlainText(), oldProgram);
+        QCOMPARE(w.parameters().json(), prior);
+        QCOMPARE(w.windowFilePath(), source);
+        QCOMPARE(sourceBytes(), bytes);
+    }
     void dropStepFromExplorer()
     {
         QTemporaryDir dir;

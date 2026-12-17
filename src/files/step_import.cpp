@@ -52,11 +52,12 @@ static QJsonObject runStepModule(const QStringList& arguments, const QByteArray&
     if (marker < 0 || cad.exitStatus() != QProcess::NormalExit)
         throw std::runtime_error("Модуль STEP завершился до окончания обработки.");
     const auto data = QJsonDocument::fromJson(out.mid(marker + 9).trimmed()).object();
-    if (data.contains("error"))
-        throw StepGeometryError(data["error"].toString(), data["preview"].toArray());
-    if (cad.exitCode() != 0 || data.isEmpty())
+    auto reply = step_detail::classifyStepReply(data);
+    if (!reply.rejection.isEmpty())
+        throw StepGeometryError(reply.rejection, std::move(reply.diagnostic), std::move(reply.analytic));
+    if (cad.exitCode() != 0 || reply.linear.isEmpty())
         throw std::runtime_error("Модуль STEP вернул некорректный результат.");
-    return data;
+    return reply.linear;
 }
 
 Parameters importStep(const QString& path, QByteArray* source, std::stop_token stop)
