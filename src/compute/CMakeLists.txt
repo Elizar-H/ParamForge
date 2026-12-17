@@ -26,6 +26,7 @@ add_library(ParamForge.Compute STATIC
     legacy_planning.h legacy_planning.cpp
     profile_plan_input.h profile_plan_input.cpp
     profile_route.h profile_route.cpp
+    profile_cut_check.h profile_cut_check.cpp
     generation.h generation.cpp
     profile_planning.h profile_planning.cpp
     nc_plan.h nc_words.h nc_words.cpp
@@ -55,6 +56,7 @@ if(BUILD_TESTING)
         ../../tests/compute/profile_geometry_validation_tests.inc
         ../../tests/compute/legacy_geometry_validation_tests.inc
         ../../tests/compute/profile_route_tests.inc
+        ../../tests/compute/profile_cut_check_tests.inc
         ../../tests/compute/profile_prepared_e2e_tests.inc
         ../../tests/compute/fixtures/profile_step_fixtures.h
         ../../tests/compute/fixtures/profile_plan_oracle.h)

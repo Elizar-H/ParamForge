@@ -1,15 +1,18 @@
 #include "engine.h"
 #include "card_additions.h"
+#include "compute/generation.h"
 #include "compute/sha256.h"
 #include "compute/legacy_geometry_validation.h"
 #include "planning.h"
 #include "postprocessor.h"
+#include "profile_plan_adapter.h"
 #include "sleeve_input_adapter.h"
 #include "tolerances.h"
 #include "tooling.h"
 #include "turning_profile.h"
 #include "verifier.h"
 #include <QJsonDocument>
+#include <algorithm>
 #include <cmath>
 #include <stdexcept>
 
@@ -79,6 +82,20 @@ QString sleeveGeometryMessage(compute::SleeveGeometryReason reason)
         return QStringLiteral("Глубина расточки недостаточна для галтели R≤0,5.");
     }
     throw std::logic_error("Unknown sleeve geometry reason");
+}
+Verification desktopVerification(const compute::NcVerification& native)
+{
+    Verification checked;
+    checked.ok = native.ok;
+    checked.errors.reserve(static_cast<qsizetype>(native.errors.size()));
+    checked.moves.reserve(static_cast<qsizetype>(native.moves.size()));
+    for (const auto& problem : native.errors)
+        checked.errors.append(QString::fromStdString(problem));
+    for (const auto& move : native.moves)
+        checked.moves.append({move.x, move.z, move.mode == compute::MotionMode::Rapid ? "G0" : "G1",
+                              move.line, move.physicalLine, move.tool, move.feed, move.rpm});
+    checked.cutMinutes = native.cutMinutes;
+    return checked;
 }
 } // namespace
 
@@ -301,6 +318,58 @@ Generation generate(const Parameters& input)
     project.id = "V-" + QString::fromStdString(compute::sha256Hex(digest).substr(0, 16));
     if (!hasProfile(input))
         plans = {firstSetup(project.parameters, project.calculations), secondSetup(project.parameters, project.calculations)};
+    // Persisted identity and desktop diagnostics are still compatibility
+    // concerns here; wire generation and independent release are one native
+    // transaction for every preflighted plan.
+    if (plans.size() == 2 && std::ranges::all_of(plans, [&](const Plan& plan) {
+            return preparedVerificationBlocker(project.parameters, project.calculations, plan).isEmpty();
+        }))
+    {
+        const bool profiled = hasProfile(input);
+        compute::PreparedGenerationInput request;
+        request.controller = project.parameters.s("controller") == "sinumerik840dsl" ?
+                             compute::Controller::Sinumerik840Dsl : compute::Controller::AxiomaControl;
+        request.legacyHeading = (QStringLiteral("PARAMFORGE ") + QString::fromUtf8(Version) +
+                                 QStringLiteral(" - ") + project.id).toStdString();
+        try
+        {
+            if (profiled)
+                request.turning = makeProfileReleaseInput(project.parameters, project.calculations);
+            else
+                request.turning = makeLegacyReleaseInput(project.parameters, project.calculations,
+                                                         plans.front().setup, plans.back().setup);
+            std::vector<compute::PlannedSetup> preparedPlans;
+            preparedPlans.reserve(static_cast<std::size_t>(plans.size()));
+            for (const auto& plan : plans)
+                preparedPlans.push_back(nativePreparedPlan(plan));
+            auto completed = compute::completePrepared(request, std::move(preparedPlans));
+            if (!completed.ok())
+            {
+                for (const auto& problem : completed.errors)
+                    result.errors.append({"nc", QString::fromStdString(problem)});
+                return result;
+            }
+            project.ncRevision = QString::fromStdString(completed.release->revision);
+            project.calculations.totalCutMinutes = completed.release->cutMinutes;
+            for (qsizetype i = 0; i < plans.size(); ++i)
+            {
+                const auto& operation = completed.release->operations[static_cast<std::size_t>(i)];
+                auto program = restorePostedProgram(plans[i], operation.posted);
+                program.verification = desktopVerification(operation.verification);
+                project.programs.append(std::move(program));
+            }
+        }
+        catch (const std::invalid_argument& error)
+        {
+            result.errors.append({"nc", QString::fromUtf8(error.what())});
+            return result;
+        }
+        updateOperations(project);
+        result.project = std::move(project);
+        return result;
+    }
+    // Preserve the complete old diagnostics for malformed/special records that
+    // fail the Qt compatibility preflight. A native failure never falls back.
     try
     {
         postprocess(plans, project);

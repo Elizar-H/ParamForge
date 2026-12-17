@@ -9,6 +9,7 @@
 #include "compute/nc_words.h"
 #include "compute/numerics.h"
 #include "compute/passes.h"
+#include "compute/profile_cut_check.h"
 #include "compute/profile_geometry_validation.h"
 #include "compute/profile_route.h"
 #include "compute/profile_setup.h"
@@ -356,6 +357,7 @@ void stockAgainstUnitCells()
 #include "profile_geometry_validation_tests.inc"
 #include "legacy_geometry_validation_tests.inc"
 #include "profile_route_tests.inc"
+#include "profile_cut_check_tests.inc"
 #include "profile_prepared_e2e_tests.inc"
 } // namespace
 
@@ -388,6 +390,7 @@ int main()
     run("profile geometry tolerance validation", profileGeometryValidation);
     run("legacy sleeve numerical geometry", legacyGeometryValidation);
     run("profile setup access and stable cut order", profileRoute);
+    run("profile tool demands, setup checks and bore splits", profileCutChecks);
     run("prepared genuine STEP profiles end to end", profilePreparedEndToEnd);
     std::cout << "ParamForge.Compute: " << assertions << " assertions, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

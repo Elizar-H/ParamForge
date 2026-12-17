@@ -121,6 +121,19 @@ qint64 sleevePassCount(const Parameters& p, const Calculations& c)
     return compute::sleevePassCount(passInput(p, c));
 }
 
+compute::LegacySleeveInput makeLegacyReleaseInput(const Parameters& p, const Calculations& c,
+                                                    const Setup& first, const Setup& second)
+{
+    auto input = motionInput(p, c);
+    input.first = nativeSetup(first);
+    input.second = nativeSetup(second);
+    input.outer = nativeTool(p, "outerToolNumber", "outerCorrector");
+    input.body = nativeTool(p, "bodyToolNumber", "bodyCorrector");
+    input.boring = nativeTool(p, "boringToolNumber", "boringCorrector");
+    input.simulationBlank = p.b("simulationBlank");
+    return input;
+}
+
 Plan firstSetup(const Parameters& p, const Calculations& c)
 {
     auto input = motionInput(p, c);

@@ -1,5 +1,6 @@
 #include "postprocessor.h"
 #include "compute/nc_post.h"
+#include "compute/planned_setup.h"
 
 #include <stdexcept>
 #include <utility>
@@ -89,8 +90,55 @@ compute::NcPlan nativePlan(const Plan& plan)
     return native;
 }
 
-Program desktopProgram(const Plan& plan, const compute::NcPostedProgram& native)
+compute::PlannedTransition nativeTransition(const Transition& transition)
 {
+    compute::PlannedTransition native{
+        .id = transition.id.toStdString(),
+        .title = transition.title.toStdString(),
+        .tool = transition.tool.toStdString(),
+        .kind = transition.kind.toStdString(),
+        .diameter = transition.diameter,
+        .startDiameter = transition.startDiameter,
+        .rpm = transition.rpm,
+        .feed = transition.feed,
+        .depth = transition.depth,
+        .referenceDiameter = transition.referenceDiameter,
+        .zStart = transition.zStart,
+        .zEnd = transition.zEnd,
+        .cutMinutes = transition.cutMinutes,
+        .passes = std::vector<double>(transition.passes.cbegin(), transition.passes.cend()),
+        .surface = transition.surface.toStdString(),
+        .toolName = transition.toolName.toStdString(),
+        .templateRow = transition.templateRow.toStdString(),
+        .corrector = transition.corrector,
+        .finishing = transition.finishing,
+        .finishesShoulder = transition.finishesShoulder,
+        .splitBore = transition.splitBore,
+        .endChamfer = transition.endChamfer,
+        .axialAllowance = transition.axialAllowance,
+        .strokes = {},
+    };
+    native.strokes.reserve(static_cast<std::size_t>(transition.strokes.size()));
+    for (const auto& stroke : transition.strokes)
+        native.strokes.push_back({stroke.coordinate, stroke.moveCount, stroke.cutMinutes});
+    return native;
+}
+} // namespace
+
+compute::PlannedSetup nativePreparedPlan(const Plan& plan)
+{
+    compute::PlannedSetup prepared{nativePlan(plan), {}};
+    prepared.transitions.reserve(static_cast<std::size_t>(plan.transitions.size()));
+    for (const auto& transition : plan.transitions)
+        prepared.transitions.push_back(nativeTransition(transition));
+    return prepared;
+}
+
+Program restorePostedProgram(const Plan& plan, const compute::NcPostedProgram& native)
+{
+    if (native.setupId != plan.setup.id.toStdString() ||
+        native.transitionBlocks.size() != static_cast<std::size_t>(plan.transitions.size()))
+        throw std::invalid_argument("Установ или привязка переходов УП не совпадает с подготовленным планом.");
     Program p;
     p.setup = plan.setup;
     p.setupId = QString::fromStdString(native.setupId);
@@ -112,7 +160,6 @@ Program desktopProgram(const Plan& plan, const compute::NcPostedProgram& native)
     }
     return p;
 }
-} // namespace
 
 void postprocess(const QVector<Plan>& plans, Project& project)
 {
@@ -130,7 +177,7 @@ void postprocess(const QVector<Plan>& plans, Project& project)
     QVector<Program> programs;
     programs.reserve(plans.size());
     for (qsizetype i = 0; i < plans.size(); ++i)
-        programs.append(desktopProgram(plans[i], posted.programs[static_cast<std::size_t>(i)]));
+        programs.append(restorePostedProgram(plans[i], posted.programs[static_cast<std::size_t>(i)]));
     project.ncRevision = QString::fromStdString(posted.revision);
     project.programs = std::move(programs);
 }

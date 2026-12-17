@@ -1,7 +1,9 @@
 #include "turning_profile.h"
 #include "card_additions.h"
+#include "profile_plan_adapter.h"
 #include "tolerances.h"
 #include "compute/axial_metric.h"
+#include "compute/profile_cut_check.h"
 #include "compute/profile_setup.h"
 #include <QHash>
 #include <QSet>
@@ -692,121 +694,68 @@ bool TurningProfile::matchesToolType(const QString& id, const ProfileTool& t) co
     const bool bore = std::any_of(inner.cbegin(), inner.cend(), [&](const Land& l) { return l.id == id; });
     return t.internal == bore && (t.grooveWidth > 0) == externalGroove(id);
 }
+static compute::ProfileCutCheckInput cutCheckInput(const Parameters& p)
+{
+    return {p.n("trimAllowance"), p.n("stockDiameter")};
+}
+
 ToolDemand toolDemand(const TurningProfile& pr, const SurfaceCut& cut, const ProfileTool& t,
                       const Parameters& p, const QHash<QString, SplitBore>& split)
 {
-    const auto* land = pr.land(cut.surface);
-    if (!land)
-        return {};
-    if (t.internal)
-    {
-        const auto depths = split.constFind(cut.surface);
-        if (depths != split.cend())
-            return {std::max(depths->frontDepth, depths->backDepth)};
-        return {pr.borePassEnd(cut.surface, cut.setup == "020", t.noseRadius, p.n("trimAllowance")).depth};
-    }
-    if (t.grooveWidth <= 0)
-        return {};
-    const auto [start, end] = pr.span(cut.surface);
-    return {(p.n("stockDiameter") - land->diameter.aim()) / 2, roundTo(end - start)};
+    compute::ProfileBoreSplits nativeSplit;
+    nativeSplit.reserve(static_cast<std::size_t>(split.size()));
+    for (auto it = split.cbegin(); it != split.cend(); ++it)
+        nativeSplit.emplace(it.key().toStdString(), compute::ProfileSplitBore{it->frontDepth, it->backDepth, it->overlap});
+    const auto demand = compute::toolDemand(makeProfilePlanModel(pr, false), makeProfilePlanCut(cut),
+                                             makeProfilePlanTool(t), cutCheckInput(p), nativeSplit);
+    return {demand.depth, demand.grooveWidth};
 }
-static QStringList toolSetupProblems(const TurningProfile& pr, const SurfaceCut& cut, const ProfileTool& tool,
-                                     const Parameters& p, const Calculations& c, bool reportMissingGrip)
+
+static QString profileCutIssueText(const compute::ProfileCutIssue& issue, const Parameters& p)
 {
-    const bool flipped = cut.setup == "020";
-    const auto [start, end] = pr.span(cut.surface);
-    double depth = flipped ? roundTo(c.targetLength - start) : end;
-    QStringList problems;
-    if (tool.internal)
+    using Kind = compute::ProfileCutIssueKind;
+    switch (issue.kind)
     {
-        const auto pass = pr.borePassEnd(cut.surface, flipped, tool.noseRadius, p.n("trimAllowance"));
-        depth = pass.depth;
-        if (pass.runout > pass.availableRunout + 1.e-8)
-            problems << QString("для выхода вершины нужно %1 мм, доступно %2 мм")
-                            .arg(localized(pass.runout), localized(pass.availableRunout));
-        if (ToolDemand{depth}.tooDeep(tool))
-            problems << QString("нужна глубина %1 мм, рабочая глубина оправки T%2 — %3 мм, не хватает %4 мм")
-                            .arg(localized(depth)).arg(tool.number).arg(localized(tool.reach), localized(depth - tool.reach));
+    case Kind::ApproachCrossesShoulder:
+        return "подход пересекает соседний уступ";
+    case Kind::MissingTool:
+        return "выберите инструмент для этой поверхности";
+    case Kind::BoreRunout:
+        return QString("для выхода вершины нужно %1 мм, доступно %2 мм")
+            .arg(localized(issue.required), localized(issue.available));
+    case Kind::BoreReach:
+        return QString("нужна глубина %1 мм, рабочая глубина оправки T%2 — %3 мм, не хватает %4 мм")
+            .arg(localized(issue.required)).arg(issue.toolNumber).arg(localized(issue.available), localized(issue.deficit));
+    case Kind::PartingRunout:
+        return QString("до плоскости отрезки не хватает места для выхода вершины R%1 мм").arg(localized(issue.required));
+    case Kind::MissingSecondGrip:
+        return "нет пояса для закрепления в " + operationNumber(p, "020");
+    case Kind::JawClearance:
+        return QString("зазор до кулачков %1 мм, требуется не менее 2 мм").arg(localized(issue.available));
     }
-    else if (pr.continuesToPartingPlane(cut))
-    {
-        depth = c.cutLength;
-        if (depth - end + 1.e-8 < tool.noseRadius)
-            problems << QString("до плоскости отрезки не хватает места для выхода вершины R%1 мм")
-                            .arg(localized(tool.noseRadius));
-    }
-    if (flipped && c.secondClampEnd <= c.secondClampStart)
-    {
-        if (reportMissingGrip)
-            problems << "нет пояса для закрепления в " + operationNumber(p, "020");
-        return problems;
-    }
-    const double gap = roundTo((flipped ? c.targetLength - c.secondClampEnd : -c.jawsFrontZ) - depth);
-    if (gap < 2 - 1.e-8)
-        problems << QString("зазор до кулачков %1 мм, требуется не менее 2 мм").arg(localized(gap));
-    return problems;
+    throw std::logic_error("Неизвестная причина недоступности перехода.");
 }
+
 QStringList setupProblems(const TurningProfile& pr, const SurfaceCut& cut, const Parameters& p, const Calculations& c,
                           bool reportMissingGrip)
 {
-    if (!canApproach(pr, cut.surface, cut.setup))
-        return {"подход пересекает соседний уступ"};
-    if (!pr.land(cut.surface))
-        return {};
+    const auto issues = compute::setupProblems(makeProfilePlanModel(pr, false), makeProfilePlanCut(cut),
+                                               cutCheckInput(p), makeProfileStock(c), reportMissingGrip);
     QStringList problems;
-    for (const auto& id : cut.assignedTools())
-    {
-        const auto* tool = pr.tool(id);
-        if (!tool)
-            return {"выберите инструмент для этой поверхности"};
-        problems += toolSetupProblems(pr, cut, *tool, p, c, reportMissingGrip);
-    }
+    problems.reserve(static_cast<qsizetype>(issues.size()));
+    for (const auto& issue : issues)
+        problems.append(profileCutIssueText(issue, p));
     problems.removeDuplicates();
     return problems;
 }
 
 QHash<QString, SplitBore> splitBores(const TurningProfile& pr, const Parameters& p, const Calculations& c)
 {
+    const auto split = compute::splitBores(makeProfilePlanModel(pr, false), cutCheckInput(p), makeProfileStock(c));
     QHash<QString, SplitBore> result;
-    if (c.secondClampEnd <= c.secondClampStart)
-        return result;
-    // Leave working reach in reserve, and avoid assigning a token length of new material to either setup.
-    constexpr double reachReserve = 2., minimumNewLength = 2.;
-    for (const auto& cut : pr.cuts)
-    {
-        const auto* tool = pr.tool(cut.tool);
-        const auto* finish = pr.tool(cut.toolFor(true));
-        if (!tool || !finish || !tool->internal || !finish->internal || !tool->fitsStockOpening(c) ||
-            !finish->fitsStockOpening(c) ||
-            !canApproach(pr, cut.surface, "010") || !canApproach(pr, cut.surface, "020"))
-            continue;
-        if (setupProblems(pr, cut, p, c).isEmpty())
-            continue;
-        auto other = cut;
-        other.setup = cut.setup == "010" ? "020" : "010";
-        if (setupProblems(pr, other, p, c).isEmpty())
-            continue;
-
-        // At either end of a stroke the cylindrical contact trails the programmed tip by R.
-        // Carry each cylinder one R past the junction. All limits below refer to the programmed tip.
-        // Both stages use the same split. Respect the larger nose and the shorter boring bar.
-        const double radius = std::ceil(std::max(tool->noseRadius, finish->noseRadius) * 1000 - 1.e-8) / 1000;
-        const auto [begin, end] = pr.span(cut.surface);
-        const double reach = std::min(tool->reach, finish->reach) - reachReserve;
-        const double frontLimit = std::min(reach, -c.jawsFrontZ - 2.);
-        const double backLimit = std::min(reach, c.targetLength - c.secondClampEnd - 2.);
-        const double endMargin = std::max(minimumNewLength + radius, 2 * radius);
-        const double low = std::max(begin + endMargin, c.targetLength - backLimit + 2 * radius);
-        const double high = std::min(end - endMargin, frontLimit - 2 * radius);
-        const double first = std::ceil(low * 1000 - 1.e-8) / 1000;
-        const double last = std::floor(high * 1000 + 1.e-8) / 1000;
-        if (first <= last)
-        {
-            const double joint = std::clamp(roundTo((begin + end) / 2), first, last);
-            result.insert(cut.surface, {roundTo(joint + 2 * radius), roundTo(c.targetLength - joint + 2 * radius),
-                                        roundTo(2 * radius)});
-        }
-    }
+    result.reserve(static_cast<qsizetype>(split.size()));
+    for (const auto& [surface, joint] : split)
+        result.insert(QString::fromStdString(surface), {joint.frontDepth, joint.backDepth, joint.overlap});
     return result;
 }
 

@@ -1,6 +1,11 @@
 #pragma once
 #include "model.h"
 
+namespace pf::compute
+{
+struct LegacySleeveInput;
+}
+
 namespace pf
 {
 enum class PassAxis { Diameter, Z };
@@ -11,6 +16,7 @@ double roughPocketDepth(const Parameters& parameters, const Calculations& calcul
 double roughFlangeWidth(const Parameters& parameters, const Calculations& calculations);
 Setup firstSetupFixture(const Parameters& parameters, const Calculations& calculations);
 Setup secondSetupFixture(const Parameters& parameters, const Calculations& calculations);
+compute::LegacySleeveInput makeLegacyReleaseInput(const Parameters&, const Calculations&, const Setup&, const Setup&);
 Plan firstSetup(const Parameters& parameters, const Calculations& calculations);
 Plan secondSetup(const Parameters& parameters, const Calculations& calculations);
 } // namespace pf

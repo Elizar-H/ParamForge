@@ -25,6 +25,60 @@ static bool finiteSetup(const Setup& setup)
            std::isfinite(setup.gripLength) && std::isfinite(setup.gripDiameter) && std::isfinite(setup.rearZ);
 }
 
+static QString verificationInputBlocker(const Parameters& p, const Setup& setup)
+{
+    for (const auto& f : fields())
+    {
+        const auto value = p.n(f.key);
+        if (!std::isfinite(value) || std::abs(value) > 10000)
+            return "Для проверки нужны конечные параметры в рабочем диапазоне.";
+    }
+    const auto controller = p.s("controller");
+    if (controller != "sinumerik840dsl" && controller != "axioma")
+        return "Неизвестный профиль ЧПУ.";
+    if (!finiteSetup(setup) || setup.id != operationNumber(p, setup.flipped ? "020" : "010"))
+        return "Некорректный установ УП.";
+    return {};
+}
+
+static std::optional<TurningProfile> verificationProfile(const Parameters& p)
+{
+    return hasProfile(p) ? std::optional<TurningProfile>(profileOf(p)) : std::nullopt;
+}
+
+static QString verificationLegacyBlocker(const Parameters& p, const Calculations& c, const Setup& setup, bool profiled)
+{
+    if (profiled || setup.flipped)
+        return {};
+    if (c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
+        return "Глубина обработки превышает доступный вылет расточной оправки.";
+    if (p.n("stockBore") < boringTool(p).minBore || c.clearIn < boringTool(p).minBore)
+        return "Отверстие с учётом отвода меньше допустимого для выбранной оправки.";
+    return {};
+}
+
+static QString verificationException(const std::exception& error)
+{
+    return "Не удалось проверить УП: " + QString::fromUtf8(error.what());
+}
+
+QString preparedVerificationBlocker(const Parameters& p, const Calculations& c, const Plan& plan)
+{
+    try
+    {
+        if (const auto blocker = verificationInputBlocker(p, plan.setup); !blocker.isEmpty())
+            return blocker;
+        // Parse an existing profile just as verifyGenerated does, so a malformed
+        // saved record cannot slip through the native release path.
+        const auto profile = verificationProfile(p);
+        return verificationLegacyBlocker(p, c, plan.setup, profile.has_value());
+    }
+    catch (const std::exception& error)
+    {
+        return verificationException(error);
+    }
+}
+
 static Verification verifyProgramImpl(const QString& text, const Parameters& p, const Setup& setup,
                                       const Plan* validatedPlan)
 {
@@ -44,25 +98,13 @@ static Verification verifyProgramImpl(const QString& text, const Parameters& p, 
         fail("Пустая или слишком большая УП.");
         return finish();
     }
-    for (const auto& f : fields())
-        if (!std::isfinite(p.n(f.key)) || std::abs(p.n(f.key)) > 10000)
-        {
-            fail("Для проверки нужны конечные параметры в рабочем диапазоне.");
-            return finish();
-        }
-    const auto controller = p.s("controller");
-    const bool siemens = controller == "sinumerik840dsl";
-    if (!siemens && controller != "axioma")
+    if (const auto blocker = verificationInputBlocker(p, setup); !blocker.isEmpty())
     {
-        fail("Неизвестный профиль ЧПУ.");
+        fail(blocker);
         return finish();
     }
-    if (!finiteSetup(setup) || setup.id != operationNumber(p, setup.flipped ? "020" : "010"))
-    {
-        fail("Некорректный установ УП.");
-        return finish();
-    }
-    const auto profile = hasProfile(p) ? std::optional<TurningProfile>(profileOf(p)) : std::nullopt;
+    const bool siemens = p.s("controller") == "sinumerik840dsl";
+    const auto profile = verificationProfile(p);
     QVector<Plan> profilePlans;
     if (!validatedPlan)
     {
@@ -85,14 +127,9 @@ static Verification verifyProgramImpl(const QString& text, const Parameters& p, 
         }
     }
     const auto c = calculate(p);
-    if (!profile && !setup.flipped && c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
+    if (const auto blocker = verificationLegacyBlocker(p, c, setup, profile.has_value()); !blocker.isEmpty())
     {
-        fail("Глубина обработки превышает доступный вылет расточной оправки.");
-        return finish();
-    }
-    if (!profile && !setup.flipped && (p.n("stockBore") < boringTool(p).minBore || c.clearIn < boringTool(p).minBore))
-    {
-        fail("Отверстие с учётом отвода меньше допустимого для выбранной оправки.");
+        fail(blocker);
         return finish();
     }
     std::optional<Plan> sleevePlan;
@@ -198,7 +235,7 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
     }
     catch (const std::exception& error)
     {
-        return {false, {"Не удалось проверить УП: " + QString::fromUtf8(error.what())}};
+        return {false, {verificationException(error)}};
     }
 }
 
