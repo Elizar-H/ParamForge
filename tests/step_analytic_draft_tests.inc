@@ -84,4 +84,18 @@ void CoreTests::analyticDraftRetainsSourceAndEdit()
     const auto forbiddenCad = scratch.filePath("unsupported.step");
     QVERIFY_THROWS_EXCEPTION(std::runtime_error, pf::saveAnalyticStepCopy(forbiddenCad, *mirror.profile));
     QVERIFY(!QFileInfo::exists(forbiddenCad));
+
+    std::stop_source cancelled;
+    cancelled.request_stop();
+    const auto cancelledPath = scratch.filePath("cancelled.pfarc");
+    const auto cancelledCopy = scratch.filePath("cancelled.step");
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error,
+                              (void)pf::readAnalyticDraftFile(path, cancelled.get_token()));
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error,
+                              pf::writeAnalyticDraftCopy(cancelledPath, draft, cancelled.get_token()));
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error,
+                              pf::saveVerifiedAnalyticDraftCopy(cancelledPath, draft, cancelled.get_token()));
+    QVERIFY_THROWS_EXCEPTION(std::runtime_error,
+                              pf::saveAnalyticStepCopy(cancelledCopy, opened.edited, cancelled.get_token()));
+    QVERIFY(!QFileInfo::exists(cancelledPath) && !QFileInfo::exists(cancelledCopy));
 }

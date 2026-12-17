@@ -19,6 +19,8 @@ namespace pf
 {
 static QJsonObject runStepModule(const QStringList& arguments, const QByteArray& bytes, std::stop_token stop)
 {
+    if (stop.stop_requested())
+        throw std::runtime_error("Обработка STEP отменена.");
     QProcess cad;
     auto program = QDir(QCoreApplication::applicationDirPath()).filePath("cad/ParamForge.Step");
 #ifdef Q_OS_WIN

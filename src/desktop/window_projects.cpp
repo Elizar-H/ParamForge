@@ -56,17 +56,37 @@ StepRead readStep(const QString& path, std::stop_token stop = {})
     {
         QByteArray source;
         auto parameters = importStep(path, &source, stop);
-        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}, {}};
+        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}, {}, {}};
     }
     catch (const StepGeometryError& e)
     {
-        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile, e.analyticSourceStep};
+        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile, e.analyticSourceStep, {}};
     }
     catch (const std::exception& e)
     {
-        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}};
+        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}, {}};
     }
 }
+StepRead readCadDraft(const QString& path, std::stop_token stop = {})
+{
+    try
+    {
+        if (stop.stop_requested())
+            return {};
+        auto draft = readVerifiedAnalyticDraft(path, stop);
+        if (stop.stop_requested())
+            return {};
+        auto& source = draft.source;
+        return {{}, QString::fromUtf8(source.what()), std::move(source.preview), std::move(source.analyticPreview),
+                std::move(source.analyticProfile), std::move(draft.file.sourceStep),
+                StepRead::DraftEdit{std::move(draft.edited), std::move(draft.file.filletId), draft.file.radiusMm}};
+    }
+    catch (const std::exception& e)
+    {
+        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}, {}};
+    }
+}
+
 QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi, QSize size = {440, 245})
 {
     if (geometry.isEmpty())
@@ -474,8 +494,12 @@ void Window::showStartPage(const QString& message)
 InitialPart::InitialPart(const QString& file) : path(file.isEmpty() ? recentParts().value(0) : file)
 {
     const QFileInfo info(path);
-    if (isStepFile(info))
-        step = QtConcurrent::run([filePath = path, token = stop.get_token()] { return readStep(filePath, token); });
+    const bool draft = isAnalyticDraftFile(info);
+    if (draft || isStepFile(info))
+        step = QtConcurrent::run([filePath = path, token = stop.get_token(), draft]
+        {
+            return draft ? readCadDraft(filePath, token) : readStep(filePath, token);
+        });
 }
 
 bool Window::openInitialPart(const InitialPart& input)
@@ -543,7 +567,7 @@ void Window::openRecent(const QString& path)
     const auto replaced = chosen != path ? path : QString();
     if (!openChosenFile(chosen, replaced))
         return;
-    if (!replaced.isEmpty() && !isStepFile(QFileInfo(chosen)))
+    if (!replaced.isEmpty() && !isStepFile(QFileInfo(chosen)) && !isAnalyticDraftFile(QFileInfo(chosen)))
     {
         auto list = recentParts();
         list.removeAll(path);
@@ -654,18 +678,7 @@ bool Window::openProject(const QString& path)
     try
     {
         if (isAnalyticDraftFile(file))
-        {
-            auto draft = readVerifiedAnalyticDraft(path);
-            const auto& original = draft.source;
-            const StepRead preview{{}, QString::fromUtf8(original.what()), original.preview, original.analyticPreview,
-                                   original.analyticProfile, draft.file.sourceStep};
-            rejectStep(path, preview);
-            if (!rejectedProfile->showVerifiedDraft(draft.edited, draft.file.filletId, draft.file.radiusMm))
-                return false;
-            rememberPart(path);
-            updateDocumentActions();
-            return true;
-        }
+            return acceptAnalyticDraft(path, readCadDraft(path));
         auto doc = file.suffix().compare("pfpart", Qt::CaseInsensitive) == 0 ? readPartFile(path)
                                                                             : PartFile{importParameters(path), {}};
         setParameters(doc.parameters, false);
@@ -700,6 +713,71 @@ void Window::acceptStep(const QString& path, const Parameters& parameters, QByte
     selectPage(0);
     rememberPart(path);
 }
+bool Window::acceptAnalyticDraft(const QString& path, const StepRead& draft)
+{
+    if (!draft.draftEdit || !draft.analyticProfile || draft.analyticSourceStep.isEmpty())
+    {
+        setStatusMessage(draft.error.isEmpty() ? tr("Не удалось открыть аналитический черновик.") : draft.error, true);
+        return false;
+    }
+    rejectStep(path, draft);
+    const auto& edit = *draft.draftEdit;
+    if (!rejectedProfile->showVerifiedDraft(edit.profile, edit.filletId, edit.radius))
+    {
+        setStatusMessage(tr("Изменения черновика не удалось показать."), true);
+        return false;
+    }
+    rememberPart(path);
+    updateDocumentActions();
+    return true;
+}
+
+void Window::showFileProgress(const QString& name, const QString& title, const QString& label)
+{
+    stepProgress = new QProgressDialog(label, tr("Отмена"), 0, 0, this);
+    stepProgress->setObjectName(name);
+    stepProgress->setWindowTitle(title);
+    stepProgress->setWindowModality(Qt::WindowModal);
+    if (auto* message = stepProgress->findChild<QLabel*>())
+        message->setTextFormat(Qt::PlainText);
+    connect(stepProgress, &QProgressDialog::canceled, this, &Window::cancelStepImport);
+}
+
+void Window::startAnalyticCopy(const QString& title, const QString& path, const QString& success, bool remember,
+                               std::function<void(std::stop_token)> copy)
+{
+    cancelStepImport();
+    stepStop = std::stop_source{};
+    const auto token = stepStop.get_token();
+    showFileProgress("analyticCopyProgress", title, title + "\n" + QFileInfo(path).fileName());
+    stepProgress->show();
+    auto* task = new QFutureWatcher<QString>(this);
+    connect(task, &QFutureWatcher<QString>::finished, this, [this, task, token, path, success, remember]
+    {
+        task->deleteLater();
+        if (token.stop_requested())
+            return;
+        const auto error = task->result();
+        cancelStepImport();
+        if (error.isEmpty() && remember)
+            rememberPart(path);
+        setStatusMessage(error.isEmpty() ? success : error, !error.isEmpty());
+    });
+    task->setFuture(QtConcurrent::run([token, copy = std::move(copy)]
+    {
+        try
+        {
+            if (!token.stop_requested())
+                copy(token);
+            return QString{};
+        }
+        catch (const std::exception& error)
+        {
+            return QString::fromUtf8(error.what());
+        }
+    }));
+}
+
 void Window::cancelStepImport()
 {
     stepStop.request_stop();
@@ -722,11 +800,10 @@ void Window::startStepImport(const InitialPart& input, const QString& replacedRe
     }
     stepStop = input.stop;
     const auto token = stepStop.get_token();
-    stepProgress = new QProgressDialog("Чтение модели " + QFileInfo(path).fileName(), "Отмена", 0, 0, this);
-    stepProgress->setObjectName("stepImportProgress");
-    stepProgress->setWindowTitle("Импорт STEP");
-    stepProgress->setWindowModality(Qt::WindowModal);
-    connect(stepProgress, &QProgressDialog::canceled, this, &Window::cancelStepImport);
+    const bool draft = isAnalyticDraftFile(QFileInfo(path));
+    showFileProgress(draft ? "analyticOpenProgress" : "stepImportProgress",
+                     draft ? tr("Чтение черновика ParamForge") : tr("Импорт STEP"),
+                     (draft ? tr("Чтение черновика ") : tr("Чтение модели ")) + QFileInfo(path).fileName());
     if (isVisible())
         stepProgress->show();
     else
@@ -749,12 +826,22 @@ void Window::startStepImport(const InitialPart& input, const QString& replacedRe
 }
 void Window::finishStepImport(const QString& path, StepRead result, const QString& replacedRecent)
 {
-    if (!result.part)
+    if (isAnalyticDraftFile(QFileInfo(path)))
+    {
+        if (!acceptAnalyticDraft(path, result))
+        {
+            if (!documentOpen && rejectedStep.isEmpty())
+                showStartPage(tr("Не удалось открыть «%1».\n%2").arg(QFileInfo(path).fileName(), status->text()));
+            return;
+        }
+    }
+    else if (!result.part)
     {
         rejectStep(path, result);
         return;
     }
-    acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
+    else
+        acceptStep(path, result.part->parameters, std::move(result.part->sourceStep));
     if (!replacedRecent.isEmpty())
     {
         auto paths = recentParts();
@@ -868,7 +955,8 @@ bool Window::openChosenFile(const QString& path, const QString& replacedRecent)
 {
     if (path.isEmpty() || !confirmSave())
         return false;
-    if (isStepFile(QFileInfo(path)))
+    const QFileInfo file(path);
+    if (isStepFile(file) || isAnalyticDraftFile(file))
     {
         startStepImport(InitialPart(path), replacedRecent);
         return true;
@@ -953,9 +1041,12 @@ void Window::saveDialog(bool saveAs)
 {
     if (saveAs && canSaveAnalyticDraft())
     {
+        const auto edit = *rejectedProfile->radiusEdit();
+        const AnalyticDraftFile draft{rejectedAnalyticSource, edit.edgeId, edit.radius};
         const auto path = chooseAnalyticCopyPath(this, rejectedAnalyticPath, false);
         if (!path.isEmpty())
-            saveProject(path);
+            startAnalyticCopy(tr("Проверка черновика"), path, tr("Черновик сохранён"), true,
+                              [path, draft](std::stop_token stop) { saveVerifiedAnalyticDraftCopy(path, draft, stop); });
         return;
     }
     if (!documentOpen || !rejectedStep.isEmpty())
@@ -990,15 +1081,8 @@ void Window::exportStepDialog()
         const auto path = chooseAnalyticCopyPath(this, rejectedAnalyticPath, true);
         if (path.isEmpty())
             return;
-        try
-        {
-            saveAnalyticStepCopy(path, model);
-            setStatusMessage(tr("Копия STEP сохранена"));
-        }
-        catch (const std::exception& e)
-        {
-            setStatusMessage(QString::fromUtf8(e.what()), true);
-        }
+        startAnalyticCopy(tr("Проверка копии STEP"), path, tr("Копия STEP сохранена"), false,
+                          [path, model](std::stop_token stop) { saveAnalyticStepCopy(path, model, stop); });
         return;
     }
     if (!documentOpen || !rejectedStep.isEmpty())

@@ -231,7 +231,8 @@ struct Part3D::AnalyticOutline
             return {};
 
         int edges = 0;
-        const double sagitta = span / 4096.;
+        // Keep the certified fillet smooth in the existing close-up Fit view.
+        const double sagitta = span / 32768.;
         const auto append = [&](const compute::MeridianEdge& edge, bool reversed = false)
         {
             const auto curve = reversed ? compute::reverseMeridianCurve(edge.curve) : edge.curve;

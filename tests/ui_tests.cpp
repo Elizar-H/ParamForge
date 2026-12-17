@@ -68,6 +68,7 @@
 #include <QScreen>
 #include <QScrollArea>
 #include <QScrollBar>
+#include <QSemaphore>
 #include <QSettings>
 #include <QStandardPaths>
 #include <QSpinBox>
@@ -4972,6 +4973,42 @@ class UiTests final : public QObject
             action->trigger();
             return picker;
         };
+        const auto activeProgress = [&](const QString& name) -> QProgressDialog*
+        {
+            for (auto* dialog : w.findChildren<QProgressDialog*>(name))
+                if (dialog->isVisible())
+                    return dialog;
+            return nullptr;
+        };
+        bool queuedOk = true;
+        const auto cancelBeforeWorkerStarts = [&](QAction* action, const QString& path, const QString& filter,
+                                                  const QString& progressName)
+        {
+            // Occupy the only worker until the real modal action is cancelled.
+            // No timing or intentionally stalled CAD executable is required.
+            auto* pool = QThreadPool::globalInstance();
+            const auto priorThreads = pool->maxThreadCount();
+            const auto started = std::make_shared<QSemaphore>();
+            const auto release = std::make_shared<QSemaphore>();
+            pool->setMaxThreadCount(1);
+            const auto unblock = qScopeGuard([&]
+            {
+                release->release();
+                const bool drained = pool->waitForDone(10'000);
+                pool->setMaxThreadCount(priorThreads);
+                queuedOk &= drained;
+            });
+            pool->start([started, release] { started->release(); release->acquire(); });
+            QVERIFY(started->tryAcquire(1, 2000));
+            QVERIFY(choose(action, path, filter));
+            auto* progress = activeProgress(progressName);
+            QVERIFY(progress);
+            auto* cancel = progress->findChild<QPushButton*>();
+            QVERIFY(cancel && cancel->isVisible());
+            QTest::mouseClick(cancel, Qt::LeftButton);
+            QVERIFY(!activeProgress(progressName));
+        };
+
         QVERIFY(!w.openProject(input));  // Authentic shape remains outside production preparation.
         auto* field = w.findChild<QDoubleSpinBox*>("analyticStepTrialRadius");
         auto* apply = w.findChild<QPushButton*>("analyticStepApplyRadius");
@@ -4986,7 +5023,14 @@ class UiTests final : public QObject
         QTest::mouseClick(apply, Qt::LeftButton);
         QCOMPARE(field->value(), 3.);
         QVERIFY(!save->isEnabled() && saveAs->isEnabled() && exportStep->isEnabled() && !w.exportButton->isEnabled());
+        const auto skippedDraft = directory.filePath("Отмена.pfarc");
+        cancelBeforeWorkerStarts(saveAs, skippedDraft, "*.pfarc", "analyticCopyProgress");
+        QVERIFY(queuedOk && !QFileInfo::exists(skippedDraft));
+        QCOMPARE(field->value(), 3.);
+        QVERIFY(!w.currentProject().has_value() && !w.exportButton->isEnabled());
         QVERIFY(choose(saveAs, savedDraft, "*.pfarc"));
+        QVERIFY(activeProgress("analyticCopyProgress"));
+        QTRY_VERIFY(!activeProgress("analyticCopyProgress"));
         const auto draftBytes = fileBytes(savedDraft);
         QVERIFY(!draftBytes.isEmpty());
         const auto draft = pf::readVerifiedAnalyticDraft(savedDraft);
@@ -5004,13 +5048,20 @@ class UiTests final : public QObject
         QVERIFY(std::abs(outerArcRadius(draft.edited) - 3.) < 1.e-7);
         QVERIFY(!w.saveProject(savedDraft));  // Refuses an overwrite even for the same draft.
         QCOMPARE(fileBytes(savedDraft), draftBytes);
+        const auto skippedCopy = directory.filePath("Отмена.step");
+        cancelBeforeWorkerStarts(exportStep, skippedCopy, "*.stp", "analyticCopyProgress");
+        QVERIFY(queuedOk && !QFileInfo::exists(skippedCopy));
+        QCOMPARE(field->value(), 3.);
         QVERIFY(choose(exportStep, copy, "*.stp"));
+        QVERIFY(activeProgress("analyticCopyProgress"));
+        QTRY_VERIFY(!activeProgress("analyticCopyProgress"));
         const auto copyBytes = fileBytes(copy);
         QVERIFY(!copyBytes.isEmpty() && copyBytes != sourceBytes && copyBytes != draftBytes);
         const auto physicalCopy = pf::inspectAnalyticStepSource(copyBytes);
         QVERIFY(physicalCopy.analyticProfile.has_value());
         QVERIFY(std::abs(outerArcRadius(*physicalCopy.analyticProfile) - 3.) < 1.e-7);
         QVERIFY(choose(exportStep, copy, "*.stp"));
+        QTRY_VERIFY(!activeProgress("analyticCopyProgress"));
         QCOMPARE(fileBytes(copy), copyBytes);
         QVERIFY(!w.exportTo(directory.path()));
         QCOMPARE(w.parameters().json(), prior);
@@ -5019,8 +5070,14 @@ class UiTests final : public QObject
 
         back->click();
         QTRY_VERIFY(w.isReady());
+        cancelBeforeWorkerStarts(open, savedDraft, "*.pfarc", "analyticOpenProgress");
+        QVERIFY(queuedOk && w.isReady() && !field->isVisible());
+        QCOMPARE(w.inspection->code->toPlainText(), priorProgram);
+        QCOMPARE(w.windowFilePath(), savedPart);
         QVERIFY(choose(open, savedDraft, "*.pfarc"));
+        QVERIFY(activeProgress("analyticOpenProgress"));
         QTRY_VERIFY(field->isVisible() && field->value() == 3.);
+        QVERIFY(!activeProgress("analyticOpenProgress"));
         QVERIFY(!w.isReady() && !w.currentProject().has_value() && !save->isEnabled() && !w.exportButton->isEnabled());
         QVERIFY(!w.saveProject(directory.filePath("Чужая.pfpart")));
         QVERIFY(!w.exportTo(directory.path()));

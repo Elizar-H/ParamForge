@@ -12,6 +12,7 @@
 #include <QPointer>
 #include <QTableWidget>
 #include <QTimer>
+#include <functional>
 #include <stop_token>
 
 class QProgressDialog;
@@ -31,9 +32,16 @@ struct StepRead
     std::optional<step_detail::StepAnalyticPreview> analyticPreview;
     std::optional<compute::MeridianProfile> analyticProfile;
     QByteArray analyticSourceStep;
+    struct DraftEdit
+    {
+        compute::MeridianProfile profile;
+        std::string filletId;
+        double radius;
+    };
+    std::optional<DraftEdit> draftEdit;
 };
 
-// STEP parsing can run while the widgets are being constructed.
+// CAD verification can run while the widgets are being constructed.
 struct InitialPart
 {
     explicit InitialPart(const QString& file = {});
@@ -117,6 +125,10 @@ class Window final : public QMainWindow
     bool openChosenFile(const QString& path, const QString& replacedRecent = {});
     void startStepImport(const InitialPart& input, const QString& replacedRecent = {});
     void finishStepImport(const QString& path, StepRead result, const QString& replacedRecent);
+    bool acceptAnalyticDraft(const QString& path, const StepRead&);
+    void showFileProgress(const QString& name, const QString& title, const QString& label);
+    void startAnalyticCopy(const QString& title, const QString& path, const QString& success,
+                           bool remember, std::function<void(std::stop_token)>);
     void cancelStepImport();
     void acceptStep(const QString& path, const Parameters& parameters, QByteArray source);
     QProgressDialog* stepProgress = nullptr;

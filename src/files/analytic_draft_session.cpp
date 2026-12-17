@@ -15,12 +15,12 @@ VerifiedAnalyticDraft verifyAnalyticDraft(AnalyticDraftFile file, std::stop_toke
 
 VerifiedAnalyticDraft readVerifiedAnalyticDraft(const QString& path, std::stop_token stop)
 {
-    return verifyAnalyticDraft(readAnalyticDraftFile(path), stop);
+    return verifyAnalyticDraft(readAnalyticDraftFile(path, stop), stop);
 }
 
 void saveVerifiedAnalyticDraftCopy(const QString& path, const AnalyticDraftFile& draft, std::stop_token stop)
 {
     const auto verified = verifyAnalyticDraft(draft, stop);
-    writeAnalyticDraftCopy(path, verified.file);
+    writeAnalyticDraftCopy(path, verified.file, stop);
 }
 } // namespace pf

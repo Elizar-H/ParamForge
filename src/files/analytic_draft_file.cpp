@@ -182,8 +182,9 @@ QByteArray extract(Reader& archive, const Entry& entry)
 }
 } // namespace
 
-AnalyticDraftFile readAnalyticDraftFile(const QString& path)
+AnalyticDraftFile readAnalyticDraftFile(const QString& path, std::stop_token stop)
 {
+    require(!stop.stop_requested(), "Чтение аналитического черновика отменено.");
     QFile file(path);
     require(file.open(QIODevice::ReadOnly), "Не удалось открыть файл аналитического черновика.");
     require(file.size() <= archiveLimit, badZip);
@@ -191,15 +192,18 @@ AnalyticDraftFile readAnalyticDraftFile(const QString& path)
     require(file.error() == QFileDevice::NoError && bytes.size() <= archiveLimit, badZip);
     Reader archive;
     const auto entries = openArchive(archive, bytes);
+    require(!stop.stop_requested(), "Чтение аналитического черновика отменено.");
     const auto sourceIndex = entries[0].source ? 0u : 1u;
     auto settings = decodeSettings(extract(archive, entries[1u - sourceIndex]));
     auto model = extract(archive, entries[sourceIndex]);
+    require(!stop.stop_requested(), "Чтение аналитического черновика отменено.");
     require(sourceHash(model).toStdString() == settings.hash, "Контрольная сумма вложенной исходной модели STEP не совпадает.");
     return {std::move(model), std::move(settings.id), settings.radius};
 }
 
-void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile& draft)
+void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile& draft, std::stop_token stop)
 {
+    require(!stop.stop_requested(), "Сохранение аналитического черновика отменено.");
     const QFileInfo destination(path);
     require(destination.suffix().compare(QStringLiteral("pfarc"), Qt::CaseInsensitive) == 0 && destination.dir().exists(),
             "Выберите существующую папку и новое имя аналитического черновика с расширением .pfarc.");
@@ -219,6 +223,7 @@ void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile& draft)
     require(mz_zip_writer_finalize_heap_archive(&writer.zip, &heap, &size), "Не удалось завершить архив аналитического черновика.");
     const std::unique_ptr<void, decltype(&mz_free)> storage(heap, &mz_free);
     require(size <= size_t(archiveLimit), badZip);
+    require(!stop.stop_requested(), "Сохранение аналитического черновика отменено.");
     {
         Reader check;
         openArchive(check, QByteArrayView(static_cast<const char*>(heap), qsizetype(size)));
@@ -229,6 +234,7 @@ void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile& draft)
     temporary.close();
     // Unlike QFile::rename, QTemporaryFile only attempts an atomic rename and
     // refuses an existing destination; no copy fallback or replace is permitted.
+    require(!stop.stop_requested(), "Сохранение аналитического черновика отменено.");
     require(temporary.error() == QFileDevice::NoError && temporary.rename(destination.absoluteFilePath()),
             "Не удалось сохранить копию аналитического черновика без замены существующего файла.");
     temporary.setAutoRemove(false);

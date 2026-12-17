@@ -2,6 +2,7 @@
 
 #include <QByteArray>
 #include <QString>
+#include <stop_token>
 #include <string>
 
 namespace pf
@@ -17,7 +18,7 @@ struct AnalyticDraftFile
 
 // Read is schema-based, independent of filename. Callers must separately replay
 // the embedded STEP and the radius in the exact editor before applying a draft.
-AnalyticDraftFile readAnalyticDraftFile(const QString& path);
+AnalyticDraftFile readAnalyticDraftFile(const QString& path, std::stop_token stop = {});
 // Writes only a fresh .pfarc sibling copy, atomically and without replacement.
-void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile&);
+void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile&, std::stop_token stop = {});
 } // namespace pf

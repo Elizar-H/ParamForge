@@ -9,6 +9,8 @@ namespace pf
 {
 void saveAnalyticStepCopy(const QString& newPath, const compute::MeridianProfile& profile, std::stop_token stop)
 {
+    if (stop.stop_requested())
+        throw std::runtime_error("Сохранение копии STEP отменено.");
     const QFileInfo destination(newPath);
     const auto suffix = destination.suffix().toLower();
     if ((suffix != "step" && suffix != "stp") || !destination.dir().exists() ||
