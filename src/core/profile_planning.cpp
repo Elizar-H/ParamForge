@@ -612,8 +612,8 @@ QVector<Plan> profilePlans(const Parameters& p, const Calculations& c)
                     }
                     auto work = stock.remaining(-t.zEnd, coordinate);
                     if (finishShoulder && coordinate == levels.last() &&
-                        (work.isEmpty() || work.last().end < -t.zEnd))
-                        work.append({-t.zEnd, -t.zEnd});
+                        (work.empty() || work.back().end < -t.zEnd))
+                        work.push_back({-t.zEnd, -t.zEnd});
                     for (const auto& span : work)
                     {
                         if (finishLand && span.end <= nearEdge)

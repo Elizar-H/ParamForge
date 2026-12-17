@@ -17,6 +17,7 @@ set(CMAKE_RUNTIME_OUTPUT_DIRECTORY "${CMAKE_BINARY_DIR}/bin")
 set(BUILD_SHARED_LIBS OFF CACHE BOOL "" FORCE)
 option(PARAMFORGE_BUILD_DESKTOP "Build the desktop application" ON)
 include(CTest)
+add_subdirectory(src/compute)
 set(PARAMFORGE_QT_ROOT "$ENV{PARAMFORGE_QT_ROOT}" CACHE PATH "Qt SDK directory")
 if(WIN32 AND NOT PARAMFORGE_QT_ROOT)
     set(PARAMFORGE_QT_ROOT "C:/Qt/6.12.0/msvc2022_64" CACHE PATH "Qt SDK directory" FORCE)
@@ -49,7 +50,7 @@ add_library(ParamForge.Core STATIC
     src/core/planning.cpp src/core/postprocessor.cpp src/core/verifier.cpp src/core/operations.cpp
     src/resources/resources.qrc)
 target_include_directories(ParamForge.Core PUBLIC src)
-target_link_libraries(ParamForge.Core PUBLIC Qt6::Core)
+target_link_libraries(ParamForge.Core PUBLIC Qt6::Core PRIVATE ParamForge.Compute)
 target_compile_definitions(ParamForge.Core PUBLIC QT_NO_KEYWORDS PARAMFORGE_VERSION="${PROJECT_VERSION}")
 add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp src/files/cards.cpp
     src/files/kit_location.h src/files/kit_location.cpp

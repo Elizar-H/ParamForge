@@ -1,0 +1,36 @@
+cmake_minimum_required(VERSION 3.24)
+
+# Also build the computation target from a package-free, standalone build tree.
+if(CMAKE_CURRENT_SOURCE_DIR STREQUAL CMAKE_SOURCE_DIR)
+    if(CMAKE_HOST_WIN32)
+        # Preserve localized MSVC /showIncludes tokens in the Ninja dependency log.
+        execute_process(COMMAND cmd.exe /d /c "chcp 65001 >nul")
+    endif()
+    project(ParamForgeCompute LANGUAGES CXX)
+    include(CTest)
+endif()
+
+add_library(ParamForge.Compute STATIC
+    errors.h
+    numerics.h numerics.cpp
+    passes.h passes.cpp
+    axial_stock.h axial_stock.cpp)
+target_compile_features(ParamForge.Compute PUBLIC cxx_std_20)
+target_include_directories(ParamForge.Compute PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>")
+set_target_properties(ParamForge.Compute PROPERTIES FOLDER "Libraries"
+    AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)
+
+if(MSVC)
+    target_compile_options(ParamForge.Compute PRIVATE /utf-8 /W4 /permissive-)
+endif()
+
+if(BUILD_TESTING)
+    add_executable(ParamForge.Compute.Tests ../../tests/compute/compute_tests.cpp)
+    target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.Compute)
+    set_target_properties(ParamForge.Compute.Tests PROPERTIES FOLDER "Tests"
+        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)
+    if(MSVC)
+        target_compile_options(ParamForge.Compute.Tests PRIVATE /utf-8 /W4 /permissive-)
+    endif()
+    add_test(NAME compute COMMAND ParamForge.Compute.Tests)
+endif()
