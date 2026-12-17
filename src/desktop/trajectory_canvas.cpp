@@ -266,7 +266,13 @@ QRectF TrajectoryCanvas::zoomArea() const
         const auto& a = i && moves[i - 1].tool == b.tool ? moves[i - 1] : b;
         auto area = QRectF(pathPoint(a), pathPoint(b)).normalized().adjusted(-1, -1, 1, 1);
         if (const auto arc = commandedArc(a, b))
-            area = curveArea(*arc).adjusted(-1, -1, 1, 1);
+        {
+            // Keep the immediate straight lands in view when inspecting a
+            // small fillet, without letting a distant rapid set the zoom.
+            const auto radius = std::hypot(arc->from.z - arc->center.z, arc->from.r - arc->center.r);
+            const auto margin = analyticNominal && activeFrame ? std::clamp(2.2 * radius, 2.4, 8.) : 1.;
+            area = curveArea(*arc).adjusted(-margin, -margin, margin, margin);
+        }
         if (const auto* insert = grooveTool(b.tool))
             area.adjust(-insert->grooveWidth, 0., 0., insert->noseRadius);
         if (activeFrame)
@@ -765,6 +771,13 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
     QVector<Arrow> arrows;
     const bool light = !dark();
     const auto canvas = paper();
+    const auto activeCircle = analyticNominal && activeFrame
+                              ? std::find_if(moves.cbegin(), moves.cend(), [this](const auto& move) {
+                                    return move.line == activeFrame && move.circle && visibleMove(move);
+                                })
+                              : moves.cend();
+    const bool circularFocus = activeCircle != moves.cend();
+    const auto circleIndex = activeCircle - moves.cbegin();
     // At some depths the return coincides exactly with an earlier cut.
     // Put the dashes over it, leaving the cut visible through the gaps.
     for (int layer = 0; layer <= (activeFrame ? 4 : 3); ++layer)
@@ -795,9 +808,20 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
                 color = QColor::fromRgbF(std::lerp(color.redF(), canvas.redF(), fade),
                                          std::lerp(color.greenF(), canvas.greenF(), fade),
                                          std::lerp(color.blueF(), canvas.blueF(), fade));
-            const double width = focused ? 2.3 : rapid ? (light ? 1.15 : .9)
+            // The tree selects the whole transition as well as the frame.
+            // Retain every visible move and its hit target; visually separate
+            // the selected arc from its short leads and the more distant route.
+            const bool context = circularFocus && !focused;
+            const bool adjacentCut = context && !rapid && b.tool == activeCircle->tool &&
+                                     (i + 1 == circleIndex || i == circleIndex + 1);
+            if (context)
+                color.setAlphaF(adjacentCut ? .56f : .28f);
+            const double width = focused ? (circularFocus ? 2.5 : 2.3) : context ? 1.15
+                                 : rapid ? (light ? 1.15 : .9)
                                  : stage == PathStage::Finish ? 1.8 : light ? 1.45 : 1.25;
             QPen pen(color, width, rapid ? Qt::DashLine : Qt::SolidLine);
+            if (focused && circularFocus)
+                pen.setCapStyle(Qt::RoundCap);
             auto lineStart = start, lineEnd = end;
             const auto stroke = [&]
             {
@@ -820,7 +844,9 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
                     pen.setDashOffset((lineStart.x() * unit.x() + lineStart.y() * unit.y()) / pen.widthF());
                 }
             }
-            if (solid && (light || focused || (chosen && !rapid)))
+            // A white outline drawn over the shaded fillet resembles a
+            // second path, especially when it crosses the part silhouette.
+            if (solid && !(analyticNominal && (circularFocus || arc)) && (light || focused || (chosen && !rapid)))
             {
                 auto borderPen = pen;
                 borderPen.setWidthF(width + (light && !chosen ? 1.2 : 1.8));
@@ -839,7 +865,14 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
             }
             p.setPen(pen);
             stroke();
-            if (focused)
+            if (focused && circularFocus)
+            {
+                p.setPen(Qt::NoPen);
+                p.setBrush(color);
+                p.drawEllipse(end, 2.7, 2.7);
+                p.setBrush(Qt::NoBrush);
+            }
+            else if (focused)
             {
                 const auto& steps = program->transitions;
                 const auto t = std::find_if(steps.cbegin(), steps.cend(), [this](const auto& step)

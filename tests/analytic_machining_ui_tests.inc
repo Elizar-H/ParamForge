@@ -389,6 +389,23 @@ void UiTests::analyticMachiningFromStep()
             const auto angle = (clockwise ? -(1. + t) : -2. + t) * std::numbers::pi / 2.;
             return path->projectPoint(zc + radius * std::cos(angle), rc + radius * std::sin(angle));
         };
+        const auto checkL70Fit = [&](QWidget* canvas)
+        {
+            if (clockwise || axioma)
+                return;
+            // Independent portions of the actual neighboring G1 frames:
+            // the radial shoulder run-in and the axial cylinder run-out.
+            const auto inner = QRectF(canvas->rect()).adjusted(5, 5, -5, -5);
+            QVERIFY(inner.contains(path->projectPoint(-33.91, 20.60)) &&
+                    inner.contains(path->projectPoint(-31.70, 18.13)));
+            // It's a local fit, but the normal 2D view must leave enough XZ
+            // context to distinguish a fillet from an isolated curved glyph.
+            if (canvas == path)
+            {
+                const double millimetre = QLineF(path->projectPoint(zc, rc), path->projectPoint(zc + 1., rc)).length();
+                QVERIFY(millimetre > .07 * canvas->width() && millimetre < .18 * canvas->width());
+            }
+        };
         const QRgb ink = pf::ui::stageColor(pf::ui::PathStage::Finish).rgb();
         const auto hasArcInk = [&](const QImage& image, QWidget* canvas, const QPointF& point)
         {
@@ -432,6 +449,7 @@ void UiTests::analyticMachiningFromStep()
             QTRY_VERIFY(actuallyActive());
             QCOMPARE(code->textCursor().blockNumber(), arcRow);
         };
+        checkL70Fit(path);
         checkStroke(path->grab().toImage(), path);
         clickCurve(path);
         QTest::mouseClick(fit, Qt::LeftButton);
@@ -478,13 +496,96 @@ void UiTests::analyticMachiningFromStep()
             QApplication::sendEvent(model, &releaseMouse);
             QVERIFY(model->viewRotation() != previousRotation);
             QTest::mouseClick(fit, Qt::LeftButton);
-            checkStroke(model->grabFramebuffer(), model);
+            const auto frame = model->grabFramebuffer();
+            checkL70Fit(model);
+            checkStroke(frame, model);
             clickCurve(model);
             QTest::mouseClick(fit, Qt::LeftButton);
             capture("3D");
             QTest::mouseClick(mode2D, Qt::LeftButton);
             QTRY_VERIFY(!path->showingModel() && model->isHidden());
             clickCurve(path);
+        }
+
+        if (!clockwise && !axioma && !output.isEmpty())
+        {
+            // Keep the exact-fit picking proof above. These extra captures
+            // show the same selected frame in its surrounding geometry and
+            // then over the whole shaft. Only normal camera controls change.
+            auto* fitWhole = w.inspection->findChild<QToolButton*>("fitTrajectory");
+            QVERIFY(fitWhole && fitWhole->isVisible());
+            const auto contextFrame = [&](QWidget* canvas, const QString& tag)
+            {
+                QTest::mouseClick(fit, Qt::LeftButton);
+                if (canvas == model)
+                    model->grabFramebuffer();
+                const auto span = [&] { return QLineF(project(0.), project(1.)).length(); };
+                const double target = .105 * std::min(canvas->width(), canvas->height());
+                const double wheelBase = canvas == model ? 1.12 : 1.15;
+                const auto anchor = project(.5);
+                for (int step = 0; step < 6; ++step)
+                {
+                    const double before = span();
+                    QVERIFY(before > 0.);
+                    if (std::abs(before - target) <= .02 * target)
+                        break;
+                    // A smooth wheel reports signed partial notches. At high
+                    // DPI the strongly tilted 3D fit can start below target.
+                    const int delta = std::clamp(qRound(120. * std::log(target / before) / std::log(wheelBase)),
+                                                 -1200, 1200);
+                    if (!delta)
+                        break;
+                    QWheelEvent wheel(anchor, canvas->mapToGlobal(anchor), QPoint(), QPoint(0, delta),
+                                      Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+                    QApplication::sendEvent(canvas, &wheel);
+                    if (std::abs(span() - before) < .02)
+                        break;
+                }
+                QVERIFY2(std::abs(span() - target) <= .035 * target,
+                         qPrintable(QString("%1 context: chord %2 px, wanted %3 px").arg(tag).arg(span()).arg(target)));
+                QVERIFY(canvas->rect().contains(project(.5).toPoint()) && actuallyActive());
+                if (canvas == model)
+                    model->grabFramebuffer();
+                capture(tag);
+            };
+            const auto overviewFrame = [&](QWidget* canvas, const QString& tag)
+            {
+                QTest::mouseClick(fitWhole, Qt::LeftButton);
+                if (canvas == model)
+                    model->grabFramebuffer();
+                // Both widely separated lands must be in frame, not only
+                // the fillet or a close projection of the two arc ends.
+                const auto frame = QRectF(canvas->rect());
+                QVERIFY(frame.contains(path->projectPoint(-69., 26.)) &&
+                        frame.contains(path->projectPoint(-1., 17.)) && actuallyActive());
+                capture(tag);
+            };
+            contextFrame(path, "2D-context");
+            overviewFrame(path, "2D-overview");
+            QTest::mouseClick(fit, Qt::LeftButton);
+
+            QTest::mouseClick(mode3D, Qt::LeftButton);
+            QTRY_VERIFY(model->isVisible() && model->isValid());
+            QTest::mouseClick(fitWhole, Qt::LeftButton);
+            const auto rotation = model->viewRotation();
+            const auto shortSide = std::min(model->width(), model->height());
+            const QPointF pivot(model->rect().center()), offset(.10 * shortSide, .05 * shortSide);
+            const auto from = pivot - offset, to = pivot + offset;
+            QMouseEvent press(QEvent::MouseButtonPress, from, model->mapToGlobal(from),
+                              Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent move(QEvent::MouseMove, to, model->mapToGlobal(to),
+                             Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+            QMouseEvent releaseMouse(QEvent::MouseButtonRelease, to, model->mapToGlobal(to),
+                                     Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+            QApplication::sendEvent(model, &press);
+            QApplication::sendEvent(model, &move);
+            QApplication::sendEvent(model, &releaseMouse);
+            const auto dot = std::clamp(std::abs(QQuaternion::dotProduct(rotation, model->viewRotation())), 0.f, 1.f);
+            QVERIFY(2. * std::acos(dot) > std::numbers::pi / 6.);
+            overviewFrame(model, "3D-overview");
+            contextFrame(model, "3D-context");
+            QTest::mouseClick(mode2D, Qt::LeftButton);
+            QTRY_VERIFY(!path->showingModel() && model->isHidden());
         }
     };
     exerciseArc(arc, true, axioma, axioma);

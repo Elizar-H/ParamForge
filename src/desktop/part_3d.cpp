@@ -215,6 +215,7 @@ struct Part3D::AnalyticOutline
     {
         compute::Point fromTangent, toTangent;
         float first, last; // fractions of one real feature, not of display facets
+        bool circular;
     };
     ProfileOutline outline;
     QVector<Segment> segments;
@@ -264,7 +265,7 @@ struct Part3D::AnalyticOutline
                 const auto from = compute::pointAt(curve, first), to = compute::pointAt(curve, last);
                 result->outline.points.append(QPointF(from.z, from.r));
                 result->outline.surfaces.append(id);
-                result->segments.append({tangent(from), tangent(to), float(first), float(last)});
+                result->segments.append({tangent(from), tangent(to), float(first), float(last), arc != nullptr});
             }
             return true;
         };
@@ -280,6 +281,34 @@ struct Part3D::AnalyticOutline
                 return {};
         if (const auto& closure = profile.axis(); closure && !append(*closure, true))
             return {};
+        // The shader darkens t=0 and t=1 as physical rims. A tangent
+        // fillet joint has no such rim. Move that endpoint to the interior
+        // of the shading range for both complete features, not individual
+        // tessellation segments. Keep hard corners and mesh positions.
+        const auto tangentArcJoin = [](const Segment& before, const Segment& after)
+        {
+            if (!before.circular && !after.circular)
+                return false;
+            const auto a = before.toTangent, b = after.fromTangent;
+            const auto scale = std::hypot(a.z, a.r) * std::hypot(b.z, b.r);
+            return scale > 0. && a.z * b.z + a.r * b.r > 0. &&
+                   std::abs(a.z * b.r - a.r * b.z) <= 1.e-8 * scale;
+        };
+        auto& features = result->segments;
+        for (qsizetype first = 0; first < features.size();)
+        {
+            auto last = first;
+            while (last + 1 < features.size() && features[last].last < 1.f)
+                ++last;
+            const auto low = first > 0 && tangentArcJoin(features[first - 1], features[first]) ? .5f : 0.f;
+            const auto high = last + 1 < features.size() && tangentArcJoin(features[last], features[last + 1]) ? .5f : 1.f;
+            for (auto i = first; i <= last; ++i)
+            {
+                features[i].first = std::lerp(low, high, features[i].first);
+                features[i].last = std::lerp(low, high, features[i].last);
+            }
+            first = last + 1;
+        }
         return result;
     }
 };
