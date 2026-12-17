@@ -20,7 +20,7 @@ class ProfileChamferList final : public QWidget
   Q_SIGNALS:
     void edgeSelected(const QString& id);
     void sizeEdited(const QString& id, Chamfer value);
-    void dimensionsRequested();
+    void collapseRequested();
 
   private:
     QTreeWidget* edges;

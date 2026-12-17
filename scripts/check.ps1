@@ -9,11 +9,12 @@ New-Item -ItemType Directory -Path $run -Force | Out-Null
 $savedQa = $env:PARAMFORGE_QA_DIR
 $savedScale = $env:QT_SCALE_FACTOR
 $savedOracle = $env:PARAMFORGE_REFERENCE_FILE
+$failed = @()
 try {
     $env:PARAMFORGE_QA_DIR = $run
     $coreReport = (Join-Path $run 'core.txt') + ',txt'
     & (Join-Path $tools.Build 'bin\ParamForge.Tests.exe') -o $coreReport -o '-,txt'
-    if ($LASTEXITCODE -ne 0) { throw ('Core checks failed: ' + $run) }
+    if ($LASTEXITCODE -ne 0) { $failed += 'core' }
     if ($Ui) {
         foreach ($scale in @('1', '1.25', '1.5', '2')) {
             $env:QT_SCALE_FACTOR = $scale
@@ -21,7 +22,7 @@ try {
             New-Item -ItemType Directory -Path $env:PARAMFORGE_QA_DIR -Force | Out-Null
             $uiReport = (Join-Path $env:PARAMFORGE_QA_DIR 'tests.txt') + ',txt'
             & (Join-Path $tools.Build 'bin\ParamForge.UiTests.exe') -o $uiReport -o '-,txt'
-            if ($LASTEXITCODE -ne 0) { throw ('UI checks failed at scale ' + $scale + ': ' + $run) }
+            if ($LASTEXITCODE -ne 0) { $failed += ('ui-' + $scale) }
         }
     }
 }
@@ -30,4 +31,5 @@ finally {
     $env:QT_SCALE_FACTOR = $savedScale
     $env:PARAMFORGE_REFERENCE_FILE = $savedOracle
 }
+if ($failed.Count) { throw ('Checks failed (' + ($failed -join ', ') + '): ' + $run) }
 Write-Output ('Checks: ' + $run)

@@ -124,6 +124,7 @@ struct Operation
     QString code, title, kind, description;
     QString additionId = {}, workplace = {};
     QString baseCode = {}; // Stable key of a generated operation, independent of route order.
+    bool operator==(const Operation&) const = default;
 };
 struct Setup
 {

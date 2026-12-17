@@ -226,7 +226,9 @@ void saveProfileParameters(const Parameters& parameters, const QString& path)
 QStringList exportProject(const Project& project, const QString& folder)
 {
     const auto canonical = generate(project.parameters);
-    if (!canonical.ok() || projectJson(*canonical.project) != projectJson(project))
+    // The compatibility JSON omits internal operation keys and manual workplaces.
+    if (!canonical.ok() || canonical.project->operations != project.operations ||
+        projectJson(*canonical.project) != projectJson(project))
         fail("Результаты устарели: выполните расчёт перед выпуском.");
     QVector<std::pair<QString, QByteArray>> outputs = {{"Маршрутная карта.docx", routeCard(project)},
                                                        {"Операционная карта.docx", technologyCard(project)}};

@@ -8,6 +8,7 @@
 #include "controls.h"
 #include "cut_preview.h"
 #include "decimal_edit.h"
+#include "dimension_panel.h"
 #include "numeric_edit.h"
 #include "part_3d.h"
 #include "profile_dimensions.h"
@@ -327,10 +328,6 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
             model->setHighlightedSurfaces({edge});
         });
         connect(chamferList, &ProfileChamferList::sizeEdited, this, &ProfileView::editChamfer);
-        connect(chamferList, &ProfileChamferList::dimensionsRequested, this, [this] {
-            showChamfers(false);
-            Q_EMIT partSectionRequested(false);
-        });
         connect(dimensions, &ProfileDimensions::draftChanged, this,
                 [this](const QString& key, const QString& text, const QString& message)
                 {
@@ -429,6 +426,25 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
     views->addWidget(section);
     views->addWidget(model);
     preview->addWidget(views, 0, 0);
+    if (chamferList)
+    {
+        expandChamfers = makePanelArrow(right, "showChamferList", tr("Показать фаски"), Qt::RightArrow);
+        expandChamfers->setFixedSize(expandChamfers->size() + QSize(2 * PanelInset, 2 * PanelInset));
+        preview->addWidget(expandChamfers, 0, 0, Qt::AlignLeft | Qt::AlignTop);
+        expandChamfers->hide();
+        connect(expandChamfers, &QToolButton::clicked, this, [this] { showChamfers(true); });
+        connect(chamferList, &ProfileChamferList::collapseRequested, this, [this] {
+            // The card preview switches between two tabs in the same panel.
+            if (dimensions->parentWidget() == this)
+            {
+                showChamfers(false);
+                Q_EMIT partSectionRequested(false);
+                return;
+            }
+            chamferList->hide();
+            expandChamfers->show();
+        });
+    }
     toolbar = new DrawingToolbar(process ? "processProfile" : "profile", section, model, right);
     connect(toolbar, &DrawingToolbar::modeChanged, views, &QStackedWidget::setCurrentIndex);
     connect(views, &QStackedWidget::currentChanged, toolbar, &DrawingToolbar::selectMode);
@@ -562,7 +578,7 @@ void ProfileView::focusSize(const QString& id, bool diameter, const QString& fie
         showChamfers(true, id);
         return;
     }
-    if (chamferList && !chamferList->isHidden())
+    if (chamferSectionActive())
     {
         showChamfers(false);
         Q_EMIT partSectionRequested(false);
@@ -618,10 +634,16 @@ void ProfileView::editChamfer(const QString& edgeId, Chamfer value)
     publish();
 }
 
+bool ProfileView::chamferSectionActive() const
+{
+    return chamferList && (!chamferList->isHidden() || !expandChamfers->isHidden());
+}
+
 void ProfileView::showChamfers(bool show, const QString& edge)
 {
-    if (!chamferList || (!show && chamferList->isHidden()))
+    if (!chamferList || (!show && !chamferSectionActive()))
         return;
+    expandChamfers->hide();
     show = show && hasChamfers();
     if (show)
         dimensions->closeEditor(false);

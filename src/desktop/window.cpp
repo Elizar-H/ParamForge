@@ -1529,7 +1529,9 @@ void Window::startGeneration()
 }
 void Window::generationFinished()
 {
-    if (!documentOpen || !rejectedStep.isEmpty())
+    // An immediate export may have already calculated this revision synchronously.
+    // A queued worker result must not replace its status or start another calculation.
+    if (!documentOpen || !rejectedStep.isEmpty() || isReady())
         return;
     if (workerRevision != revision)
     {
@@ -1741,6 +1743,14 @@ bool Window::eventFilter(QObject* object, QEvent* e)
     if (e->type() == QEvent::KeyPress && object == QApplication::focusWidget())
     {
         auto* key = static_cast<QKeyEvent*>(e);
+        // Before the first edit is committed, the disabled Save action cannot handle Ctrl+S.
+        if (key->matches(QKeySequence::Save) && !saveAction->isEnabled() && documentOpen && rejectedStep.isEmpty())
+        {
+            commitFocusedInput();
+            saveDialog();
+            key->accept();
+            return true;
+        }
         auto* spin = qobject_cast<QAbstractSpinBox*>(object);
         auto* line = spin ? spin->findChild<QLineEdit*>() : qobject_cast<QLineEdit*>(object);
         if (line && (key->key() == Qt::Key_Return || key->key() == Qt::Key_Enter))

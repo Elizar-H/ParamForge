@@ -24,6 +24,14 @@ struct AxialBounds
     double farMin(qsizetype i) const { return minimum.last() - minimum[i]; }
     double farMax(qsizetype i) const { return maximum.last() - maximum[i]; }
 };
+// A face chamfer removes the most material at the nearest possible point of the
+// opposite land. Both legs are lengths; the radial leg is not a diameter.
+double chamferLoss(const Chamfer& c, double distance)
+{
+    if (!c.present() || distance >= c.axial)
+        return 0.;
+    return c.radial * (1. - std::max(0., distance) / c.axial);
+}
 QString edgeLocation(const TurningProfile& profile, const QString& surface, bool front)
 {
     return profile.label(surface) + (front ? QStringLiteral(", правая кромка") : QStringLiteral(", левая кромка"));
@@ -181,6 +189,25 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
                                 localized((minimumLength - maximumDepth) / 10000.)));
         }
         const AxialBounds outside(outer), bore(inner);
+        constexpr double eps = 1.e-8;
+        const bool checkChamfers = errors.isEmpty();
+        if (checkChamfers)
+            for (const auto* chain : {&outer, &inner})
+                for (const auto& land : *chain)
+                {
+                    if (!land.frontChamfer.present() && !land.backChamfer.present())
+                        continue;
+                    // The closing bore has no independent length tolerance of its own.
+                    const auto length = chain == &inner && pr.derivedBoreLength(land.id)
+                        ? outside.minimum.last() - bore.maximum[closing] - bore.farMax(closing + 1)
+                        : land.length.nominal + land.length.lower;
+                    if (land.frontChamfer.axial + land.backChamfer.axial >= length - eps)
+                        report(land.id, pr.label(land.id) + ": при заданных допусках осевые катеты фасок занимают "
+                                     "всю длину участка (" + localized(length) + " мм).");
+                    if (inner.isEmpty() && std::max(land.frontChamfer.radial, land.backChamfer.radial) >=
+                                             (land.diameter.nominal + land.diameter.lower) / 2 - eps)
+                        report(land.id, pr.label(land.id) + ": при заданных допусках фаска достигает оси детали.");
+                }
         for (qsizetype i = 0; i < outer.size(); ++i)
             for (qsizetype j = 0; j < inner.size(); ++j)
             {
@@ -192,9 +219,31 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
                                                             bore.farMax(j) > outside.farMin(i + 1) + 1.e-8;
                 const auto& id = inner[j];
                 const auto& od = outer[i];
-                if (extendsPastStart && startsBeforeEnd &&
-                    id.diameter.nominal + id.diameter.upper >= od.diameter.nominal + od.diameter.lower)
+                if (!extendsPastStart || !startsBeforeEnd)
+                    continue;
+                const auto wall = ((od.diameter.nominal + od.diameter.lower) -
+                                   (id.diameter.nominal + id.diameter.upper)) / 2;
+                if (wall <= 0.)
                     report(id.id, "Отверстие пересекает наружную поверхность в пределах заданных допусков.");
+                else if (checkChamfers)
+                {
+                    // A long chamfer can extend beyond an opposite shoulder. On the far
+                    // side of the closing bore, measure the depths from the other face.
+                    const auto fromFront = j <= closing ? bore.minimum[j] : outside.minimum.last() - bore.farMax(j);
+                    const auto fromBack = j >= closing ? bore.farMin(j + 1) : outside.minimum.last() - bore.maximum[j + 1];
+                    const double front = chamferLoss(od.frontChamfer, fromFront) +
+                                         chamferLoss(id.frontChamfer, outside.minimum[i]);
+                    const double back = chamferLoss(od.backChamfer, fromBack) +
+                                        chamferLoss(id.backChamfer, outside.farMin(i + 1));
+                    const double loss = std::max(front, back);
+                    if (loss > 0. && loss >= wall - eps)
+                    {
+                        const bool first = front >= back;
+                        const auto& edge = (first ? id.frontChamfer : id.backChamfer).present() ? id : od;
+                        report(edge.id, edgeLocation(pr, edge.id, first) + ": с учётом допусков после снятия "
+                                        "фаски не остаётся стенки между отверстием и наружным контуром.");
+                    }
+                }
             }
         if (p.s("controller") != "axioma" && p.s("controller") != "sinumerik840dsl")
             report("controller", "Неизвестная система ЧПУ.");

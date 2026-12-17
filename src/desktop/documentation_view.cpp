@@ -764,7 +764,9 @@ void DocumentationView::refreshTable()
                            : row.operation + "  " + row.label);
         label->setData(EditedRole, row.edited || !row.additionId.isEmpty());
         QStringList notes;
-        if (!row.additionId.isEmpty())
+        if (!row.error.isEmpty())
+            notes << tr("Нужна сверка");
+        else if (!row.additionId.isEmpty())
             notes << tr("Добавлено");
         else if (row.edited)
             notes << tr("Изменено");
@@ -778,12 +780,14 @@ void DocumentationView::refreshTable()
                 notes << tr("Проходов — %1").arg(passes);
             help << tr("Операция %1 · переход %2").arg(row.operation).arg(row.transition.section('.', -1).toInt());
         }
+        if (!row.error.isEmpty())
+            help << row.error;
         if (!row.additionId.isEmpty())
             help << tr("Двойной щелчок — изменить. Alt + ↑ или ↓ — переместить");
-        else if (row.edited)
+        else if (row.edited && row.error.isEmpty())
             help << tr("Правка применена. Формулировка отличается от автотекста.");
         const auto subtitle = notes.join(" · ");
-        label->setData(Qt::AccessibleDescriptionRole, subtitle);
+        label->setData(Qt::AccessibleDescriptionRole, row.error.isEmpty() ? subtitle : subtitle + ". " + row.error);
         auto caption = label->text().toHtmlEscaped();
         if (row.key == "ok/setup/" + row.setupKey)
             caption = "<b>" + caption + "</b>";

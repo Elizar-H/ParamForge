@@ -162,7 +162,7 @@ void describeRoute(CardDocument& doc, const Project& project, const TurningProfi
             QStringList edges;
             for (const auto* chain : {&profile->outer, &profile->inner})
                 if (!chain->isEmpty() && (back ? chain->last().backChamfer : chain->first().frontChamfer).present())
-                    edges << (chain == &profile->outer ? "наружную фаску" : "фаску входа в отверстие");
+                    edges << (chain == &profile->outer ? "{{chamfer.outer}}" : "{{chamfer.inner}}");
             if (!edges.isEmpty())
                 source += " Снять " + edges.join(" и ") + " с рабочего торца.";
         }
@@ -196,6 +196,7 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
                                                : names.value("face.right").toString("подготовленный передний торец");
     doc.bindings.append({"setup." + setup + ".datum", program.setupId + " — база установки", datum});
     doc.bindings.append({"setup." + setup + ".file", program.setupId + " — имя УП", program.fileName});
+    doc.bindings.append({"setup." + setup + ".operation", "Номер операции с ЧПУ", program.setupId});
     const auto setupText =
         program.setup.flipped ? QString("После отрезки перевернуть и закрепить деталь в мягких кулачках. Принять за "
                                         "базу {{setup.020.datum}}. Осевой припуск {{stock.rearAllowance}} мм.")
@@ -317,7 +318,8 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
                      phase + " поверхность «" + name + "» до Ø" +
                      (t.finishing || !finishingPass ? token(nominal + ".specified") : diameter) + " мм";
             if (t.splitBore)
-                source += program.setup.flipped ? " со второго торца, до стыка с участком " + project.programs.first().setupId : " с первого торца";
+                source += program.setup.flipped ? " со второго торца, до стыка с участком {{setup.010.operation}}"
+                                                : " с первого торца";
             source += ".";
             if (t.finishing || !finishingPass)
             {
@@ -478,6 +480,9 @@ CardDocument cardDocument(const Project& project)
     doc.bindings.last().sizeId = profile ? "total" : "length";
     doc.bindings.append({"drawing.filletLimit", "Максимальный радиус галтели, мм", "R≤0,5"});
     doc.bindings.append({"inspection.operation", "Операция контроля", operationNumber(p, "030")});
+    // A changed working end must not leave the old chamfer instructions on an edited route.
+    doc.bindings.append({"chamfer.outer", "Наружная фаска на рабочем торце", "наружную фаску"});
+    doc.bindings.append({"chamfer.inner", "Входная фаска на рабочем торце", "фаску входа в отверстие"});
     add("stock.diameter", "Диаметр заготовки", p.n("stockDiameter"));
     add("stock.bore", "Диаметр отверстия заготовки", p.n("stockBore"));
     if (c.drillDepth > 0)
@@ -585,6 +590,20 @@ CardDocument cardDocument(const Project& project)
                 normalized.replace("R≤0,5 мм", "{{drawing.filletLimit}} мм");
             if (row.defaultText.contains("{{inspection.operation}}") && !normalized.contains("{{inspection.operation}}"))
                 normalized.replace("по операции 030", "по операции {{inspection.operation}}");
+            // Older MK overrides had no binding for the chamfer. Recognize only the old
+            // generated sentence after the file name; never rewrite arbitrary user text.
+            if (row.key == "mk/010" || row.key == "mk/020")
+            {
+                const auto prefix = token("setup." + row.key.mid(3) + ".file") + ". Снять ";
+                const QString suffix = " с рабочего торца.";
+                for (const QString edges : {"{{chamfer.outer}}", "{{chamfer.inner}}", "{{chamfer.outer}} и {{chamfer.inner}}"})
+                {
+                    auto literal = edges;
+                    literal.replace("{{chamfer.outer}}", values.value("chamfer.outer"));
+                    literal.replace("{{chamfer.inner}}", values.value("chamfer.inner"));
+                    normalized.replace(prefix + literal + suffix, prefix + edges + suffix);
+                }
+            }
             row.source = normalized;
             row.needsReview = protectedValues(row.source) != protectedValues(row.defaultText);
         }

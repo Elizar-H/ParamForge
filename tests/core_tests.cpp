@@ -825,6 +825,70 @@ class CoreTests final : public QObject
         }));
     }
 
+    void endChamferWallAtToleranceLimits_data()
+    {
+        QTest::addColumn<double>("diameter");
+        QTest::addColumn<bool>("valid");
+        QTest::newRow("positive-wall") << 55.75 << true;
+        QTest::newRow("contact") << 55.8 << false;
+        QTest::newRow("overlap") << 55.9 << false;
+    }
+    void endChamferWallAtToleranceLimits()
+    {
+        QFETCH(double, diameter);
+        QFETCH(bool, valid);
+        pf::Parameters p;
+        p.set("autoStockDiameter", true);
+        p.set("autoStockBore", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"od", {60., -.1, .1}, {65.}, {}, {1., 1.}}};
+        profile.inner = {{"id", {diameter, -.1, .1}, {65.}, {}, {1., 1.}}};
+        pf::proposeRoute(profile, p);
+        for (const bool flip : {false, true})
+        {
+            if (flip)
+                profile.changeFirstEnd(p);
+            p.set("turning", profile.json());
+            const auto result = pf::generate(p);
+            QCOMPARE(result.ok(), valid);
+            if (!valid)
+                QVERIFY(std::any_of(result.errors.cbegin(), result.errors.cend(), [](const auto& error) {
+                    return error.message.contains("фаск") && error.message.contains("допуск");
+                }));
+        }
+    }
+
+    void endChamferAxialTolerance()
+    {
+        for (const double c : {.899, .900, .901})
+        {
+            pf::TurningProfile bore, closingBore, shoulder;
+            bore.outer = closingBore.outer = {{"od", {80.}, {65.}}};
+            bore.inner = {{"id1", {60.}, {1.3, -.4, .4}, {}, {c, c}}, {"id2", {50.}, {63.7}}};
+            closingBore.inner = {{"id1", {50.}, {63.7, -.4, .4}}, {"id2", {60.}, {1.3}, {}, {}, {c, c}}};
+            shoulder.outer = {{"od1", {70.}, {1.3, -.4, .4}, {}, {c, c}}, {"od2", {80.}, {63.7}}};
+            for (auto profile : {bore, closingBore, shoulder})
+            {
+                pf::Parameters p;
+                p.set("autoStockDiameter", true);
+                p.set("autoStockBore", true);
+                pf::proposeRoute(profile, p);
+                for (const bool flip : {false, true})
+                {
+                    if (flip)
+                        profile.changeFirstEnd(p);
+                    p.set("turning", profile.json());
+                    const auto result = pf::generate(p);
+                    QCOMPARE(result.ok(), c < .9);
+                    if (c >= .9)
+                        QVERIFY(std::any_of(result.errors.cbegin(), result.errors.cend(), [](const auto& error) {
+                            return error.message.contains("фасок") && error.message.contains("допуск");
+                        }));
+                }
+            }
+        }
+    }
+
     void spacerRingCannotRegrip()
     {
         const auto cmake = QFINDTESTDATA("../CMakeLists.txt");
@@ -3827,6 +3891,120 @@ class CoreTests final : public QObject
             QCOMPARE(card.count(reverse ? "Стенки на расстоянии 40 и 46 мм от торца."
                                         : "Стенки на расстоянии 31 и 37 мм от торца."), 2);
         }
+    }
+    void editedSplitBoreFollowsFirstSetup()
+    {
+        pf::Parameters p;
+        p.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"od", {70.}, {72.}}};
+        profile.inner = {{"hole", {50.}, {72.}}};
+        pf::proposeRoute(profile, p);
+        for (auto& tool : profile.tools)
+            if (tool.internal)
+                tool.reach = 55.;
+        p.set("turning", profile.json());
+        const auto initial = pf::generate(p);
+        QVERIFY(initial.ok());
+        const auto original = pf::cardDocument(*initial.project);
+        const auto target = std::find_if(original.rows.cbegin(), original.rows.cend(), [](const auto& row) {
+            return row.text.contains("стыка с участком 010");
+        });
+        QVERIFY(target != original.rows.cend());
+        const QString note = " Проверить журнал 010.";
+        pf::setCardOverride(p, target->key, target->source + note);
+        const pf::CardAddition manual{"clean", "mk", {}, "Очистка", "Стол 1", {"Очистить поверхность."}};
+        p.set("cardAdditions", pf::encodeCardAdditions({manual}));
+        QTemporaryDir tmp;
+        const auto path = tmp.filePath("split.pfpart");
+        for (const auto& operation : {QStringLiteral("015"), QStringLiteral("010")})
+        {
+            pf::writePartFile(path, {p, {}});
+            p = pf::readPartFile(path).parameters;
+            const auto changed = pf::generate(p);
+            QVERIFY(changed.ok());
+            QCOMPARE(changed.project->programs.first().setupId, operation);
+            bool found = false;
+            for (const auto& row : pf::cardDocument(*changed.project).rows)
+                if (row.key == target->key)
+                {
+                    found = true;
+                    QVERIFY2(row.error.isEmpty(), qPrintable(row.error));
+                    QVERIFY(row.text.contains("стыка с участком " + operation));
+                    QVERIFY(row.text.endsWith(note));
+                }
+            QVERIFY(found);
+            QCOMPARE(pf::exportProject(*changed.project, tmp.path()).size(), 4);
+            p.set("cardAdditions", QJsonArray{});
+        }
+        // Never silently rewrite numbers in a legacy free-text edit.
+        auto oldText = target->source + note;
+        oldText.replace("{{setup.010.operation}}", "010");
+        pf::setCardOverride(p, target->key, oldText);
+        p.set("cardAdditions", pf::encodeCardAdditions({manual}));
+        const auto legacy = pf::generate(p);
+        QVERIFY(legacy.ok());
+        const auto doc = pf::cardDocument(*legacy.project);
+        QVERIFY(std::any_of(doc.rows.cbegin(), doc.rows.cend(), [&](const auto& row) {
+            return row.key == target->key && row.needsReview && row.source == oldText;
+        }));
+        QVERIFY_THROWS_EXCEPTION(std::exception, pf::exportProject(*legacy.project, tmp.path()));
+    }
+    void editedRouteRequiresReviewWhenChamferMoves()
+    {
+        pf::Parameters p;
+        p.set("autoStock", true);
+        pf::TurningProfile profile;
+        profile.outer = {{"od", {70.}, {72.}, {}, {1., 1.}}};
+        pf::proposeRoute(profile, p);
+        p.set("turning", profile.json());
+        const auto initial = pf::generate(p);
+        QVERIFY(initial.ok());
+        const auto original = pf::cardDocument(*initial.project);
+        const auto route = std::find_if(original.rows.cbegin(), original.rows.cend(),
+                                        [](const auto& row) { return row.key == "mk/010"; });
+        QVERIFY(route != original.rows.cend());
+        QVERIFY(route->text.contains("Снять наружную фаску"));
+        const QString edit = route->source + " Проверить.";
+        pf::setCardOverride(p, route->key, edit);
+        const auto check = [&](bool flipped, bool legacy) {
+            profile.changeFirstEnd(p);
+            p.set("turning", profile.json());
+            QTemporaryDir tmp;
+            const auto path = tmp.filePath("chamfer.pfpart");
+            pf::writePartFile(path, {p, {}});
+            const auto current = pf::generate(pf::readPartFile(path).parameters);
+            QVERIFY(current.ok());
+            const auto doc = pf::cardDocument(*current.project);
+            const auto row = std::find_if(doc.rows.cbegin(), doc.rows.cend(),
+                                          [&](const auto& item) { return item.key == route->key; });
+            QVERIFY(row != doc.rows.cend());
+            QCOMPARE(row->needsReview, flipped);
+            QVERIFY(row->text.endsWith(" Проверить."));
+            if (flipped)
+                QVERIFY_THROWS_EXCEPTION(std::exception, pf::exportProject(*current.project, tmp.path()));
+            else if (!legacy)
+                QCOMPARE(pf::exportProject(*current.project, tmp.path()).size(), 4);
+        };
+        check(true, false);
+        check(false, false);
+        auto legacy = edit;
+        legacy.replace("{{chamfer.outer}}", "наружную фаску");
+        pf::setCardOverride(p, route->key, legacy);
+        check(true, true);
+    }
+    void staleManualOperationIsNotExported()
+    {
+        pf::Parameters p;
+        const pf::CardAddition manual{"clean", "mk", {}, "Очистка", "Стол 1", {"Очистить поверхность."}};
+        p.set("cardAdditions", pf::encodeCardAdditions({manual}));
+        auto job = pf::generate(p);
+        QVERIFY(job.ok());
+        QCOMPARE(job.project->operations.first().workplace, QString("Стол 1"));
+        job.project->operations.first().workplace = "Стол 2";
+        QTemporaryDir tmp;
+        QVERIFY_THROWS_EXCEPTION(std::exception, pf::exportProject(*job.project, tmp.path()));
+        QVERIFY(QDir(tmp.path()).isEmpty());
     }
     void manualRouteAndInstructions()
     {

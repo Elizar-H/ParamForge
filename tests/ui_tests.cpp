@@ -75,6 +75,7 @@
 #include <QTableWidget>
 #include <QTemporaryDir>
 #include <QTextBlock>
+#include <QThreadPool>
 #include <QToolTip>
 #include <QWindow>
 #include <QVBoxLayout>
@@ -182,7 +183,17 @@ class UiTests final : public QObject
             window.part->openDimension(key);
         return window.part->dimensionPane()->nominal;
     }
-    bool showActive(pf::ui::Window& window, bool useSleeve = true)
+    // Windows cascades unpositioned windows across monitors during long runs.
+    // Choose the screen before sizing so a different DPI cannot rescale the fixture.
+    static void placeOnPrimary(QWidget& widget)
+    {
+        auto* screen = QGuiApplication::primaryScreen();
+        widget.winId();
+        widget.windowHandle()->setScreen(screen);
+        widget.move(screen->availableGeometry().topLeft() + QPoint(8, 24));
+    }
+    enum class TestLayout { Standard, Wide };
+    bool showActive(pf::ui::Window& window, bool useSleeve = true, TestLayout layout = TestLayout::Standard)
     {
         const auto screens = QGuiApplication::screens();
         const auto* primary = QGuiApplication::primaryScreen();
@@ -191,7 +202,12 @@ class UiTests final : public QObject
             return display != primary && display->geometry().center().x() > primary->geometry().center().x() &&
                    display->model().contains(QStringLiteral("Dell"), Qt::CaseInsensitive);
         });
-        const auto screen = rightDell != screens.cend() ? *rightDell : screens[std::min(1, int(screens.size()) - 1)];
+        auto* screen = rightDell != screens.cend() ? *rightDell : screens[std::min(1, int(screens.size()) - 1)];
+        // Full summaries and the splitter growth check need room beyond the compact layout.
+        if (layout == TestLayout::Wide && screen->availableGeometry().width() < 1080 + 40)
+            for (auto* alternative : screens)
+                if (alternative->availableGeometry().width() > screen->availableGeometry().width())
+                    screen = alternative;
         const auto available = screen->availableGeometry();
         window.winId();
         window.windowHandle()->setScreen(screen);
@@ -2579,8 +2595,7 @@ class UiTests final : public QObject
     void transitionPreviewTracksGeneratedProgram()
     {
         pf::ui::Window w;
-        w.resize(1080, 750);
-        QVERIFY(showActive(w));
+        QVERIFY(showActive(w, true, TestLayout::Wide));
         QVERIFY(w.openProject(QFINDTESTDATA("data/step/three-land-shaft.step")));
         w.selectMachiningSection(3);
         auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
@@ -2751,7 +2766,7 @@ class UiTests final : public QObject
             }
         p.set("turning", profile.json());
         pf::ui::Window w;
-        QVERIFY(showActive(w));
+        QVERIFY(showActive(w, true, TestLayout::Wide));
         w.setParameters(p);
         w.selectMachiningSection(2);
         QCOMPARE(w.parameters().n("stockBore"), 22.);
@@ -6382,7 +6397,7 @@ class UiTests final : public QObject
     void ncManagerSizing()
     {
         pf::ui::Window w;
-        QVERIFY(showActive(w));
+        QVERIFY(showActive(w, true, TestLayout::Wide));
         QTRY_VERIFY(w.isReady());
         w.resize(w.minimumSize());
         QTest::mouseClick(w.pageButtons[2], Qt::LeftButton);
@@ -6652,6 +6667,9 @@ class UiTests final : public QObject
         {
             return a->isVisible() && area->viewport()->rect().contains(QRect(a->mapTo(area->viewport(), QPoint()), a->size()));
         };
+        // Finish switching from stock to the machining form before expanding the group.
+        QTRY_VERIFY(w.isReady());
+        QApplication::processEvents();
         area->ensureWidgetVisible(motion);
         QTRY_VERIFY(fullyVisible(motion));
         click(motion);
@@ -6696,6 +6714,30 @@ class UiTests final : public QObject
         QCOMPARE(feed->value(), .27);
         QVERIFY(tech->findChild<QDoubleSpinBox*>("profileSpeed")->hasFocus());
     }
+    void saveShortcutWithPendingStockValue()
+    {
+        QTemporaryDir tmp;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        const auto file = tmp.filePath("stock.pfpart");
+        prepareImported(w, file);
+        w.selectMachiningSection(1);
+        auto* stock = w.findChild<QDoubleSpinBox*>("profile_stockDiameter");
+        auto* save = w.findChild<QAction*>("saveProject");
+        QVERIFY(stock && stock->isVisible() && save && !save->isEnabled());
+        const auto diameter = stock->value() + 2.;
+        stock->setFocus();
+        QTRY_VERIFY(stock->hasFocus());
+        stock->selectAll();
+        QTest::keyClicks(stock, QString::number(diameter));
+        QTest::keyClick(stock, Qt::Key_S, Qt::ControlModifier);
+        const auto saved = pf::readPartFile(file).parameters;
+        QCOMPARE(saved.n("stockDiameter"), diameter);
+        QVERIFY(!saved.b("autoStockDiameter"));
+        QVERIFY(!save->isEnabled());
+    }
+
     void saveFocusedMachiningValue_data()
     {
         QTest::addColumn<QString>("field");
@@ -7377,6 +7419,13 @@ class UiTests final : public QObject
             auto* viewport = table->viewport();
             const auto rect = [&] { return table->visualItemRect(table->item(row, column)); };
             const auto pos = [&] { return viewport->mapTo(&w, rect().center()); };
+            // The passes table itself can be below the fold of the machining form.
+            for (auto* parent = table->parentWidget(); parent; parent = parent->parentWidget())
+                if (auto* scroll = qobject_cast<QScrollArea*>(parent))
+                {
+                    const auto point = viewport->mapTo(scroll->widget(), rect().center());
+                    scroll->ensureVisible(point.x(), point.y(), rect().width() / 2 + 1, rect().height() / 2 + 1);
+                }
             QTRY_VERIFY(!rect().isEmpty() && w.childAt(pos()) == viewport);
             const auto click = [&]
             {
@@ -8782,6 +8831,7 @@ class UiTests final : public QObject
     {
         pf::ui::Part3D model;
         model.setParameters(pf::importStep(QFINDTESTDATA("data/step/three-land-shaft.step")));
+        placeOnPrimary(model);
         model.resize(640, 480);
         model.show();
         QTRY_VERIFY(model.isVisible() && model.isValid());
@@ -8798,6 +8848,38 @@ class UiTests final : public QObject
                 for (int dx = -5; dx <= 5; ++dx)
                     QVERIFY(std::abs(qGray(frame.pixel(center + QPoint(dx, dy))) - expected) <= 1);
         }
+    }
+
+    void upperQuarterSection3D()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с двумя внутренними уступами и канавкой.step")));
+        QTRY_VERIFY(w.isReady());
+        const auto profile = pf::profileOf(w.parameters());
+        QCOMPARE(profile.inner.size(), 3);
+        QCOMPARE(profile.outer.size(), 4);
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        QVERIFY(part);
+        auto* button = part->findChild<QToolButton*>("profileview3D");
+        auto* model = part->findChild<pf::ui::Part3D*>("profile3D");
+        auto* section = part->findChild<QAction*>("profilemodelSection");
+        QVERIFY(button && model && section);
+        button->click();
+        QTRY_VERIFY(model->isVisible() && model->isValid());
+        section->setChecked(true);
+        QVERIFY(!model->grabFramebuffer().isNull());
+        // Mid-length crosses the second bore and the third outer land.
+        const auto center = model->rect().center();
+        const QPoint offset(0, std::min(model->width(), model->height()) / 10);
+        QCOMPARE(model->surfaceAt(center - offset), profile.inner[1].id);
+        QCOMPARE(model->surfaceAt(center + offset), profile.outer[2].id);
+        screenshot(w, "upper-quarter-sleeve-3d");
+        section->setChecked(false);
+        QVERIFY(!model->grabFramebuffer().isNull());
+        QCOMPARE(model->surfaceAt(center - offset), profile.outer[2].id);
+        QCOMPARE(model->surfaceAt(center + offset), profile.outer[2].id);
     }
 
     void principalViews3D()
@@ -8928,6 +9010,7 @@ class UiTests final : public QObject
     {
         pf::ui::Part3D model;
         model.setParameters(pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step")));
+        placeOnPrimary(model);
         model.resize(640, 480);
         model.show();
         QTRY_VERIFY(model.isVisible() && model.isValid());
@@ -9261,15 +9344,26 @@ class UiTests final : public QObject
                 QTest::mouseRelease(canvas, Qt::LeftButton, Qt::NoModifier, pos + delta);
                 canvas->repaint();
                 const double afterRelease = unit();
+                const bool keptView = canvas->projectPoint(0, 0) == datum;
+                const auto sheet = pf::ui::dimensionSheetArea(canvas->size(), 1, canvas->fontMetrics(), 1,
+                                                              canvas->contentsMargins().top());
                 for (const auto& dimension : pf::dimensions())
-                    QVERIFY(QRectF(canvas->rect()).contains(canvas->dimensionBounds(dimension.nominal)));
+                {
+                    const auto bounds = canvas->dimensionBounds(dimension.nominal);
+                    QVERIFY(!bounds.isEmpty() && QRectF(canvas->rect()).contains(bounds));
+                    if (keptView)
+                        QVERIFY(sheet.contains(bounds));
+                }
                 canvas->resetView();
                 const double fitted = unit();
-                // The fresh fit uses a discrete bisection. A usable existing scale is
-                // kept on release, so compare projected edges within one physical pixel.
+                // An unchanged origin preserves the exact zoom. A fresh fit reserves
+                // extra margins, so compare it only when the view was repositioned.
+                if (keptView)
+                    QCOMPARE(afterRelease, oldScale);
+                const double expected = keptView ? oldScale : std::min(oldScale, fitted);
                 const auto extent = std::max(w.parameters().n("length"), w.parameters().n("flangeDiameter"));
                 QVERIFY(afterRelease <= oldScale + 1.e-9);
-                QVERIFY2(std::abs(afterRelease - std::min(oldScale, fitted)) * extent * canvas->devicePixelRatioF() < 1.,
+                QVERIFY2(std::abs(afterRelease - expected) * extent * canvas->devicePixelRatioF() < 1.,
                          qPrintable(QString("%1 %2×%3, old %4, released %5, fitted %6")
                              .arg(key).arg(size.width()).arg(size.height()).arg(oldScale,0,'g',12)
                              .arg(afterRelease,0,'g',12).arg(fitted,0,'g',12)));
@@ -9449,6 +9543,7 @@ class UiTests final : public QObject
         const auto valid = pf::generate(twoEndedSleeve());
         QVERIFY(valid.ok());
         pf::ui::InspectionView view;
+        placeOnPrimary(view);
         view.resize(1260, 780);
         view.show();
         view.setProject(*valid.project);
@@ -10236,6 +10331,7 @@ class UiTests final : public QObject
         const auto folder = QDir(root.filePath(QStringLiteral("Модели")));
         pf::ui::applyTheme("light");
         pf::ui::Part3D view;
+        placeOnPrimary(view);
         view.resize(740, 560);
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -10452,6 +10548,62 @@ class UiTests final : public QObject
                     QVERIFY(x > sheet.projectPoint(0, 0).x());
             }
         }
+    }
+
+    void chamferPanelCollapsesInPlace()
+    {
+        pf::ui::Window window;
+        QVERIFY(showActive(window));
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        QVERIFY(window.openProject(root.filePath("Модели/Приводной вал 148 с четырьмя шейками.step")));
+        QTRY_VERIFY(window.isReady());
+        auto* main = window.findChild<pf::ui::ProfileView*>("profilePart");
+        auto* menu = window.findChild<QToolButton*>("section_0_1");
+        auto* sizes = window.findChild<QToolButton*>("section_0_0");
+        QVERIFY(main && menu && sizes);
+        menu->click();
+        auto* edges = main->findChild<QTreeWidget*>("profileChamferEdges");
+        auto* hide = main->findChild<QToolButton*>("closeChamferList");
+        auto* show = main->findChild<QToolButton*>("showChamferList");
+        auto* solid = main->findChild<QToolButton*>("profileview3D");
+        auto* section = main->findChild<pf::ui::ProfileSection*>();
+        auto* model = main->findChild<pf::ui::Part3D*>("profile3D");
+        QVERIFY(edges && hide && show && solid && section && model);
+        QCOMPARE(edges->topLevelItemCount(), 2);
+        edges->setCurrentItem(edges->topLevelItem(1));
+        const auto click = [&](QToolButton* arrow) {
+            QVERIFY(arrow->isVisible());
+            const auto point = arrow->mapTo(&window, arrow->rect().center());
+            QCOMPARE(window.childAt(point), arrow);
+            QTest::mouseClick(window.windowHandle(), Qt::LeftButton, Qt::NoModifier, point);
+            QApplication::processEvents();
+        };
+        for (const bool in3D : {false, true})
+        {
+            if (in3D)
+                solid->click();
+            QApplication::processEvents();
+            QWidget* drawing = in3D ? static_cast<QWidget*>(model) : static_cast<QWidget*>(section);
+            QVERIFY(drawing->isVisible() && edges->isVisible() && !show->isVisible());
+            const int width = drawing->width();
+            click(hide);
+            QVERIFY(!edges->isVisible() && !main->dimensionPanel()->isVisible());
+            QVERIFY(menu->isChecked() && !sizes->isChecked());
+            QVERIFY(drawing->width() > width);
+            QCOMPARE(show->arrowType(), Qt::RightArrow);
+            screenshot(window, in3D ? "chamfers-hidden-3d" : "chamfers-hidden-2d");
+            click(show);
+            QVERIFY(edges->isVisible() && !show->isVisible());
+            QCOMPARE(edges->currentItem(), edges->topLevelItem(1));
+            QCOMPARE(drawing->width(), width);
+        }
+        click(hide);
+        sizes->click();
+        QVERIFY(main->dimensionPanel()->isVisible() && !show->isVisible());
+        menu->click();
+        click(hide);
+        main->focusSize(pf::profileOf(window.parameters()).outer.first().id, true);
+        QVERIFY(sizes->isChecked() && main->dimensionPanel()->isVisible() && !show->isVisible());
     }
 
     void importedChamfersInPartAndCard()
@@ -11457,6 +11609,7 @@ class UiTests final : public QObject
             for (const bool large : {false, true})
             {
                 pf::ui::DocumentationView view;
+                placeOnPrimary(view);
                 view.resize(650, 340);
                 if (large)
                     view.showMaximized();
@@ -11912,6 +12065,34 @@ class UiTests final : public QObject
         QCOMPARE(rows->item(2, 1)->text(), "Осмотреть поверхность.");
         QVERIFY(w.exportTo(tmp.filePath("После привязки")));
     }
+    void missingCardBindingIsNotShownAsApplied()
+    {
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        pf::Parameters p;
+        pf::setCardOverride(p, "ok/setup/010", "Проверить {{missing.value}}.");
+        w.setParameters(p, false);
+        QTRY_VERIFY(w.isReady());
+        w.selectDocumentationSection(1);
+        auto* rows = w.findChild<QTableWidget*>("cardRows");
+        QVERIFY(rows && rows->isVisible());
+        for (int i = 0; i < rows->rowCount(); ++i)
+        {
+            const auto* label = rows->item(i, 0);
+            if (label->data(Qt::UserRole).toString() != "ok/setup/010")
+                continue;
+            const auto error = rows->item(i, 1)->toolTip();
+            QVERIFY(!error.isEmpty());
+            QVERIFY(label->toolTip().contains(error));
+            QVERIFY(!label->toolTip().contains("Правка применена"));
+            QVERIFY(label->data(Qt::AccessibleDescriptionRole).toString().contains(error));
+            if (!output.isEmpty())
+                QVERIFY(w.grab().save(QDir(output).filePath("card-needs-review.png")));
+            return;
+        }
+        QFAIL("Expected setup row");
+    }
+
     void editedCardSurvivesReopenAndMove()
     {
         QTemporaryDir tmp;
@@ -12141,6 +12322,31 @@ class UiTests final : public QObject
         w.exportButton->click();
         QVERIFY(QDir(other + "/Комплект 3").exists());
     }
+    void immediateExportAfterDragKeepsStatus()
+    {
+        QTemporaryDir dir;
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QTRY_VERIFY(w.isReady());
+        auto* status = w.findChild<QPushButton*>("validationStatus");
+        QVERIFY(status);
+        // Releasing a dragged dimension starts a worker immediately. Export before its
+        // finished event can arrive, then drain the event queue without a timing race.
+        Q_EMIT w.part->dragStarted();
+        Q_EMIT w.part->nominalDragged("length", 110.);
+        Q_EMIT w.part->dragFinished();
+        QVERIFY(!w.isReady());
+        QVERIFY(w.exportTo(dir.path()));
+        QCOMPARE(status->text(), QString("Комплект сохранён"));
+        QVERIFY(QThreadPool::globalInstance()->waitForDone(5000));
+        QCoreApplication::sendPostedEvents();
+        QCOMPARE(status->text(), QString("Комплект сохранён"));
+        w.editValue("length", "112");
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.currentProject()->parameters.n("length"), 112.);
+        QVERIFY(status->text().isEmpty());
+    }
+
     void exportDialogAndImmediateSave()
     {
         QTemporaryDir dir;
@@ -13134,6 +13340,7 @@ class UiTests final : public QObject
         const auto result = pf::generate(pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
         QVERIFY(result.ok());
         pf::ui::InspectionView view;
+        placeOnPrimary(view);
         view.resize(1120, 600);
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -13224,12 +13431,7 @@ class UiTests final : public QObject
         // Changing the caption or using identical feed values cannot change a stage.
         step.title = "Наружный диаметр";
         pf::ui::InspectionView view;
-        // Choose the monitor before sizing the stand-alone inspector. With mixed
-        // DPIs, Windows can otherwise rescale the first 1260 px resize to 840.
-        auto* screen = QGuiApplication::primaryScreen();
-        view.winId();
-        view.windowHandle()->setScreen(screen);
-        view.move(screen->availableGeometry().topLeft() + QPoint(8, 24));
+        placeOnPrimary(view);
         view.resize(1260, 810);
         view.show();
         QVERIFY(QTest::qWaitForWindowExposed(&view));
@@ -13414,6 +13616,7 @@ class UiTests final : public QObject
         QVERIFY(result.ok());
         pf::ui::InspectionView view;
         // A narrow work area with the main navigation expanded.
+        placeOnPrimary(view);
         view.resize(807, 475);
         view.show();
         view.setProject(*result.project);
@@ -13593,6 +13796,7 @@ class UiTests final : public QObject
         QVERIFY(result.ok());
         QCOMPARE(result.project->programs.size(), 2);
         pf::ui::InspectionView view;
+        placeOnPrimary(view);
         view.resize(1260, 720);
         view.setProject(*result.project);
         view.show();
@@ -13665,6 +13869,7 @@ class UiTests final : public QObject
         const auto result = pf::generate(params);
         QVERIFY(result.ok());
         pf::ui::CutPreview preview(nullptr);
+        placeOnPrimary(preview);
         preview.resize(780, 490);
         preview.show();
         QVERIFY(QTest::qWaitForWindowExposed(&preview));
@@ -13907,6 +14112,7 @@ class UiTests final : public QObject
         const auto& program = g.project->programs.first();
         pf::ui::TrajectoryCanvas canvas;
         auto* solid = canvas.createModel();
+        placeOnPrimary(canvas);
         canvas.resize(850, 600);
         canvas.setProgram(g.project->parameters, program);
         canvas.showAll(false);
@@ -14085,6 +14291,7 @@ class UiTests final : public QObject
         const auto result = pf::generate(pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
         QVERIFY(result.ok());
         pf::ui::InspectionView view;
+        placeOnPrimary(view);
         view.resize(960, 600);
         view.setProject(*result.project);
         view.show();
@@ -15131,6 +15338,7 @@ class UiTests final : public QObject
         toolbar.setDimensionOptions(false);
         sheet.setSurfaceTable(true);
         sheet.showProfile(profile);
+        placeOnPrimary(host);
         host.resize(900, 600);
         sheet.resize(host.size());
         host.show();

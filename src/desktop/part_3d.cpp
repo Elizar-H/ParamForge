@@ -492,8 +492,8 @@ void Part3D::rebuild()
     const int count = section ? 96 : 128;
     QVector<Vertex> vertices;
     vertices.reserve(6 * count * profile.size());
-    // Open the quadrant facing the tool in the NC inspection view.
-    const double start = section ? std::numbers::pi * (machiningTravel ? .5 : 1.) : 0;
+    // Leave the upper front quadrant open in the initial XZ view.
+    const double start = section ? std::numbers::pi / 2 : 0;
     const double span = section ? std::numbers::pi * 1.5 : std::numbers::pi * 2;
     QVector<QPointF> ring(count + 1);
     for (int step = 0; step <= count; ++step)

@@ -112,9 +112,9 @@ ProfileChamferList::ProfileChamferList(QWidget* parent) : QWidget(parent)
     auto* title = new QLabel(tr("Фаски, мм"), this);
     title->setObjectName("dimensionListTitle");
     header->addWidget(title, 1);
-    auto* back = makePanelArrow(this, "closeChamferList", tr("Вернуться к размерам"));
+    auto* back = makePanelArrow(this, "closeChamferList", tr("Скрыть список фасок"));
     header->addWidget(back);
-    connect(back, &QToolButton::clicked, this, &ProfileChamferList::dimensionsRequested);
+    connect(back, &QToolButton::clicked, this, &ProfileChamferList::collapseRequested);
     layout->addLayout(header);
     edges = new QTreeWidget(this);
     edges->setObjectName("profileChamferEdges");

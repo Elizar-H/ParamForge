@@ -92,6 +92,8 @@ class ProfileView final : public QWidget
     QStackedWidget *panels = nullptr, *views = nullptr;
     ProfileDimensions* dimensions = nullptr;
     ProfileChamferList* chamferList = nullptr;
+    QToolButton* expandChamfers = nullptr;
+    bool chamferSectionActive() const;
     ProfileLengthEditor* lengthEditor = nullptr;
     QToolButton* endChoices[2]{};
     QPushButton *datumNote = nullptr, *drillLink = nullptr, *drillSettings = nullptr;
