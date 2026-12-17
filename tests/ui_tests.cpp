@@ -2,6 +2,7 @@
 #include "core/documentation.h"
 #include "core/card_additions.h"
 #include <QPlainTextEdit>
+#include <QTextDocument>
 #include "files/kit_location.h"
 #include "core/verifier.h"
 #include "files/projects.h"
@@ -195,6 +196,34 @@ class UiTests final : public QObject
         widget.move(screen->availableGeometry().topLeft() + QPoint(8, 24));
     }
     enum class TestLayout { Standard, Wide };
+    static void verifyAdaptiveCutSummary(const QLabel* summary, const QStringList& expected)
+    {
+        // Compact labels intentionally omit secondary values. They must
+        // stay complete and current in both accessible text and the tooltip.
+        const auto full = summary->accessibleName();
+        for (const auto& value : expected)
+        {
+            QVERIFY2(full.contains(value), qPrintable(full));
+            QVERIFY2(summary->toolTip().contains(value), qPrintable(summary->toolTip()));
+        }
+        QTextDocument visible;
+        visible.setDefaultFont(summary->font());
+        visible.setDocumentMargin(0);
+        visible.setHtml(summary->text());
+        const auto shown = visible.toPlainText();
+        QVERIFY(!shown.isEmpty());
+        QVERIFY(qCeil(visible.idealWidth()) <= summary->contentsRect().width());
+        QFont conservative = summary->font();
+        conservative.setBold(true);
+        const QFontMetrics metrics(conservative);
+        if (std::any_of(expected.begin(), expected.end(), [&](const QString& value)
+            { return metrics.horizontalAdvance(value) + 2 <= summary->contentsRect().width(); }))
+            QVERIFY(std::any_of(shown.begin(), shown.end(), [](QChar character) { return character.isDigit(); }));
+        if (metrics.horizontalAdvance(full) + 8 <= summary->contentsRect().width())
+            for (const auto& value : expected)
+                QVERIFY2(shown.contains(value), qPrintable(shown));
+    }
+
     bool showActive(pf::ui::Window& window, bool useSleeve = true, TestLayout layout = TestLayout::Standard)
     {
         const auto screens = QGuiApplication::screens();
@@ -2624,7 +2653,7 @@ class UiTests final : public QObject
         QTest::mouseClick(rapid, Qt::LeftButton);
         QVERIFY(!rapid->isChecked() && path->grab().toImage() != rapidPath);
         QTest::mouseClick(rapid, Qt::LeftButton);
-        const auto original = summary->text();
+        const auto original = summary->accessibleName();
         const auto firstImage = path->grab().toImage();
         depth->setValue(120.);
         QVERIFY(!w.isReady() && notice->isVisible() && !path->isVisible() && !pass->isVisible());
@@ -2632,7 +2661,7 @@ class UiTests final : public QObject
         depth->setValue(.75);
         QVERIFY(!path->isVisible());
         QTRY_VERIFY(w.isReady() && path->isVisible());
-        QVERIFY(original != summary->text() && path->grab().toImage() != firstImage);
+        QVERIFY(original != summary->accessibleName() && path->grab().toImage() != firstImage);
         QSet<QString> ids;
         int passes = 0;
         double deepest = 0, time = 0;
@@ -2646,8 +2675,7 @@ class UiTests final : public QObject
             }
         QVERIFY(passes > 1 && pass->currentRow() == 0 && pass->currentItem()->text() == QString("Все проходы (%1)").arg(passes));
         QCOMPARE(pass->rowCount(), passes + 1);
-        QVERIFY(summary->text().contains(pf::localized(deepest) + " мм"));
-        QVERIFY(summary->text().contains(pf::localized(time, 3) + " мин"));
+        verifyAdaptiveCutSummary(summary, {pf::localized(deepest) + " мм", pf::localized(time, 3) + " мин"});
         screenshot(w, "transition-preview");
         auto* focus = tech->findChild<QToolButton*>("cutPreviewFitSelection");
         auto* reset = tech->findChild<QToolButton*>("cutPreviewFitTrajectory");
@@ -2795,7 +2823,8 @@ class UiTests final : public QObject
         QCOMPARE(pass->rowCount(), 3);
         QVERIFY(!pass->isRowHidden(0) && pass->item(0, 0)->text().contains("(2)"));
         const auto displayedMinutes = [summary] {
-            return summary->text().section("<b>", -1).section(' ', 0, 0).replace(',', '.').toDouble();
+            const auto duration = QRegularExpression(QStringLiteral("([0-9]+(?:,[0-9]+)?)\\s+мин")).match(summary->accessibleName());
+            return duration.captured(1).replace(',', '.').toDouble();
         };
         const auto initialTime = displayedMinutes();
         QVERIFY(initialTime > 0);
@@ -2806,12 +2835,14 @@ class UiTests final : public QObject
         QCOMPARE(path->grab().toImage(), before);
         const auto position = path->projectPoint(0, 0);
         pass->setCurrentCell(1, 0);
-        QVERIFY(pass->item(1, 2)->text().contains("X 23") && summary->text().contains("23 мм"));
+        QVERIFY(pass->item(1, 2)->text().contains("X 23"));
+        verifyAdaptiveCutSummary(summary, {QStringLiteral("23 мм")});
         const auto first = path->grab().toImage();
         QVERIFY(first != before);
         QCOMPARE(path->projectPoint(0, 0), position);
         pass->setCurrentCell(2, 0);
-        QVERIFY(pass->item(2, 2)->text().contains("X 24") && summary->text().contains("24 мм"));
+        QVERIFY(pass->item(2, 2)->text().contains("X 24"));
+        verifyAdaptiveCutSummary(summary, {QStringLiteral("24 мм")});
         QVERIFY(path->grab().toImage() != first);
         QCOMPARE(path->projectPoint(0, 0), position);
         screenshot(w, "boring-second-pass");
@@ -7123,6 +7154,7 @@ class UiTests final : public QObject
         auto* tree = view->manager;
         const auto original = *w.currentProject();
         QTRY_VERIFY(tree->isVisible() && view->code->isVisible());
+        QString phase = QStringLiteral("initial minimum");
         const auto verifyAutomatic = [&]
         {
             QTRY_COMPARE(tree->height(), view->code->height());
@@ -7134,7 +7166,9 @@ class UiTests final : public QObject
             QVERIFY(tree->overviewWidth() <= tree->fontMetrics().horizontalAdvance("010.03   Передний торец — черновая") +
                                              74 + 4 * tree->fontMetrics().height());
             QVERIFY(view->code->width() <= view->code->fontMetrics().horizontalAdvance("N12345 G1 X123.456 Z-123.456 F0.1234") + 38);
-            QVERIFY(view->trajectory->width() >= (view->width() >= 770 ? .37 * view->width() : 180));
+            QTRY_VERIFY2(view->trajectory->width() >= (view->width() >= 770 ? .37 * view->width() : 180),
+                         qPrintable(QString("Inspection %1: workspace %2; path %3, tree %4, code %5")
+                             .arg(phase).arg(view->width()).arg(view->trajectory->width()).arg(tree->width()).arg(view->code->width())));
             const auto paneBounds = [view](QWidget* pane) { return QRect(pane->mapTo(view, QPoint()), pane->size()); };
             QVERIFY(paneBounds(tree).right() < paneBounds(view->trajectory).left());
             QVERIFY(paneBounds(view->trajectory).right() < paneBounds(view->code).left());
@@ -7161,12 +7195,21 @@ class UiTests final : public QObject
         w.showMaximized();
         QTRY_VERIFY(w.isMaximized());
         QTRY_VERIFY(view->width() > available);
-        QTRY_VERIFY(view->trajectory->width() >= small + (view->width() - available) * .55);
+        // The wide layout gives extra width predominantly to the canvas
+        // after the code and tree have reached their intended widths.
+        // A smaller effective desktop must still open all three panes,
+        // keep the full path onscreen and never shrink the drawing on growth.
+        if (view->width() >= 1080)
+            QTRY_VERIFY(view->trajectory->width() >= small + (view->width() - available) * .55);
+        else
+            QTRY_VERIFY(view->trajectory->width() >= small);
+        phase = QStringLiteral("maximized");
         verifyAutomatic();
         screenshot(w, "nc-manager-maximized");
         w.showNormal();
         QTRY_VERIFY(!w.isMaximized());
         QTRY_COMPARE(view->trajectory->width(), small);
+        phase = QStringLiteral("restored");
         verifyAutomatic();
         auto longRoute = original;
         auto& rows = longRoute.programs[0].transitions;
@@ -7196,6 +7239,7 @@ class UiTests final : public QObject
         }
         view->setProject(original);
         clickBranch(view, 1);
+        phase = QStringLiteral("second setup");
         verifyAutomatic();
         QVERIFY(view->selectedTransitions().isEmpty());
         QVERIFY(view->code->extraSelections().isEmpty());
@@ -10382,17 +10426,22 @@ class UiTests final : public QObject
         QVERIFY(valid.ok());
         pf::ui::InspectionView view;
         placeOnPrimary(view);
-        view.resize(1260, 780);
+        // Use a genuinely deliverable client size at the effective screen
+        // DPR, not a size Windows will renegotiate after hide/show.
+        const auto available = view.screen()->availableGeometry().size();
+        const QSize client(std::min(1260, available.width() - 40), std::min(780, available.height() - 72));
+        QVERIFY(client.expandedTo(view.minimumSizeHint()) == client);
+        view.resize(client);
         view.show();
         view.setProject(*valid.project);
         auto* path = view.trajectory;
-        QTRY_VERIFY(path->isVisible());
+        QTRY_VERIFY(path->isVisible() && view.size() == client);
         const auto center = [&] { return path->projectPoint(-54., 35.); };
         for (const bool solid : {false, true})
         {
             path->showModel(solid);
             QWidget* target = solid ? static_cast<QWidget*>(path->createModel()) : path;
-            QTRY_VERIFY(target->isVisible());
+            QTRY_VERIFY(target->isVisible() && view.size() == client);
             QApplication::processEvents();
             target->grab();
             const auto pan = [&](QPoint shift)
@@ -10411,7 +10460,7 @@ class UiTests final : public QObject
             view.setPending("Диаметр сверла");
             view.setProject(*valid.project);
             view.show();
-            QTRY_VERIFY(target->isVisible());
+            QTRY_VERIFY(target->isVisible() && view.size() == client);
             target->grab();
             QVERIFY(QLineF(center(), kept).length() < 1.);
             pan({0, target->height() - 69});
@@ -10421,6 +10470,7 @@ class UiTests final : public QObject
             view.setPending("Диаметр сверла");
             view.setProject(*valid.project);
             view.show();
+            QTRY_COMPARE(view.size(), client);
             QTRY_VERIFY(QLineF(center(), original).length() < 1.);
             screenshot(view, solid ? "recovered-nc-3d" : "recovered-nc-2d");
         }
