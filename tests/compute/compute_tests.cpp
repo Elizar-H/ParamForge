@@ -1,6 +1,7 @@
 #include "compute/axial_profile.h"
 #include "compute/axial_stock.h"
 #include "compute/errors.h"
+#include "compute/bore_pass_math.h"
 #include "compute/generation.h"
 #include "compute/legacy_geometry_validation.h"
 #include "compute/legacy_prepare.h"
@@ -15,6 +16,7 @@
 #include "compute/profile_shape_readiness.h"
 #include "compute/profile_dimensions.h"
 #include "compute/profile_route.h"
+#include "compute/profile_route_defaults.h"
 #include "compute/profile_setup.h"
 #include "compute/profile_preparation.h"
 #include "compute/profile_prepare.h"
@@ -370,6 +372,8 @@ void stockAgainstUnitCells()
 #include "legacy_geometry_validation_tests.inc"
 #include "profile_dimensions_tests.inc"
 #include "profile_route_tests.inc"
+#include "profile_route_defaults_tests.inc"
+#include "bore_pass_math_tests.inc"
 #include "profile_cut_check_tests.inc"
 #include "profile_prepared_e2e_tests.inc"
 #include "profile_fixture_release_tests.inc"
@@ -413,6 +417,8 @@ int main()
     run("legacy sleeve numerical geometry", legacyGeometryValidation);
     run("profile shape checks and ordered editor diagnostics", profileShapeReadiness);
     run("profile setup access and stable cut order", profileRoute);
+    run("default route, first-end reversal, and initial drill", profileRouteDefaults);
+    run("shared bore-end and virtual tip reach", borePassMath);
     run("profile dimensions, standard tolerances and axial closure", profileDimensions);
     run("profile tool demands, setup checks and bore splits", profileCutChecks);
     run("prepared genuine STEP profiles end to end", profilePreparedEndToEnd);

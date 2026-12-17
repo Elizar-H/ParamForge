@@ -193,6 +193,13 @@ ProfileBoreSplits visitProfileRouteIssues(const ProfilePlanModel& model, const P
             issue(Reason::NoAccessibleSetup);
             continue;
         }
+        // Face rows are not reassigned as cylinders are. An unknown setup ID
+        // must never silently disappear from a successfully compiled route.
+        if (step.setup != "010" && step.setup != "020")
+        {
+            issue(Reason::FacingOrSetupOrder);
+            continue;
+        }
         if (step.setup != lastSetup)
         {
             if ((lastSetup.empty() && step.setup != "010") || lastSetup == "020" ||

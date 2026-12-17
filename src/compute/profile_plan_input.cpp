@@ -1,4 +1,5 @@
 #include "profile_plan_input.h"
+#include "bore_pass_math.h"
 #include "numerics.h"
 #include "profile_route.h"
 #include <algorithm>
@@ -31,6 +32,12 @@ double profileSpindleRpm(double diameter, double speed, int fixedRpm, double lim
         return fixedRpm;
     }
     return std::clamp(std::floor(1000 * speed / (std::numbers::pi * diameter)), 1., limit);
+}
+
+double cuttingSpeedForExistingDrillRpm(double diameter, int rpm)
+{
+    // Round up to 0.001 m/min when a project moves from fixed RPM to auto.
+    return std::ceil(std::numbers::pi * diameter * rpm) / 1000.;
 }
 
 int ProfilePlanTool::plungeColumns(double width) const
@@ -93,36 +100,12 @@ bool ProfilePlanModel::continuesToPartingPlane(const ProfilePlanCut& cut) const
 ProfileBorePassEnd ProfilePlanModel::borePassEnd(std::string_view surface, bool flipped, double noseRadius,
                                                 double trimAllowance) const
 {
-    const auto [begin, end] = span(surface);
-    ProfileBorePassEnd result{flipped ? roundTo(total(true) - begin) : end};
     const auto& inner = geometry.inner;
-    const auto count = static_cast<std::ptrdiff_t>(inner.size());
-    for (std::ptrdiff_t i = 0; i < count; ++i)
-        if (inner[i].id == surface)
-        {
-            const int direction = flipped ? -1 : 1;
-            const auto next = i + direction;
-            if (next < 0 || next >= count)
-            {
-                if (!flipped)
-                    result.depth = roundTo(result.depth + trimAllowance);
-            }
-            else if (inner[next].diameter.aim() > inner[i].diameter.aim())
-            {
-                result.runout = std::ceil(noseRadius * 1000 - 1.e-8) / 1000;
-                auto lastOpen = next;
-                for (auto j = next + direction; j >= 0 && j < count; j += direction)
-                {
-                    if (inner[j].diameter.aim() < inner[i].diameter.aim())
-                        break;
-                    lastOpen = j;
-                }
-                const auto [openBegin, openEnd] = span(inner[lastOpen].id);
-                result.availableRunout = flipped ? roundTo(begin - openBegin) : roundTo(openEnd - end);
-                result.depth = roundTo(result.depth + result.runout);
-            }
-            break;
-        }
-    return result;
+    const auto pass = detail::borePassEndAt(inner.size(), flipped, noseRadius, trimAllowance,
+        [&](std::size_t i) { return inner[i].id == surface; },
+        [&] { return span(surface); }, [&] { return total(true); },
+        [&](std::size_t i) { return inner[i].diameter.aim(); },
+        [&](std::size_t i) { return span(inner[i].id); });
+    return {pass.depth, pass.runout, pass.availableRunout};
 }
 } // namespace pf::compute

@@ -164,6 +164,27 @@ void rawProfilePreparation()
         check(blocked(wrongController) && hasReason(wrongController, Reason::UnknownController),
               "raw profile cannot default to another controller");
 
+        invalid = raw;
+        invalid.rpmMax = 1200.5;
+        const auto fractionalRpm = c::generateProfile(invalid, heading);
+        check(blocked(fractionalRpm) && hasReason(fractionalRpm, Reason::FractionalRpmLimit),
+              "independent raw readiness refuses fractional maximum RPM before planning");
+        invalid = raw;
+        for (auto& cut : invalid.model.cuts)
+            if (cut.surface == "back")
+                cut.setup = "015";
+        const auto unknownSetup = c::generateProfile(invalid, heading);
+        check(blocked(unknownSetup) && hasReason(unknownSetup, Reason::FacingOrSetupOrder),
+              "unrecognized setup on the back face is rejected rather than omitted from the programs");
+        invalid = raw;
+        invalid.model.geometry.outer.resize(257);
+        const auto oversized = c::generateProfile(invalid, heading);
+        const auto* dimensional = !oversized.preparation.issues.empty() ?
+            std::get_if<c::ProfilePreparationFault>(&oversized.preparation.issues.front()) : nullptr;
+        check(!oversized.preparation.normalized && !oversized.generation.release && dimensional &&
+              dimensional->detail == "Повреждён список профиля outer",
+              "raw typed inputs use the same bounded physical chain size as the Qt decoder");
+
         if (which == 0)
         {
             const auto closing = c::closingBoreIndex(raw.model.geometry);

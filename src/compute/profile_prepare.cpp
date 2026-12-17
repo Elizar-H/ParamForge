@@ -37,6 +37,15 @@ ProfilePreparation prepareProfile(const RawProfileTurning& raw, const ProfilePre
     };
     try
     {
+        constexpr std::size_t maxRows = 256; // Same bound as an archived raw profile.
+        const auto count = [](std::size_t value, std::string_view chain) {
+            if (value > maxRows)
+                throw std::invalid_argument("Повреждён список профиля " + std::string(chain));
+        };
+        count(raw.model.geometry.outer.size(), "outer");
+        count(raw.model.geometry.inner.size(), "inner");
+        count(raw.model.tools.size(), "tools");
+        count(raw.model.cuts.size(), "cuts");
         auto model = raw.model;
         resolveProfileDimensions(model.geometry, [&](ProfileLandChain chain, std::size_t index, ProfileSizeSlot slot) {
             const auto& grades = chain == ProfileLandChain::Outer ? raw.outerGrades : raw.innerGrades;

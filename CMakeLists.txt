@@ -40,11 +40,12 @@ set(BUILD_TESTS OFF CACHE BOOL "" FORCE)
 FetchContent_Declare(miniz URL https://github.com/richgel999/miniz/archive/refs/tags/3.1.2.tar.gz URL_HASH SHA256=98468f8924934b723276680f85238b6c78bf1f8b49b4459cc9b7214a20e2e9fb DOWNLOAD_EXTRACT_TIMESTAMP TRUE)
 FetchContent_MakeAvailable(json miniz)
 include(src/files/step.cmake)
+# Legacy build target name: only the Qt and compatibility facade, not the numerical kernel.
 add_library(ParamForge.Core STATIC
     src/core/documentation.h src/core/documentation.cpp
     src/core/card_additions.h src/core/card_additions.cpp
     src/core/model.h src/core/geometry.h src/core/turning_profile.h src/core/turning_profile.cpp
-    src/core/profile_planning.cpp src/core/profile_validation.cpp src/core/plan_builder.h
+    src/core/profile_planning.cpp src/core/profile_validation.cpp
     src/core/native_plan_adapter.h src/core/native_plan_adapter.cpp
     src/core/profile_plan_adapter.h src/core/profile_plan_adapter.cpp
     src/core/sleeve_input_adapter.h src/core/legacy_numeric_adapter.h

@@ -8,6 +8,7 @@ namespace pf::compute
 {
 int groovePlungeColumns(double width, double grooveWidth, double noseRadius);
 double profileSpindleRpm(double diameter, double speed, int fixedRpm, double limit);
+double cuttingSpeedForExistingDrillRpm(double diameter, int rpm);
 
 struct ProfilePlanTool
 {

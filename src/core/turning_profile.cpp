@@ -1,4 +1,7 @@
 #include "turning_profile.h"
+#include "compute/bore_pass_math.h"
+#include "compute/profile_route_math.h"
+#include "compute/profile_route_defaults.h"
 #include "card_additions.h"
 #include "profile_plan_adapter.h"
 #include "tolerances.h"
@@ -13,7 +16,6 @@
 #include <iterator>
 #include <tuple>
 #include <cmath>
-#include <numbers>
 #include <stdexcept>
 #include <unordered_map>
 #include <utility>
@@ -108,13 +110,7 @@ compute::ProfileGeometry sizeGeometry(const TurningProfile& profile, bool needsI
 } // namespace
 double SurfaceCut::spindleRpm(double diameter, double limit) const
 {
-    if (fixedRpm)
-    {
-        if (fixedRpm < 1 || fixedRpm > limit)
-            invalid("Заданные обороты выходят за допустимые пределы.");
-        return fixedRpm;
-    }
-    return std::clamp(std::floor(1000 * speed / (std::numbers::pi * diameter)), 1., limit);
+    return compute::profileSpindleRpm(diameter, speed, fixedRpm, limit);
 }
 SurfaceCut TurningProfile::AxialDrilling::asCut() const
 {
@@ -132,25 +128,14 @@ void TurningProfile::setDrillRpm(int rpm)
         // Existing projects only stored RPM. Round up to 0.001 m/min so
         // flooring the calculated RPM preserves the previous whole number.
         if (const auto* bit = tool(drilling.tool); bit && bit->drill)
-            drilling.speed = std::ceil(std::numbers::pi * bit->drill->diameter * drilling.rpm) / 1000.;
+            drilling.speed = compute::cuttingSpeedForExistingDrillRpm(bit->drill->diameter, drilling.rpm);
     }
     drilling.rpm = rpm;
 }
 
 int ProfileTool::plungeColumns(double width) const
 {
-    if (grooveWidth <= 0)
-        return 1;
-    // At the specified bottom diameter only the flat between the two nose radii cuts.
-    const double flat = grooveWidth - 2 * noseRadius;
-    if (flat <= 1.e-8)
-        return 0;
-    const int travel = int(std::lround(1000 * (width - grooveWidth)));
-    if (travel <= 0)
-        return 1;
-    // Z is posted to 0.001 mm. Round the maximum pitch down so adjacent flats still meet after posting.
-    const int pitch = int(std::floor(1000 * std::min(flat, .8 * grooveWidth) + 1.e-8));
-    return pitch > 0 ? 1 + (travel + pitch - 1) / pitch : 0;
+    return compute::groovePlungeColumns(width, grooveWidth, noseRadius);
 }
 bool hasProfile(const Parameters& p)
 {
@@ -185,11 +170,9 @@ const ProfileTool* TurningProfile::tool(const QString& id) const
 }
 bool TurningProfile::externalGroove(const QString& surface) const
 {
-    for (qsizetype i = 1; i + 1 < outer.size(); ++i)
-        if (outer[i].id == surface)
-            return outer[i].diameter.aim() <
-                   std::min(outer[i - 1].diameter.aim(), outer[i + 1].diameter.aim()) - .00001;
-    return false;
+    return compute::detail::externalGrooveAt(static_cast<std::size_t>(outer.size()),
+        [&](std::size_t i) { return outer.at(static_cast<qsizetype>(i)).id == surface; },
+        [&](std::size_t i) { return outer.at(static_cast<qsizetype>(i)).diameter.aim(); });
 }
 QString TurningProfile::datumCaption(bool back) const
 {
@@ -261,36 +244,13 @@ std::pair<double, double> TurningProfile::span(const QString& id) const
 TurningProfile::BorePassEnd TurningProfile::borePassEnd(const QString& surface, bool flipped, double noseRadius,
                                                         double trimAllowance) const
 {
-    const auto [begin, end] = span(surface);
-    BorePassEnd result{flipped ? roundTo(total(true) - begin) : end};
-    for (qsizetype i = 0; i < inner.size(); ++i)
-        if (inner[i].id == surface)
-        {
-            const int direction = flipped ? -1 : 1;
-            const auto next = i + direction;
-            if (next < 0 || next >= inner.size())
-            {
-                if (!flipped)
-                    result.depth = roundTo(result.depth + trimAllowance);
-            }
-            else if (inner[next].diameter.aim() > inner[i].diameter.aim())
-            {
-                // A virtual sharp tip must pass the step by R for its cylindrical tangent to reach it.
-                result.runout = std::ceil(noseRadius * 1000 - 1.e-8) / 1000;
-                auto lastOpen = next;
-                for (auto j = next + direction; j >= 0 && j < inner.size(); j += direction)
-                {
-                    if (inner[j].diameter.aim() < inner[i].diameter.aim())
-                        break;
-                    lastOpen = j;
-                }
-                const auto [openBegin, openEnd] = span(inner[lastOpen].id);
-                result.availableRunout = flipped ? roundTo(begin - openBegin) : roundTo(openEnd - end);
-                result.depth = roundTo(result.depth + result.runout);
-            }
-            break;
-        }
-    return result;
+    const auto entry = [&](std::size_t i) -> const Land& { return inner.at(static_cast<qsizetype>(i)); };
+    const auto pass = compute::detail::borePassEndAt(static_cast<std::size_t>(inner.size()), flipped, noseRadius,
+        trimAllowance, [&](std::size_t i) { return entry(i).id == surface; },
+        [&] { return span(surface); }, [&] { return total(true); },
+        [&](std::size_t i) { return entry(i).diameter.aim(); },
+        [&](std::size_t i) { return span(entry(i).id); });
+    return {pass.depth, pass.runout, pass.availableRunout};
 }
 void TurningProfile::resolveSizes()
 {
@@ -508,27 +468,12 @@ TurningProfile TurningProfile::fromJson(const QJsonObject& o)
 }
 bool canApproach(const TurningProfile& p, const QString& id, const QString& setup)
 {
-    if (setup != "010" && setup != "020")
-        return false;
-    if (id == "front" || p.externalGroove(id))
-        return setup == "010";
-    if (id == "back")
-        return setup == "020";
-    for (const auto* chain : {&p.outer, &p.inner})
-        for (qsizetype i = 0; i < chain->size(); ++i)
-        {
-            const auto& l = chain->at(i);
-            if (l.id != id)
-                continue;
-            const auto obstructs = [&](const Land& other)
-            {
-                return chain == &p.outer ? other.diameter.aim() > l.diameter.aim() + .00001
-                                         : other.diameter.aim() < l.diameter.aim() - .00001;
-            };
-            return setup == "010" ? std::none_of(chain->begin(), chain->begin() + i, obstructs)
-                                  : std::none_of(chain->begin() + i + 1, chain->end(), obstructs);
-        }
-    return false;
+    const auto chain = [&](bool inside) -> const auto& { return inside ? p.inner : p.outer; };
+    return compute::detail::canApproachAt(setup == "010", setup == "020", id == "front", id == "back",
+        [&] { return p.externalGroove(id); },
+        [&](bool inside) { return static_cast<std::size_t>(chain(inside).size()); },
+        [&](bool inside, std::size_t i) { return chain(inside).at(static_cast<qsizetype>(i)).id == id; },
+        [&](bool inside, std::size_t i) { return chain(inside).at(static_cast<qsizetype>(i)).diameter.aim(); });
 }
 QString accessibleSetup(const TurningProfile& p, const QString& id)
 {
@@ -540,24 +485,52 @@ QString accessibleSetup(const TurningProfile& p, const QString& id)
 }
 bool TurningProfile::continuesToPartingPlane(const SurfaceCut& cut) const
 {
-    if (cut.setup != "010" || outer.isEmpty())
-        return false;
-    if (outer.last().id == cut.surface)
-        return true;
-    for (qsizetype i = 0; i + 1 < outer.size(); ++i)
-        if (outer[i].id == cut.surface)
-        {
-            // The whole remaining blank must fit inside this diameter; otherwise extending would gouge another land.
-            if (!canApproach(*this, cut.surface, "020"))
-                return false;
-            return std::any_of(cuts.cbegin(), cuts.cend(), [&](const SurfaceCut& next)
-                               { return next.surface == outer[i + 1].id && next.setup == "020"; });
-        }
-    return false;
+    return compute::detail::continuesToPartingAt(cut.setup == "010", static_cast<std::size_t>(outer.size()),
+        [&](std::size_t i) { return outer.at(static_cast<qsizetype>(i)).id == cut.surface; },
+        [&] { return canApproach(*this, cut.surface, "020"); },
+        [&](std::size_t i) {
+            return std::ranges::any_of(cuts, [&](const SurfaceCut& next) {
+                return next.surface == outer.at(static_cast<qsizetype>(i)).id && next.setup == "020";
+            });
+        });
 }
+static compute::ProfileRouteDefaults routeDefaults(const Parameters& p)
+{
+    return {p.n("trimAllowance"), p.n("depthOutside"), p.n("depthInside"),
+            p.n("feedRough"), p.n("feedFinish"), p.n("cuttingSpeed")};
+}
+
+static SurfaceCut desktopProfileCut(const compute::ProfilePlanCut& c)
+{
+    return {QString::fromStdString(c.surface), QString::fromStdString(c.setup), QString::fromStdString(c.tool),
+            c.finishPass, c.depth, c.feed, c.finishFeed, c.speed, QString::fromStdString(c.finishTool), c.fixedRpm};
+}
+
+static ProfileTool desktopProfileTool(const compute::ProfilePlanTool& t)
+{
+    std::optional<ProfileTool::DrillPoint> drill;
+    if (t.drill)
+        drill = ProfileTool::DrillPoint{t.drill->diameter, t.drill->angle};
+    return {QString::fromStdString(t.id), QString::fromStdString(t.name), t.internal, t.number, t.corrector,
+            t.minBore, t.reach, t.noseRadius, t.grooveWidth, drill};
+}
+
 void proposeRoute(TurningProfile& pr, const Parameters& p)
 {
-    // Start with one tool per type. A separate finishing tool can be assigned per surface.
+    const auto validId = [](const Land& land) { return QString::fromStdString(land.id.toStdString()) == land.id; };
+    if (std::ranges::all_of(pr.outer, validId) && std::ranges::all_of(pr.inner, validId))
+    {
+        auto native = makeProfilePlanModel(pr);
+        compute::proposeProfileRoute(native, routeDefaults(p));
+        pr.tools.clear();
+        for (const auto& tool : native.tools)
+            pr.tools.append(desktopProfileTool(tool));
+        pr.cuts.clear();
+        for (const auto& cut : native.cuts)
+            pr.cuts.append(desktopProfileCut(cut));
+        return;
+    }
+    // Preserve raw UTF-16 draft identities that cannot be projected.
     pr.tools = {{"outside", "Наружный проходной резец", false, 1, 1, 0, 0}};
     if (!pr.inner.isEmpty())
         pr.tools.append({"boring", "Расточная оправка Ø32", true, 2, 1, 40, 125});
@@ -633,11 +606,7 @@ void TurningProfile::orderCuts()
 void TurningProfile::reverseGeometry()
 {
     for (auto* lands : {&outer, &inner})
-    {
-        std::reverse(lands->begin(), lands->end());
-        for (auto& land : *lands)
-            std::swap(land.frontChamfer, land.backChamfer);
-    }
+        compute::detail::reverseAxialChain(*lands);
 }
 void TurningProfile::changeFirstEnd(const Parameters& p)
 {
@@ -646,6 +615,20 @@ void TurningProfile::changeFirstEnd(const Parameters& p)
     firstEndLeft = !firstEndLeft;
     reverseGeometry();
     resolveSizes();
+    const auto valid = [](const QString& id) { return QString::fromStdString(id.toStdString()) == id; };
+    const auto validLand = [&](const Land& land) { return valid(land.id); };
+    if (std::ranges::all_of(outer, validLand) && std::ranges::all_of(inner, validLand) &&
+        std::ranges::all_of(originalCuts, [&](const SurfaceCut& cut) {
+            return valid(cut.surface) && valid(cut.setup) && valid(cut.tool) && valid(cut.finishTool);
+        }))
+    {
+        auto native = makeProfilePlanModel(*this);
+        compute::restoreProfileRouteAfterReversal(native, routeDefaults(p));
+        cuts.clear();
+        for (const auto& cut : native.cuts)
+            cuts.append(desktopProfileCut(cut));
+        return; // Original Qt tool names and optional settings are not re-encoded.
+    }
     proposeRoute(*this, p);
     tools = originalTools;
     for (auto& cut : cuts)
@@ -690,22 +673,19 @@ QString drillName(double diameter)
 void proposeInitialStock(TurningProfile& pr, Parameters& p)
 {
     // Only on a fresh import. Resolving a saved project must never replace its stock or drill.
-    p.set("autoStockDiameter", true);
-    p.set("autoStockBore", pr.inner.isEmpty());
-    p.set("stockBore", 0.);
-    if (pr.inner.isEmpty())
-        return;
-
-    // Offer a project copy of the largest standard drill leaving the boring allowance.
-    // The usual reach, entry clearance and clamping checks still apply.
-    const auto limit = pr.suggestedOpening();
-    const auto next = std::ranges::upper_bound(StandardDrillDiameters, limit);
-    if (next == std::begin(StandardDrillDiameters))
-        return;
-    const double d = *std::prev(next);
-    pr.tools.append({"axial", drillName(d), false, 3, 1, 0, StandardDrillReach, .4, 0,
-                     ProfileTool::DrillPoint{d, StandardDrillAngle}});
-    pr.drilling = {"axial", .12, 340};
+    const auto native = makeProfilePlanModel(pr);
+    const auto blank = compute::initialProfileStock(native.geometry);
+    p.set("autoStockDiameter", blank.autoStockDiameter);
+    p.set("autoStockBore", blank.autoStockBore);
+    p.set("stockBore", blank.stockBore);
+    if (const auto selected = compute::profileInitialDrill(native.geometry))
+    {
+        auto drill = desktopProfileTool(selected->tool);
+        drill.name = drillName(drill.drill->diameter);
+        pr.tools.append(std::move(drill));
+        const auto& state = selected->drilling;
+        pr.drilling = {QString::fromStdString(state.tool), state.feed, state.rpm, state.speed};
+    }
 }
 bool TurningProfile::matchesToolType(const QString& id, const ProfileTool& t) const
 {

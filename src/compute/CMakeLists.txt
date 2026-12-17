@@ -33,8 +33,9 @@ add_library(ParamForge.Compute STATIC
     tolerance_math.h tolerance_math.cpp
     planned_setup.h native_plan_builder.h transition_metrics.h
     legacy_planning.h legacy_planning.cpp
-    profile_plan_input.h profile_plan_input.cpp
-    profile_route.h profile_route.cpp
+    profile_plan_input.h profile_plan_input.cpp bore_pass_math.h
+    profile_route.h profile_route.cpp profile_route_math.h
+    profile_route_defaults.h profile_route_defaults.cpp
     profile_cut_check.h profile_cut_check.cpp
     generation.h generation.cpp
     profile_planning.h profile_planning.cpp
@@ -73,6 +74,8 @@ if(BUILD_TESTING)
         ../../tests/compute/profile_shape_readiness_tests.inc
         ../../tests/compute/legacy_geometry_validation_tests.inc
         ../../tests/compute/profile_route_tests.inc
+        ../../tests/compute/profile_route_defaults_tests.inc
+        ../../tests/compute/bore_pass_math_tests.inc
         ../../tests/compute/profile_cut_check_tests.inc
         ../../tests/compute/profile_prepared_e2e_tests.inc
         ../../tests/compute/profile_fixture_release_tests.inc
