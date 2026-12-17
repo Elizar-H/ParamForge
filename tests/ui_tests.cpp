@@ -8017,17 +8017,28 @@ class UiTests final : public QObject
         QCOMPARE(uses->rowCount(), 6);
         const auto tall = w.size();
         QTRY_COMPARE(uses->viewport()->height(), uses->verticalHeader()->length());
-        // A narrow window stacks the stage links. Growing it to the same width
-        // as before must remove the scrollbar and restore the same row heights.
-        // Reproduce the same client sizes even on a larger monitor whose
-        // normal half-screen minimum would prevent the narrow layout.
+        // A narrow window stacks the stage links. Returning to the original
+        // width must restore the row heights without a lingering scrollbar.
+        // The 501 px trial height is not a layout requirement for the wide
+        // window: the available row area varies with actual font metrics and
+        // screen DPR. Keep the real narrow minimum as an independent check.
         const auto minimum = w.minimumSize();
-        w.setMinimumSize(608, 501);
-        const QSize wide(960, 501);
+        const QSize compact(608, 501), wideTrial(960, 501);
+        w.setMinimumSize(compact);
+        w.resize(wideTrial);
+        QTRY_COMPARE(w.size(), wideTrial);
+        QApplication::processEvents();
+        const int deficit = std::max(0, uses->verticalHeader()->length() - uses->viewport()->height());
+        const int headroom = deficit ? uses->fontMetrics().lineSpacing() : 0;
+        const QSize wide(wideTrial.width(), wideTrial.height() + deficit + headroom);
+        qInfo().noquote() << "Tool table DPR:" << w.devicePixelRatioF() << "wide trial rows/viewport:"
+                          << uses->verticalHeader()->length() << uses->viewport()->height()
+                          << "wide viewport test height:" << wide.height();
         w.resize(wide);
         QTRY_COMPARE(uses->verticalScrollBar()->maximum(), 0);
+        QTRY_COMPARE(uses->horizontalScrollBar()->maximum(), 0);
         const int rows = uses->verticalHeader()->length();
-        w.resize(w.minimumSize());
+        w.resize(compact);
         QTRY_VERIFY(uses->verticalScrollBar()->maximum() > 0);
         QTRY_COMPARE(uses->horizontalScrollBar()->maximum(), 0);
         const auto allLinksFit = [&]
@@ -8043,6 +8054,9 @@ class UiTests final : public QObject
             }
             return true;
         };
+        QTRY_VERIFY(allLinksFit());
+        w.resize(QSize(compact.width(), wide.height()));
+        QTRY_VERIFY(uses->verticalHeader()->length() > rows);
         QTRY_VERIFY(allLinksFit());
         w.resize(wide);
         QTRY_COMPARE(uses->verticalScrollBar()->maximum(), 0);
