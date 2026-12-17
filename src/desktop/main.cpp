@@ -54,7 +54,7 @@ int main(int argc, char** argv)
             continue;
         }
         const auto suffix = QFileInfo(arguments[i]).suffix().toLower();
-        if (suffix == "step" || suffix == "stp" || suffix == "pfpart" || suffix == "json")
+        if (suffix == "step" || suffix == "stp" || suffix == "pfpart" || suffix == "pfarc" || suffix == "json")
         {
             requestedFile = arguments[i];
             break;

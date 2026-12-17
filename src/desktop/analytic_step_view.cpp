@@ -523,7 +523,7 @@ struct AnalyticStepView::State
     QLabel *location = nullptr, *notice = nullptr, *trialFeedback = nullptr;
     QWidget* trialControls = nullptr;
     TrialRadiusInput* radius = nullptr;
-    std::optional<MeridianProfile> source;
+    std::optional<MeridianProfile> source, displayed;
     std::string trialEdge;
     double sourceRadius = 0, shownRadius = 0, maximumExclusiveRadius = 0;
 };
@@ -619,6 +619,7 @@ bool AnalyticStepView::setProfile(const MeridianProfile& profile)
     d->model = displayModel(profile);
     if (!d->model)
         return false;
+    d->displayed = profile;
     d->section->setModel(d->model);
     d->view3D->setEnabled(true);
 
@@ -649,10 +650,28 @@ bool AnalyticStepView::setProfile(const MeridianProfile& profile)
     return true;
 }
 
+bool AnalyticStepView::showVerifiedDraft(const MeridianProfile& edited, std::string_view edgeId, double radius)
+{
+    return d->source && d->trialEdge == edgeId && showRadiusGeometry(edited, radius);
+}
+
+std::optional<AnalyticStepView::RadiusEdit> AnalyticStepView::radiusEdit() const
+{
+    if (!d->source || !d->displayed)
+        return {};
+    return RadiusEdit{d->trialEdge, d->shownRadius};
+}
+
+const MeridianProfile* AnalyticStepView::displayedProfile() const
+{
+    return d->displayed ? &*d->displayed : nullptr;
+}
+
 void AnalyticStepView::clear()
 {
     d->model.reset();
     d->source.reset();
+    d->displayed.reset();
     d->trialEdge.clear();
     d->sourceRadius = d->shownRadius = d->maximumExclusiveRadius = 0;
     d->trialControls->hide();
@@ -670,6 +689,7 @@ bool AnalyticStepView::showRadiusGeometry(const MeridianProfile& profile, double
     if (!shown)
         return false;
     d->model = std::move(shown);
+    d->displayed = profile;
     d->section->setModel(d->model);
     if (d->revolution)
         d->revolution->setModel(d->model, false);

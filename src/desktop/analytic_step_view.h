@@ -2,6 +2,9 @@
 
 #include <QWidget>
 #include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
 
 namespace pf::compute
 {
@@ -18,6 +21,10 @@ class AnalyticStepView final : public QWidget
     explicit AnalyticStepView(QWidget* parent = nullptr);
     ~AnalyticStepView() override;
     bool setProfile(const compute::MeridianProfile&);
+    bool showVerifiedDraft(const compute::MeridianProfile& edited, std::string_view edgeId, double radius);
+    struct RadiusEdit { std::string edgeId; double radius; };
+    std::optional<RadiusEdit> radiusEdit() const;
+    const compute::MeridianProfile* displayedProfile() const;
     void clear();
     QSize sizeHint() const override;
 

@@ -27,6 +27,7 @@
 #include "desktop/window.h"
 #include "documentation_ui_cases.h"
 #include "generated_profile_cases.h"
+#include "files/analytic_draft_session.h"
 #include "files/part_file.h"
 #include "files/step_import.h"
 #include <QAbstractItemView>
@@ -4598,7 +4599,9 @@ class UiTests final : public QObject
             QVERIFY(!placement(model).intersects(placement(detail)));
             QVERIFY(w.rect().contains(placement(back)));
             QVERIFY(!w.isReady() && !w.currentProject().has_value());
-            QVERIFY(!save->isEnabled() && !saveAs->isEnabled() && !stepExport->isEnabled() &&
+            // A certified geometry draft can use CAD-only copies; the original
+            // document and machining export must remain entirely unavailable.
+            QVERIFY(!save->isEnabled() && saveAs->isEnabled() && stepExport->isEnabled() &&
                     !w.exportButton->isEnabled());
             w.selectMachiningSection(0);
             QVERIFY(!w.inspection->isVisible());
@@ -4660,6 +4663,7 @@ class UiTests final : public QObject
         // it keeps the original B-rep explanation and the way back.
         QVERIFY(!w.openProject(unsupported));
         QVERIFY(!detail->isVisible() && model->isVisible() && back->isVisible());
+        QVERIFY(!saveAs->isEnabled() && !stepExport->isEnabled());
         back->click();
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.inspection->code->toPlainText(), oldProgram);
@@ -4902,6 +4906,135 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().json(), previous);
         QCOMPARE(w.inspection->code->toPlainText(), priorProgram);
         QCOMPARE(w.windowFilePath(), partPath);
+    }
+    void stepAnalyticDraftUsesExistingFileActions()
+    {
+        const auto input = QFINDTESTDATA("fixtures/analytic/shaft-r2.step");
+        QVERIFY(!input.isEmpty());
+        const auto fileBytes = [](const QString& name)
+        {
+            QFile file(name);
+            return file.open(QIODevice::ReadOnly) ? file.readAll() : QByteArray{};
+        };
+        const auto sourceBytes = fileBytes(input);
+        QVERIFY(!sourceBytes.isEmpty());
+
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        const auto savedPart = directory.filePath("Исходная деталь.pfpart");
+        const auto savedDraft = directory.filePath("Проба.pfarc");
+        const auto copy = directory.filePath("Копия.stp");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.saveProject(savedPart));
+        const auto savedPartBytes = fileBytes(savedPart);
+        QVERIFY(!savedPartBytes.isEmpty());
+        w.selectMachiningSection(0);
+        QTRY_VERIFY(w.isReady());
+        const auto prior = w.parameters().json();
+        const auto priorProgram = w.inspection->code->toPlainText();
+        const auto priorController = w.controller->currentText();
+        QVERIFY(!priorProgram.isEmpty());
+
+        auto* menu = w.findChild<QMenu*>("fileMenu");
+        auto* saveAs = w.findChild<QAction*>("saveProjectAs");
+        auto* save = w.findChild<QAction*>("saveProject");
+        auto* exportStep = w.findChild<QAction*>("exportStep");
+        QVERIFY(menu && saveAs && save && exportStep);
+        QAction* open = nullptr;
+        for (auto* action : menu->actions())
+            if (action->shortcut().matches(QKeySequence(QKeySequence::Open)) == QKeySequence::ExactMatch)
+                open = action;
+        QVERIFY(open);
+        const bool previousNative = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restoreNative = qScopeGuard([&]
+        {
+            QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previousNative);
+        });
+        const auto choose = [&](QAction* action, const QString& path, const QString& filter)
+        {
+            bool picker = false;
+            QTimer::singleShot(0, &w, [&]
+            {
+                if (auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget()))
+                {
+                    picker = dialog->selectedNameFilter().contains(filter);
+                    if (picker)
+                    {
+                        dialog->selectFile(path);
+                        QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+                    }
+                    else
+                        dialog->reject();
+                }
+            });
+            action->trigger();
+            return picker;
+        };
+        QVERIFY(!w.openProject(input));  // Authentic shape remains outside production preparation.
+        auto* field = w.findChild<QDoubleSpinBox*>("analyticStepTrialRadius");
+        auto* apply = w.findChild<QPushButton*>("analyticStepApplyRadius");
+        auto* back = w.findChild<QPushButton*>("backFromStepError");
+        QVERIFY(field && apply && back);
+        auto* editor = field->findChild<QLineEdit*>();
+        QVERIFY(editor && field->isVisible());
+        QCOMPARE(field->value(), 2.);
+        QTest::mouseClick(editor, Qt::LeftButton);
+        editor->selectAll();
+        QTest::keyClicks(editor, "3");
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QCOMPARE(field->value(), 3.);
+        QVERIFY(!save->isEnabled() && saveAs->isEnabled() && exportStep->isEnabled() && !w.exportButton->isEnabled());
+        QVERIFY(choose(saveAs, savedDraft, "*.pfarc"));
+        const auto draftBytes = fileBytes(savedDraft);
+        QVERIFY(!draftBytes.isEmpty());
+        const auto draft = pf::readVerifiedAnalyticDraft(savedDraft);
+        QCOMPARE(draft.file.sourceStep, sourceBytes);
+        QCOMPARE(draft.file.radiusMm, 3.);
+        QVERIFY(draft.source.analyticProfile.has_value());
+        const auto outerArcRadius = [](const pf::compute::MeridianProfile& profile)
+        {
+            for (const auto& edge : profile.outer())
+                if (const auto* arc = std::get_if<pf::compute::MeridianArc>(&edge.curve))
+                    return std::hypot(arc->from.z - arc->center.z, arc->from.r - arc->center.r);
+            return 0.;
+        };
+        QVERIFY(std::abs(outerArcRadius(*draft.source.analyticProfile) - 2.) < 1.e-7);
+        QVERIFY(std::abs(outerArcRadius(draft.edited) - 3.) < 1.e-7);
+        QVERIFY(!w.saveProject(savedDraft));  // Refuses an overwrite even for the same draft.
+        QCOMPARE(fileBytes(savedDraft), draftBytes);
+        QVERIFY(choose(exportStep, copy, "*.stp"));
+        const auto copyBytes = fileBytes(copy);
+        QVERIFY(!copyBytes.isEmpty() && copyBytes != sourceBytes && copyBytes != draftBytes);
+        const auto physicalCopy = pf::inspectAnalyticStepSource(copyBytes);
+        QVERIFY(physicalCopy.analyticProfile.has_value());
+        QVERIFY(std::abs(outerArcRadius(*physicalCopy.analyticProfile) - 3.) < 1.e-7);
+        QVERIFY(choose(exportStep, copy, "*.stp"));
+        QCOMPARE(fileBytes(copy), copyBytes);
+        QVERIFY(!w.exportTo(directory.path()));
+        QCOMPARE(w.parameters().json(), prior);
+        QCOMPARE(w.controller->currentText(), priorController);
+        QCOMPARE(w.windowFilePath(), savedPart);
+
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(choose(open, savedDraft, "*.pfarc"));
+        QTRY_VERIFY(field->isVisible() && field->value() == 3.);
+        QVERIFY(!w.isReady() && !w.currentProject().has_value() && !save->isEnabled() && !w.exportButton->isEnabled());
+        QVERIFY(!w.saveProject(directory.filePath("Чужая.pfpart")));
+        QVERIFY(!w.exportTo(directory.path()));
+        QCOMPARE(w.parameters().json(), prior);
+        QCOMPARE(w.controller->currentText(), priorController);
+        QCOMPARE(w.windowFilePath(), savedPart);
+        QCOMPARE(fileBytes(input), sourceBytes);
+        QCOMPARE(fileBytes(savedPart), savedPartBytes);
+        QCOMPARE(QDir(directory.path()).entryList(QDir::Files),
+                 (QStringList{"Исходная деталь.pfpart", "Копия.stp", "Проба.pfarc"}));
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.inspection->code->toPlainText(), priorProgram);
+        QCOMPARE(w.parameters().json(), prior);
     }
     void stepArcTrialAppearsInCodeAndTrajectory()
     {

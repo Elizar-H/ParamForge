@@ -30,6 +30,7 @@ struct StepRead
     QJsonArray preview;
     std::optional<step_detail::StepAnalyticPreview> analyticPreview;
     std::optional<compute::MeridianProfile> analyticProfile;
+    QByteArray analyticSourceStep;
 };
 
 // STEP parsing can run while the widgets are being constructed.
@@ -156,6 +157,10 @@ class Window final : public QMainWindow
     StepArcPreview* rejectedAnalytic = nullptr;
     AnalyticStepView* rejectedProfile = nullptr;
     QToolButton* rejectedDiagnosticToggle = nullptr;
+    QByteArray rejectedAnalyticSource;
+    QString rejectedAnalyticPath;
+    bool canSaveAnalyticDraft() const;
+    bool canCopyAnalyticStep() const;
     Parameters savedBase;
     QByteArray sourceStep;
     QMenu* recentMenu = nullptr;

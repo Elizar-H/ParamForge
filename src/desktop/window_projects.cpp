@@ -5,6 +5,8 @@
 #include "controls.h"
 #include "profile_section.h"
 #include "navigation_sidebar.h"
+#include "files/analytic_draft_session.h"
+#include "files/analytic_step_copy_io.h"
 #include "files/part_file.h"
 #include "files/projects.h"
 #include "files/step_import.h"
@@ -39,6 +41,10 @@ namespace pf::ui
 {
 namespace
 {
+bool isAnalyticDraftFile(const QFileInfo& file)
+{
+    return file.suffix().compare("pfarc", Qt::CaseInsensitive) == 0;
+}
 bool isStepFile(const QFileInfo& file)
 {
     const auto suffix = file.suffix().toLower();
@@ -50,15 +56,15 @@ StepRead readStep(const QString& path, std::stop_token stop = {})
     {
         QByteArray source;
         auto parameters = importStep(path, &source, stop);
-        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}};
+        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}, {}};
     }
     catch (const StepGeometryError& e)
     {
-        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile};
+        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile, e.analyticSourceStep};
     }
     catch (const std::exception& e)
     {
-        return {{}, QString::fromUtf8(e.what()), {}, {}, {}};
+        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}};
     }
 }
 QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi, QSize size = {440, 245})
@@ -121,6 +127,25 @@ QString modelDirectory(const QString& path)
 {
     return path.isEmpty() ? QStandardPaths::writableLocation(QStandardPaths::DocumentsLocation)
                           : QFileInfo(path).absolutePath();
+}
+QString chooseAnalyticCopyPath(QWidget* parent, const QString& source, bool step)
+{
+    const QFileInfo original(source);
+    auto name = original.completeBaseName();
+    if (name.isEmpty())
+        name = QObject::tr("Деталь");
+    if (step || isAnalyticDraftFile(original))
+        name += QObject::tr(" — копия");
+    const auto suffix = step ? QStringLiteral("step") : QStringLiteral("pfarc");
+    QFileDialog dialog(parent, step ? QObject::tr("Экспорт модели в STEP") : QObject::tr("Сохранить как"),
+                       modelDirectory(source), step ? QObject::tr("Модели STEP (*.step *.stp)")
+                                                    : QObject::tr("Черновики ParamForge (*.pfarc)"));
+    dialog.setObjectName(step ? "analyticStepCopyDialog" : "analyticDraftSaveAsDialog");
+    dialog.setAcceptMode(QFileDialog::AcceptSave);
+    dialog.setOption(QFileDialog::DontConfirmOverwrite);
+    dialog.setDefaultSuffix(suffix);
+    dialog.selectFile(name + "." + suffix);
+    return dialog.exec() == QDialog::Accepted ? dialog.selectedFiles().value(0) : QString();
 }
 bool differentSizes(const Parameters& a, const Parameters& b)
 {
@@ -386,13 +411,29 @@ bool Window::hasUnsavedChanges() const
     return (documentation && documentation->hasDraft()) || (modified && (!invalidDraft.isEmpty() || working != savedBase ||
                         QFileInfo(windowFilePath()).suffix().compare("pfpart", Qt::CaseInsensitive) != 0));
 }
+bool Window::canSaveAnalyticDraft() const
+{
+    return canCopyAnalyticStep() && rejectedProfile->radiusEdit().has_value();
+}
+
+bool Window::canCopyAnalyticStep() const
+{
+    return !rejectedStep.isEmpty() && !rejectedAnalyticSource.isEmpty() && rejectedProfile &&
+           rejectedProfile->displayedProfile();
+}
+
 void Window::updateDocumentActions()
 {
+    if (rejectedStep.isEmpty())
+    {
+        rejectedAnalyticSource.clear();
+        rejectedAnalyticPath.clear();
+    }
     const bool editable = documentOpen && rejectedStep.isEmpty();
     sidebar->setDocumentState(documentOpen, editable);
     saveAction->setEnabled(editable && hasUnsavedChanges());
-    saveAsAction->setEnabled(editable);
-    stepExportAction->setEnabled(editable);
+    saveAsAction->setEnabled(editable || canSaveAnalyticDraft());
+    stepExportAction->setEnabled(editable || canCopyAnalyticStep());
     controller->setVisible(documentOpen);
     controller->setEnabled(editable);
     exportButton->setVisible(documentOpen);
@@ -415,6 +456,8 @@ void Window::showStartPage(const QString& message)
     typingIn.clear();
     modified = false;
     rejectedStep.clear();
+    rejectedAnalyticSource.clear();
+    rejectedAnalyticPath.clear();
     generationTimer.stop();
     ++revision;
     project.reset();
@@ -493,7 +536,7 @@ void Window::openRecent(const QString& path)
     if (!QFileInfo::exists(chosen))
     {
         chosen = QFileDialog::getOpenFileName(this, "Указать расположение детали", QFileInfo(path).absolutePath(),
-                                              "Модели и детали (*.pfpart *.json *.step *.stp)");
+                                              "Модели и детали (*.pfpart *.pfarc *.json *.step *.stp)");
         if (chosen.isEmpty())
             return;
     }
@@ -573,6 +616,24 @@ bool Window::storeProject(const QString& path)
 }
 bool Window::saveProject(const QString& path)
 {
+    if (!rejectedStep.isEmpty() && isAnalyticDraftFile(QFileInfo(path)))
+    {
+        if (!canSaveAnalyticDraft())
+            return false;
+        const auto edit = *rejectedProfile->radiusEdit();
+        try
+        {
+            saveVerifiedAnalyticDraftCopy(path, {rejectedAnalyticSource, edit.edgeId, edit.radius});
+            rememberPart(path);
+            setStatusMessage(tr("Черновик сохранён"));
+            return true;
+        }
+        catch (const std::exception& e)
+        {
+            setStatusMessage(QString::fromUtf8(e.what()), true);
+            return false;
+        }
+    }
     return storeProject(path);
 }
 bool Window::openProject(const QString& path)
@@ -592,6 +653,19 @@ bool Window::openProject(const QString& path)
     }
     try
     {
+        if (isAnalyticDraftFile(file))
+        {
+            auto draft = readVerifiedAnalyticDraft(path);
+            const auto& original = draft.source;
+            const StepRead preview{{}, QString::fromUtf8(original.what()), original.preview, original.analyticPreview,
+                                   original.analyticProfile, draft.file.sourceStep};
+            rejectStep(path, preview);
+            if (!rejectedProfile->showVerifiedDraft(draft.edited, draft.file.filletId, draft.file.radiusMm))
+                return false;
+            rememberPart(path);
+            updateDocumentActions();
+            return true;
+        }
         auto doc = file.suffix().compare("pfpart", Qt::CaseInsensitive) == 0 ? readPartFile(path)
                                                                             : PartFile{importParameters(path), {}};
         setParameters(doc.parameters, false);
@@ -747,6 +821,8 @@ void Window::rejectStep(const QString& file, const StepRead& result)
     if (!result.analyticProfile)
         rejectedProfile->clear();
     const bool full = result.analyticProfile && rejectedProfile->setProfile(*result.analyticProfile);
+    rejectedAnalyticSource = full ? result.analyticSourceStep : QByteArray{};
+    rejectedAnalyticPath = full ? QFileInfo(file).absoluteFilePath() : QString{};
     const bool diagnostics = hasDetail || !result.preview.isEmpty();
     rejectedProfile->setVisible(full);
     rejectedPictures->setVisible(!full && diagnostics);
@@ -769,6 +845,8 @@ void Window::dismissStepError()
         return;
     }
     rejectedStep.clear();
+    rejectedAnalyticSource.clear();
+    rejectedAnalyticPath.clear();
     updateDocumentActions();
     showSection();
     refresh();
@@ -782,8 +860,8 @@ void Window::openDialog(bool stepOnly)
     const QString stepFilter = "Модели STEP (*.step *.stp)";
     const auto path = QFileDialog::getOpenFileName(this, stepOnly ? "Новая деталь из STEP" : "Открыть деталь", folder,
                                                    stepOnly ? stepFilter
-                                                            : "Детали ParamForge (*.pfpart *.json);;" + stepFilter +
-                                                                  ";;Модели и детали (*.pfpart *.json *.step *.stp)");
+                                                            : "Детали ParamForge (*.pfpart *.pfarc *.json);;" + stepFilter +
+                                                                  ";;Модели и детали (*.pfpart *.pfarc *.json *.step *.stp)");
     openChosenFile(path);
 }
 bool Window::openChosenFile(const QString& path, const QString& replacedRecent)
@@ -832,7 +910,8 @@ bool Window::handleFileDrop(QEvent* event)
         return true;
     const QFileInfo file(urls.first().toLocalFile());
     const bool step = isStepFile(file);
-    if ((!step && file.suffix().compare("pfpart", Qt::CaseInsensitive) != 0) || !file.isFile())
+    if ((!step && !isAnalyticDraftFile(file) && file.suffix().compare("pfpart", Qt::CaseInsensitive) != 0) ||
+        !file.isFile())
         return true;
     drag->setDropAction(Qt::CopyAction);
     drag->accept();
@@ -872,6 +951,13 @@ QString Window::choosePartPath(bool variant)
 }
 void Window::saveDialog(bool saveAs)
 {
+    if (saveAs && canSaveAnalyticDraft())
+    {
+        const auto path = chooseAnalyticCopyPath(this, rejectedAnalyticPath, false);
+        if (!path.isEmpty())
+            saveProject(path);
+        return;
+    }
     if (!documentOpen || !rejectedStep.isEmpty())
         return;
     if (saveAs)
@@ -898,6 +984,23 @@ void Window::saveDialog(bool saveAs)
 }
 void Window::exportStepDialog()
 {
+    if (canCopyAnalyticStep())
+    {
+        const auto model = *rejectedProfile->displayedProfile();
+        const auto path = chooseAnalyticCopyPath(this, rejectedAnalyticPath, true);
+        if (path.isEmpty())
+            return;
+        try
+        {
+            saveAnalyticStepCopy(path, model);
+            setStatusMessage(tr("Копия STEP сохранена"));
+        }
+        catch (const std::exception& e)
+        {
+            setStatusMessage(QString::fromUtf8(e.what()), true);
+        }
+        return;
+    }
     if (!documentOpen || !rejectedStep.isEmpty())
         return;
     for (auto item = invalidDraft.cbegin(); item != invalidDraft.cend(); ++item)
