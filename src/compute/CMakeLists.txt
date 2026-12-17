@@ -14,7 +14,9 @@ add_library(ParamForge.Compute STATIC
     errors.h
     numerics.h numerics.cpp
     passes.h passes.cpp
-    axial_stock.h axial_stock.cpp)
+    axial_stock.h axial_stock.cpp
+    axial_profile.h axial_profile.cpp
+    stock_setup.h stock_setup.cpp)
 target_compile_features(ParamForge.Compute PUBLIC cxx_std_20)
 target_include_directories(ParamForge.Compute PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>")
 set_target_properties(ParamForge.Compute PROPERTIES FOLDER "Libraries"
@@ -25,7 +27,10 @@ if(MSVC)
 endif()
 
 if(BUILD_TESTING)
-    add_executable(ParamForge.Compute.Tests ../../tests/compute/compute_tests.cpp)
+    add_executable(ParamForge.Compute.Tests
+        ../../tests/compute/compute_tests.cpp
+        ../../tests/compute/geometry_tests.inc
+        ../../tests/compute/stock_setup_tests.inc)
     target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.Compute)
     set_target_properties(ParamForge.Compute.Tests PROPERTIES FOLDER "Tests"
         AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)

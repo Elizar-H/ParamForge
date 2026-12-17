@@ -1,6 +1,7 @@
 #include "planning.h"
 #include "card_additions.h"
 #include "compute/passes.h"
+#include "compute/stock_setup.h"
 #include "plan_builder.h"
 #include "tooling.h"
 #include <algorithm>
@@ -28,12 +29,13 @@ QVector<double> passes(double start, double finish, double depth, PassAxis axis)
 }
 Setup firstSetupFixture(const Parameters& p, const Calculations& c)
 {
-    return {operationNumber(p, "010"), false, 0, c.jawsFrontZ, c.gripLength, p.n("stockDiameter"), -c.stockLength};
+    const auto f = compute::firstSleeveFixture({p.n("stockDiameter"), c.stockLength, c.gripLength, c.jawsFrontZ});
+    return {operationNumber(p, "010"), f.flipped, f.stockFrontZ, f.jawsFrontZ, f.gripLength, f.gripDiameter, f.rearZ};
 }
 Setup secondSetupFixture(const Parameters& p, const Calculations& c)
 {
-    return {operationNumber(p, "020"), true, p.n("trimAllowance"), roundTo(-c.targetLength + c.secondClampEnd),
-            25, c.targetBodyDiameter, -c.targetLength};
+    const auto f = compute::secondSleeveFixture({p.n("trimAllowance"), c.targetLength, c.secondClampEnd, c.targetBodyDiameter});
+    return {operationNumber(p, "020"), f.flipped, f.stockFrontZ, f.jawsFrontZ, f.gripLength, f.gripDiameter, f.rearZ};
 }
 struct SleeveStage
 {

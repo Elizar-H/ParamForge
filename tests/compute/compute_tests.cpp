@@ -1,7 +1,9 @@
+#include "compute/axial_profile.h"
 #include "compute/axial_stock.h"
 #include "compute/errors.h"
 #include "compute/numerics.h"
 #include "compute/passes.h"
+#include "compute/stock_setup.h"
 
 #include <algorithm>
 #include <array>
@@ -329,6 +331,8 @@ void stockAgainstUnitCells()
         }
     }
 }
+#include "geometry_tests.inc"
+#include "stock_setup_tests.inc"
 } // namespace
 
 int main()
@@ -349,6 +353,8 @@ int main()
     run("passes", passes);
     run("axial stock boundaries and flip", stock);
     run("axial stock unit-cell oracle", stockAgainstUnitCells);
+    run("axial profile geometry", axialProfileGeometry);
+    run("fixed sleeve stock/setup", sleeveStockSetup);
     std::cout << "ParamForge.Compute: " << assertions << " assertions, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

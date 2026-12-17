@@ -1,4 +1,5 @@
 #pragma once
+#include "compute/axial_profile.h"
 #include "engine.h"
 #include "model.h"
 #include "turning_profile.h"
@@ -16,69 +17,76 @@ struct ProfileOutline
     QString selectableSurface(qsizetype i) const
     {
         const auto& id = surfaces[i];
-        // A neck or bore refers to its cylinder; the adjacent radial shoulder is a different face.
-        return id == "front" || id == "back" || points[i].x() != points[(i + 1) % points.size()].x() ? id : QString{};
+        const bool face = id == "front" || id == "back";
+        return face || compute::isSelectableSurface(false, points[i].x(), points[(i + 1) % points.size()].x())
+            ? id : QString{};
     }
 };
-inline ProfileOutline profileOutline(const TurningProfile& profile, bool calculated = false)
+
+namespace geometry_detail
+{
+inline compute::ProfileGeometry axialProfile(const TurningProfile& profile, bool includeOutside = true)
+{
+    const auto size = [](const ProfileSize& s) { return compute::SizeSpec{s.nominal, s.lower, s.upper}; };
+    const auto chamfer = [](const Chamfer& c) { return compute::ChamferSpec{c.axial, c.radial}; };
+    const auto chain = [&](const QVector<Land>& lands)
+    {
+        std::vector<compute::AxialLand> result;
+        result.reserve(static_cast<std::size_t>(lands.size()));
+        for (const auto& land : lands)
+            result.push_back({land.id.toStdString(), size(land.diameter), size(land.length),
+                              chamfer(land.frontChamfer), chamfer(land.backChamfer)});
+        return result;
+    };
+    return {includeOutside ? chain(profile.outer) : std::vector<compute::AxialLand>{}, chain(profile.inner),
+            profile.firstEndLeft, profile.derivedBoreId.toStdString()};
+}
+
+inline ProfileOutline qtOutline(const compute::Outline& outline)
 {
     ProfileOutline result;
-    if (profile.outer.isEmpty())
-        return result;
-    // A shoulder belongs to the smaller OD or the larger bore, in either setup.
-    const auto shoulderId = [](const Land& a, const Land& b, bool inside = false)
-    {
-        return ((a.diameter.aim() < b.diameter.aim()) != inside ? a.id : b.id) + "/shoulder";
-    };
-    auto edge = [&](const QPointF& start, const QString& id)
-    {
-        result.points.append(start);
-        result.surfaces.append(id);
-    };
-    const auto diameter = [&](const Land& l) { return (calculated ? l.diameter.aim() : l.diameter.nominal) / 2; };
-    double z = 0;
-    const auto appendLand = [&](const Land& land, double endZ, bool inside, const QString& shoulder)
-    {
-        const double r = diameter(land);
-        const double direction = inside ? 1. : -1.;
-        const auto& start = inside ? land.backChamfer : land.frontChamfer;
-        const auto& end = inside ? land.frontChamfer : land.backChamfer;
-        if (start.present())
-            edge({z, r + direction * start.radial}, land.id + (inside ? "/backChamfer" : "/frontChamfer"));
-        edge({z + direction * start.axial, r}, land.id);
-        if (end.present())
-            edge({endZ - direction * end.axial, r}, land.id + (inside ? "/frontChamfer" : "/backChamfer"));
-        edge({endZ, r + direction * end.radial}, shoulder);
-        z = endZ;
-    };
-    for (qsizetype i = 0; i < profile.outer.size(); ++i)
-    {
-        const auto& l = profile.outer[i];
-        appendLand(l, z - (calculated ? l.length.aim() : l.length.nominal), false,
-                   i + 1 < profile.outer.size() ? shoulderId(l, profile.outer[i + 1]) : QString("back"));
-    }
-    if (profile.inner.isEmpty())
-    {
-        edge({z, 0}, {});
-        edge({0, 0}, "front");
-    }
-    else
-        for (qsizetype i = profile.inner.size(); i-- > 0;)
-        {
-            const auto& l = profile.inner[i];
-            appendLand(l, calculated ? -profile.span(l.id).first : z + l.length.nominal, true,
-                       i > 0 ? shoulderId(l, profile.inner[i - 1], true) : QString("front"));
-        }
+    result.points.reserve(static_cast<qsizetype>(outline.points.size()));
+    result.surfaces.reserve(static_cast<qsizetype>(outline.surfaces.size()));
+    for (const auto& point : outline.points)
+        result.points.append(QPointF(point.z, point.r));
+    for (const auto& id : outline.surfaces)
+        result.surfaces.append(QString::fromStdString(id));
     return result;
 }
-// Stock after facing and axial drilling, before the bore is enlarged by a bar.
+
+inline QVector<QLineF> qtSegments(const std::vector<compute::Segment>& segments)
+{
+    QVector<QLineF> result;
+    result.reserve(static_cast<qsizetype>(segments.size()));
+    for (const auto& segment : segments)
+        result.append({{segment.from.z, segment.from.r}, {segment.to.z, segment.to.r}});
+    return result;
+}
+
+inline compute::SleeveGeometry sleeve(const Parameters& p, bool calculated)
+{
+    const auto c = calculate(p);
+    return {calculated ? c.targetLength : p.n("length"),
+            calculated ? c.targetFlangeDiameter : p.n("flangeDiameter"),
+            calculated ? c.targetBodyDiameter : p.n("bodyDiameter"),
+            calculated ? c.targetBoreDiameter : p.n("boreDiameter"),
+            calculated ? c.targetCounterboreDiameter : p.n("counterboreDiameter"),
+            calculated ? c.targetFlangeWidth : p.n("flangeWidth"),
+            calculated ? c.targetCounterboreDepth : p.n("counterboreDepth")};
+}
+} // namespace geometry_detail
+
+inline ProfileOutline profileOutline(const TurningProfile& profile, bool calculated = false)
+{
+    if (profile.outer.isEmpty())
+        return {};
+    return geometry_detail::qtOutline(compute::profileOutline(geometry_detail::axialProfile(profile), calculated));
+}
+
 inline ProfileOutline drilledStock(const Parameters& p, const Calculations& c)
 {
-    const double r = p.n("stockDiameter") / 2, hole = c.boreEntryDiameter / 2;
-    if (!(hole > 0 && hole < r && c.cutLength > 0 && c.drillDepth > c.cutLength && c.drillDepth < c.stockLength))
-        return {};
-    return {{{0, r}, {-c.stockLength, r}, {-c.stockLength, 0}, {-c.drillDepth, 0},
-             {-c.cutLength, hole}, {0, hole}}, {{}, {}, {}, "drill/tip", "drill", {}}};
+    return geometry_detail::qtOutline(compute::drilledStock(p.n("stockDiameter"), c.boreEntryDiameter, c.stockLength,
+                                                           c.cutLength, c.drillDepth));
 }
 
 inline bool drawablePart(const Parameters& p)
@@ -117,59 +125,27 @@ inline bool drawableSetup(const Parameters& p)
     return drawablePart(p) && std::isfinite(p.n("stockDiameter")) && std::isfinite(p.n("stockBore")) &&
            p.n("stockDiameter") > p.n("stockBore") && p.n("stockBore") > 0;
 }
+
 inline ProfileOutline sleeveOutline(const Parameters& p, bool calculated = false)
 {
-    const auto c = calculate(p);
-    const auto length = calculated ? c.targetLength : p.n("length");
-    const auto flange = calculated ? c.targetFlangeDiameter : p.n("flangeDiameter");
-    const auto body = calculated ? c.targetBodyDiameter : p.n("bodyDiameter");
-    const auto bore = calculated ? c.targetBoreDiameter : p.n("boreDiameter");
-    const auto cb = calculated ? c.targetCounterboreDiameter : p.n("counterboreDiameter");
-    const auto width = calculated ? c.targetFlangeWidth : p.n("flangeWidth");
-    const auto depth = calculated ? c.targetCounterboreDepth : p.n("counterboreDepth");
-    return {{{0, flange / 2},     {-width, flange / 2}, {-width, body / 2}, {-length, body / 2},
-             {-length, bore / 2}, {-depth, bore / 2},   {-depth, cb / 2},   {0, cb / 2}},
-            {"flangeDiameter", "bodyDiameter/shoulder", "bodyDiameter", "back", "boreDiameter",
-             "counterboreDiameter/shoulder", "counterboreDiameter", "front"}};
+    return geometry_detail::qtOutline(compute::sleeveOutline(geometry_detail::sleeve(p, calculated)));
 }
+
 inline QVector<QPointF> axisContour(const Parameters& p, bool calculated = false)
 {
     return hasProfile(p) ? profileOutline(profileOf(p), calculated).points : sleeveOutline(p, calculated).points;
 }
+
 inline QVector<QLineF> sectionProjectionEdges(const TurningProfile& profile, bool calculated = false)
 {
-    QVector<QLineF> edges;
-    double z = 0, previousRadius = 0;
-    for (const auto& land : profile.inner)
-    {
-        const double radius = (calculated ? land.diameter.aim() : land.diameter.nominal) / 2;
-        const double frontRadius = radius + land.frontChamfer.radial;
-        if (!qFuzzyCompare(previousRadius, frontRadius))
-        {
-            const double opening = previousRadius > 0 ? std::min(previousRadius, frontRadius) : frontRadius;
-            edges.append({{z, opening}, {z, -opening}});
-        }
-        if (land.frontChamfer.present())
-            edges.append({{z - land.frontChamfer.axial, radius}, {z - land.frontChamfer.axial, -radius}});
-        z = calculated ? -profile.span(land.id).second : z - land.length.nominal;
-        if (land.backChamfer.present())
-            edges.append({{z + land.backChamfer.axial, radius}, {z + land.backChamfer.axial, -radius}});
-        previousRadius = radius + land.backChamfer.radial;
-    }
-    if (!profile.inner.isEmpty())
-        edges.append({{z, previousRadius}, {z, -previousRadius}});
-    return edges;
+    return geometry_detail::qtSegments(
+        compute::sectionProjectionEdges(geometry_detail::axialProfile(profile, calculated), calculated));
 }
+
 inline QVector<QLineF> sectionProjectionEdges(const Parameters& p, bool calculated = false)
 {
     if (hasProfile(p))
         return sectionProjectionEdges(profileOf(p), calculated);
-    const auto c = calculate(p);
-    const auto length = calculated ? c.targetLength : p.n("length");
-    const auto depth = calculated ? c.targetCounterboreDepth : p.n("counterboreDepth");
-    const auto bore = (calculated ? c.targetBoreDiameter : p.n("boreDiameter")) / 2;
-    const auto counterbore = (calculated ? c.targetCounterboreDiameter : p.n("counterboreDiameter")) / 2;
-    return {
-        {{-length, bore}, {-length, -bore}}, {{-depth, bore}, {-depth, -bore}}, {{0, counterbore}, {0, -counterbore}}};
+    return geometry_detail::qtSegments(compute::sectionProjectionEdges(geometry_detail::sleeve(p, calculated)));
 }
 } // namespace pf

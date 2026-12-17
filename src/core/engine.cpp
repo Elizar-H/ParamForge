@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "card_additions.h"
+#include "compute/stock_setup.h"
 #include "planning.h"
 #include "postprocessor.h"
 #include "tolerances.h"
@@ -17,39 +18,54 @@ Calculations calculate(const Parameters& p)
 {
     if (hasProfile(p))
         return profileCalculations(p, profileOf(p));
-    Calculations c;
-    c.cutoffWidth = p.n("cutoffWidth");
-    c.targetLength = target(p.n("length"), p.n("lengthLowerDeviation"), p.n("lengthUpperDeviation"));
-    c.cutLength = roundTo(c.targetLength + p.n("trimAllowance"));
-    const auto front = p.n("frontFacingAllowance");
-    c.stockOverhang = p.b("autoBlankOverhang")
-                          ? roundedDimensionSum({c.cutLength, c.cutoffWidth, p.n("chuckClearance"), front})
-                          : p.n("blankOverhang");
-    c.rawStockLength =
-        p.b("autoBlankLength") ? roundedDimensionSum({c.stockOverhang, p.n("gripLength")}) : p.n("blankLength");
-    c.stockLength = roundTo(c.rawStockLength - front);
-    c.gripLength = roundTo(c.rawStockLength - c.stockOverhang);
-    c.chuckClearance = roundTo(c.stockOverhang - front - c.cutLength - c.cutoffWidth);
-    c.clearOut = roundTo(p.n("stockDiameter") + 2 * p.n("clearanceX"));
-    c.boreEntryDiameter = p.n("stockBore");
-    c.clearIn = roundTo(c.boreEntryDiameter - 2 * p.n("clearanceX"));
-    c.targetBoreDiameter = target(p.n("boreDiameter"), p.n("boreLowerDeviation"), p.n("boreUpperDeviation"));
-    c.targetCounterboreDiameter =
-        target(p.n("counterboreDiameter"), p.n("counterboreLowerDeviation"), p.n("counterboreUpperDeviation"));
-    c.targetFlangeDiameter = target(p.n("flangeDiameter"), p.n("flangeLowerDeviation"), p.n("flangeUpperDeviation"));
-    c.targetCounterboreDepth =
-        target(p.n("counterboreDepth"), p.n("counterboreDepthLowerDeviation"), p.n("counterboreDepthUpperDeviation"));
-    c.targetBodyDiameter = target(p.n("bodyDiameter"), p.n("bodyLowerDeviation"), p.n("bodyUpperDeviation"));
-    c.targetFlangeWidth =
-        target(p.n("flangeWidth"), p.n("flangeWidthLowerDeviation"), p.n("flangeWidthUpperDeviation"));
-    c.partingFrontZ = -c.cutLength;
-    c.partingBackZ = -roundTo(c.cutLength + c.cutoffWidth);
-    c.jawsFrontZ = roundTo(front - c.stockOverhang);
-    c.secondClampStart = roundedDimensionSum({p.n("flangeWidth"), p.n("flangeWidthUpperDeviation"), 2});
-    c.secondClampEnd = roundedDimensionSum({c.secondClampStart, 25});
-    c.softJawPocketDiameter = roundedDimensionSum({p.n("flangeDiameter"), p.n("flangeUpperDeviation"), 1});
-    c.softJawPocketDepth = roundedDimensionSum({p.n("flangeWidth"), p.n("flangeWidthUpperDeviation"), 1});
-    return c;
+    const auto dimension = [&](const char* nominal, const char* lower, const char* upper) {
+        return compute::SleeveDimension{p.n(nominal), p.n(lower), p.n(upper)};
+    };
+    const auto c = compute::calculateSleeveStock({
+        .length = dimension("length", "lengthLowerDeviation", "lengthUpperDeviation"),
+        .boreDiameter = dimension("boreDiameter", "boreLowerDeviation", "boreUpperDeviation"),
+        .counterboreDiameter = dimension("counterboreDiameter", "counterboreLowerDeviation", "counterboreUpperDeviation"),
+        .flangeDiameter = dimension("flangeDiameter", "flangeLowerDeviation", "flangeUpperDeviation"),
+        .counterboreDepth = dimension("counterboreDepth", "counterboreDepthLowerDeviation", "counterboreDepthUpperDeviation"),
+        .bodyDiameter = dimension("bodyDiameter", "bodyLowerDeviation", "bodyUpperDeviation"),
+        .flangeWidth = dimension("flangeWidth", "flangeWidthLowerDeviation", "flangeWidthUpperDeviation"),
+        .cutoffWidth = p.n("cutoffWidth"),
+        .trimAllowance = p.n("trimAllowance"),
+        .frontFacingAllowance = p.n("frontFacingAllowance"),
+        .chuckClearance = p.n("chuckClearance"),
+        .gripLength = p.n("gripLength"),
+        .stockDiameter = p.n("stockDiameter"),
+        .stockBore = p.n("stockBore"),
+        .clearanceX = p.n("clearanceX"),
+        .blankOverhang = p.n("blankOverhang"),
+        .blankLength = p.n("blankLength"),
+        .autoBlankOverhang = p.b("autoBlankOverhang"),
+        .autoBlankLength = p.b("autoBlankLength"),
+    });
+    return {.stockLength = c.stockLength,
+            .cutLength = c.cutLength,
+            .clearOut = c.clearOut,
+            .clearIn = c.clearIn,
+            .boreEntryDiameter = c.boreEntryDiameter,
+            .targetBoreDiameter = c.targetBoreDiameter,
+            .targetCounterboreDiameter = c.targetCounterboreDiameter,
+            .targetFlangeDiameter = c.targetFlangeDiameter,
+            .targetLength = c.targetLength,
+            .targetCounterboreDepth = c.targetCounterboreDepth,
+            .cutoffWidth = c.cutoffWidth,
+            .partingFrontZ = c.partingFrontZ,
+            .partingBackZ = c.partingBackZ,
+            .jawsFrontZ = c.jawsFrontZ,
+            .rawStockLength = c.rawStockLength,
+            .stockOverhang = c.stockOverhang,
+            .gripLength = c.gripLength,
+            .chuckClearance = c.chuckClearance,
+            .secondClampStart = c.secondClampStart,
+            .secondClampEnd = c.secondClampEnd,
+            .softJawPocketDiameter = c.softJawPocketDiameter,
+            .softJawPocketDepth = c.softJawPocketDepth,
+            .targetBodyDiameter = c.targetBodyDiameter,
+            .targetFlangeWidth = c.targetFlangeWidth};
 }
 static bool validText(const QJsonValue& value, int maximum, bool required)
 {
