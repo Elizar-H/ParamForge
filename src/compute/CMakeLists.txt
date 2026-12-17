@@ -21,6 +21,7 @@ add_library(ParamForge.Compute STATIC
     wire_number.h wire_number.cpp
     tolerance_math.h tolerance_math.cpp
     nc_plan.h nc_words.h nc_words.cpp
+    nc_verify.h nc_verify.cpp
     nc_post.h nc_post.cpp
     sha256.h sha256.cpp)
 target_compile_features(ParamForge.Compute PUBLIC cxx_std_20)
@@ -39,7 +40,9 @@ if(BUILD_TESTING)
         ../../tests/compute/stock_setup_tests.inc
         ../../tests/compute/tolerance_math_tests.inc
         ../../tests/compute/nc_words_tests.inc
-        ../../tests/compute/profile_setup_tests.inc)
+        ../../tests/compute/profile_setup_tests.inc
+        ../../tests/compute/nc_post_tests.inc
+        ../../tests/compute/nc_verify_tests.inc)
     target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.Compute)
     set_target_properties(ParamForge.Compute.Tests PROPERTIES FOLDER "Tests"
         AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)

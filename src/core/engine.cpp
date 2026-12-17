@@ -1,5 +1,6 @@
 #include "engine.h"
 #include "card_additions.h"
+#include "compute/sha256.h"
 #include "compute/stock_setup.h"
 #include "planning.h"
 #include "postprocessor.h"
@@ -7,7 +8,6 @@
 #include "tooling.h"
 #include "turning_profile.h"
 #include "verifier.h"
-#include <QCryptographicHash>
 #include <QJsonDocument>
 #include <cmath>
 #include <stdexcept>
@@ -291,14 +291,10 @@ Generation generate(const Parameters& input)
         profile.remove("rightFaceName");
         activeParameters.insert("turning", profile);
     }
-    project.id =
-        "V-" + QString::fromLatin1(
-                   QCryptographicHash::hash(QByteArray(Version) + "|" +
-                                                QJsonDocument(activeParameters).toJson(QJsonDocument::Compact),
-                                            QCryptographicHash::Sha256)
-                       .toHex()
-                       .left(16)
-                       .toUpper());
+    const auto canonical = QByteArray(Version) + "|" +
+                           QJsonDocument(activeParameters).toJson(QJsonDocument::Compact);
+    const auto digest = compute::sha256({canonical.constData(), static_cast<std::size_t>(canonical.size())});
+    project.id = "V-" + QString::fromStdString(compute::sha256Hex(digest).substr(0, 16));
     if (!hasProfile(input))
         plans = {firstSetup(project.parameters, project.calculations), secondSetup(project.parameters, project.calculations)};
     try

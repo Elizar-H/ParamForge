@@ -1,10 +1,13 @@
 #include "compute/axial_profile.h"
 #include "compute/axial_stock.h"
 #include "compute/errors.h"
+#include "compute/nc_post.h"
+#include "compute/nc_verify.h"
 #include "compute/nc_words.h"
 #include "compute/numerics.h"
 #include "compute/passes.h"
 #include "compute/profile_setup.h"
+#include "compute/sha256.h"
 #include "compute/stock_setup.h"
 #include "compute/tolerance_math.h"
 
@@ -339,6 +342,8 @@ void stockAgainstUnitCells()
 #include "tolerance_math_tests.inc"
 #include "nc_words_tests.inc"
 #include "profile_setup_tests.inc"
+#include "nc_post_tests.inc"
+#include "nc_verify_tests.inc"
 } // namespace
 
 int main()
@@ -364,6 +369,8 @@ int main()
     run("numeric tolerance table and deviations", toleranceMath);
     run("NC block lexing", ncWords);
     run("profiled stock and setup", profileSetupCalculation);
+    run("native NC wire and revision", ncPostWire);
+    run("NC modal verification", ncVerifyModal);
     std::cout << "ParamForge.Compute: " << assertions << " assertions, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }
