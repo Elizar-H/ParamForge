@@ -4,15 +4,19 @@
 #include "tolerances.h"
 #include "compute/axial_metric.h"
 #include "compute/profile_cut_check.h"
+#include "compute/profile_preparation.h"
+#include "compute/profile_dimensions.h"
 #include "compute/profile_setup.h"
 #include <QHash>
-#include <QSet>
+#include <QRegularExpression>
 #include <algorithm>
 #include <iterator>
 #include <tuple>
 #include <cmath>
 #include <numbers>
 #include <stdexcept>
+#include <unordered_map>
+#include <utility>
 
 namespace pf
 {
@@ -61,15 +65,45 @@ ProfileSize decodeSize(const QJsonObject& o)
 {
     return {numeric(o, "nominal"), numeric(o, "lower"), numeric(o, "upper"), stringValue(o, "grade")};
 }
-void applyGrade(ProfileSize& s, bool diameter, bool inner)
+std::optional<compute::ProfileGrade> parseProfileGrade(const QString& designation)
 {
-    if (s.grade.isEmpty())
-        return;
-    Dimension rule;
-    rule.positions = diameter ? (inner ? QStringList{"H", "JS"} : QStringList{"h", "js"}) : QStringList{"IT"};
-    const auto dev = deviations(rule, s.nominal, s.grade);
-    s.lower = dev.first;
-    s.upper = dev.second;
+    if (designation.isEmpty())
+        return std::nullopt;
+    static const QRegularExpression pattern("^(H|h|JS|js|IT)([6-9]|1[0-6])$");
+    const auto match = pattern.match(designation);
+    if (!match.hasMatch())
+        invalid(QStringLiteral("Недопустимое обозначение допуска для выбранного размера."));
+    using Position = compute::TolerancePosition;
+    const auto symbol = match.captured(1);
+    const auto position = symbol == "H" ? Position::Hole
+                          : symbol == "h" ? Position::Shaft
+                          : symbol == "JS" ? Position::SymmetricHole
+                          : symbol == "js" ? Position::SymmetricShaft
+                                           : Position::Standard;
+    return compute::ProfileGrade{position, match.captured(2).toInt()};
+}
+
+compute::ProfileGeometry sizeGeometry(const TurningProfile& profile, bool needsIdentity)
+{
+    const auto identity = [&](const QString& id) -> std::string
+    {
+        if (!needsIdentity || id.isEmpty())
+            return {};
+        // These keys are only compared for equality. Preserve even unmatched
+        // UTF-16 surrogates instead of merging distinct IDs on a UTF-8 replacement.
+        const auto* text = id.utf16();
+        return {reinterpret_cast<const char*>(text), static_cast<std::size_t>(id.size()) * sizeof(*text)};
+    };
+    const auto size = [](const ProfileSize& value) { return compute::SizeSpec{value.nominal, value.lower, value.upper}; };
+    const auto chain = [&](const QVector<Land>& lands)
+    {
+        std::vector<compute::AxialLand> result;
+        result.reserve(static_cast<std::size_t>(lands.size()));
+        for (const auto& land : lands)
+            result.push_back({identity(land.id), size(land.diameter), size(land.length), {}, {}});
+        return result;
+    };
+    return {chain(profile.outer), chain(profile.inner), profile.firstEndLeft, identity(profile.derivedBoreId)};
 }
 } // namespace
 double SurfaceCut::spindleRpm(double diameter, double limit) const
@@ -260,22 +294,27 @@ TurningProfile::BorePassEnd TurningProfile::borePassEnd(const QString& surface, 
 }
 void TurningProfile::resolveSizes()
 {
-    for (auto* chain : {&outer, &inner})
-        for (auto& l : *chain)
-        {
-            applyGrade(l.diameter, true, chain == &inner);
-            if (chain == &outer || !derivedBoreLength(l.id))
-                applyGrade(l.length, false, false);
-        }
-    if (!inner.isEmpty())
+    using Chain = compute::ProfileLandChain;
+    using Slot = compute::ProfileSizeSlot;
+    auto geometry = sizeGeometry(*this, true);
+    const auto targetSize = [&](Chain chain, std::size_t index, Slot slot) -> ProfileSize&
     {
-        auto& remainder = inner[derivedBoreIndex()];
-        double length = total();
-        for (const auto& segment : inner)
-            if (segment.id != remainder.id)
-                length -= segment.length.nominal;
-        remainder.length = {roundTo(length), 0, 0, {}};
-    }
+        auto& land = (chain == Chain::Outer ? outer : inner)[static_cast<qsizetype>(index)];
+        return slot == Slot::Diameter ? land.diameter : land.length;
+    };
+    compute::resolveProfileDimensions(geometry,
+        [&](Chain chain, std::size_t index, Slot slot) { return parseProfileGrade(targetSize(chain, index, slot).grade); },
+        [&](const compute::ProfileSizeChange& change)
+        {
+            auto& size = targetSize(change.chain, change.index, change.slot);
+            if (change.source == compute::ProfileSizeSource::ClosingBore)
+                size = {change.size.nominal, change.size.lower, change.size.upper, {}};
+            else
+            {
+                size.lower = change.size.lower;
+                size.upper = change.size.upper;
+            }
+        });
 }
 std::optional<TurningProfile> TurningProfile::movedEdge(const QString& id, bool diameter, double nominal) const
 {
@@ -325,24 +364,8 @@ std::optional<TurningProfile> TurningProfile::movedEdge(const QString& id, bool 
     {
         return {};
     }
-    for (const auto* lands : {&result.outer, &result.inner})
-        for (const auto& land : *lands)
-            if (land.length.nominal < .001 || land.length.nominal > 10000)
-                return {};
-    double a = 0;
-    for (const auto& od : std::as_const(result.outer))
-    {
-        const double end = roundTo(a + od.length.nominal);
-        double b = 0;
-        for (const auto& bore : std::as_const(result.inner))
-        {
-            const double last = roundTo(b + bore.length.nominal);
-            if (a <= last && b <= end && bore.diameter.nominal >= od.diameter.nominal)
-                return {};
-            b = last;
-        }
-        a = end;
-    }
+    if (!compute::editorAllowsNominalProfile(sizeGeometry(result, false)))
+        return {};
     if (!profileChamferProblems(result).isEmpty())
         return {};
     return result;
@@ -645,19 +668,16 @@ void TurningProfile::changeFirstEnd(const Parameters& p)
 }
 double TurningProfile::largestOuterLimit() const
 {
-    double limit = 0;
-    for (const auto& land : outer)
-        limit = std::max(limit, land.diameter.nominal + land.diameter.upper);
-    return limit;
+    return compute::detail::largestOuterLimitAt(static_cast<std::size_t>(outer.size()), [&](std::size_t i)
+    {
+        const auto& diameter = outer.at(static_cast<qsizetype>(i)).diameter;
+        return diameter.nominal + diameter.upper;
+    });
 }
 double TurningProfile::smallestBoreTarget() const
 {
-    if (inner.isEmpty())
-        return 0;
-    double bore = inner.front().diameter.aim();
-    for (const auto& land : inner)
-        bore = std::min(bore, land.diameter.aim());
-    return bore;
+    return compute::detail::smallestBoreTargetAt(static_cast<std::size_t>(inner.size()),
+        [&](std::size_t i) { return inner.at(static_cast<qsizetype>(i)).diameter.aim(); });
 }
 double TurningProfile::suggestedOpening() const
 {
@@ -759,81 +779,93 @@ QHash<QString, SplitBore> splitBores(const TurningProfile& pr, const Parameters&
     return result;
 }
 
+static compute::ProfileBlankInput blankInput(const Parameters& p)
+{
+    return {
+        .stockDiameter = p.n("stockDiameter"),
+        .stockBore = p.n("stockBore"),
+        .trimAllowance = p.n("trimAllowance"),
+        .cutoffWidth = p.n("cutoffWidth"),
+        .frontFacingAllowance = p.n("frontFacingAllowance"),
+        .clearanceX = p.n("clearanceX"),
+        .clearanceZ = p.n("clearanceZ"),
+        .chuckClearance = p.n("chuckClearance"),
+        .gripLength = p.n("gripLength"),
+        .blankOverhang = p.n("blankOverhang"),
+        .blankLength = p.n("blankLength"),
+        .autoStockDiameter = p.b("autoStockDiameter"),
+        .autoStockBore = p.b("autoStockBore"),
+        .autoBlankOverhang = p.b("autoBlankOverhang"),
+        .autoBlankLength = p.b("autoBlankLength"),
+    };
+}
+
+static void restoreProfileCutOrder(TurningProfile& pr, const std::vector<compute::ProfilePlanCut>& cuts)
+{
+    // Reuse the original Qt records so names, identifiers and dormant fields
+    // are not normalized by encoding them back from the calculation model.
+    std::unordered_map<std::string, std::vector<qsizetype>> bySurface;
+    bySurface.reserve(static_cast<std::size_t>(pr.cuts.size()));
+    for (qsizetype i = 0; i < pr.cuts.size(); ++i)
+        bySurface[pr.cuts[i].surface.toStdString()].push_back(i);
+
+    QVector<SurfaceCut> ordered;
+    ordered.reserve(static_cast<qsizetype>(cuts.size()));
+    for (const auto& cut : cuts)
+    {
+        auto& candidates = bySurface.at(cut.surface);
+        if (candidates.empty())
+            throw std::logic_error("Порядок переходов не соответствует исходным поверхностям.");
+        auto chosen = candidates.begin();
+        if (candidates.size() > 1)
+        {
+            const auto same = std::ranges::find_if(candidates, [&](qsizetype index)
+            {
+                const auto old = makeProfilePlanCut(pr.cuts[index]);
+                return old.tool == cut.tool && old.finishPass == cut.finishPass && old.depth == cut.depth &&
+                       old.feed == cut.feed && old.finishFeed == cut.finishFeed && old.speed == cut.speed &&
+                       old.finishTool == cut.finishTool && old.fixedRpm == cut.fixedRpm;
+            });
+            if (same != candidates.end())
+                chosen = same;
+        }
+        auto record = pr.cuts[*chosen];
+        candidates.erase(chosen);
+        if (record.setup.toStdString() != cut.setup)
+            record.setup = QString::fromStdString(cut.setup);
+        ordered.append(std::move(record));
+    }
+    pr.cuts = std::move(ordered);
+}
+
 static void assignSetups(TurningProfile& pr, const Parameters& p)
 {
-    const auto canMachine = [&](const SurfaceCut& cut, const Calculations& c)
-    {
-        for (const auto& id : cut.assignedTools())
-        {
-            const auto* tool = pr.tool(id);
-            if (!tool || !tool->fitsStockOpening(c))
-                return false;
-        }
-        return setupProblems(pr, cut, p, c).isEmpty();
-    };
-    // Moving an outside cut can also change which finished cylinder is gripped after the flip.
-    const auto unavailable = [&](const Calculations& c)
-    {
-        QSet<QString> failed;
-        for (const auto& cut : pr.cuts)
-            if (pr.land(cut.surface) && !canMachine(cut, c))
-                failed.insert(cut.surface);
-        return failed;
-    };
-    auto failed = unavailable(profileCalculations(p, pr));
-    bool improved;
-    do
-    {
-        improved = false;
-        for (auto& cut : pr.cuts)
-        {
-            if (!failed.contains(cut.surface))
-                continue;
-            const auto old = cut.setup;
-            const auto other = old == "010" ? QStringLiteral("020") : QStringLiteral("010");
-            if (!canApproach(pr, cut.surface, other))
-                continue;
-            cut.setup = other;
-            const auto fixture = profileCalculations(p, pr);
-            if (!canMachine(cut, fixture))
-            {
-                cut.setup = old;
-                continue;
-            }
-            const auto candidate = unavailable(fixture);
-            if (failed.contains(candidate))
-            {
-                failed = candidate;
-                improved = true;
-            }
-            else
-                cut.setup = old;
-        }
-    } while (improved && !failed.isEmpty());
-    pr.orderCuts();
+    auto model = makeProfilePlanModel(pr);
+    compute::assignProfileSetups(model, blankInput(p));
+    restoreProfileCutOrder(pr, model.cuts);
 }
 
 Parameters resolveProfile(Parameters p)
 {
     auto pr = profileOf(p);
     pr.resolveSizes();
-    pr.orderCuts();
+    const auto prepared = compute::resolveProfileBlank(makeProfilePlanModel(pr), blankInput(p));
+    restoreProfileCutOrder(pr, prepared.model.cuts);
     if (pr.outer.isEmpty())
     {
         p.set("turning", pr.json());
         return p;
     }
-    if (p.b("autoStockDiameter"))
-        p.set("stockDiameter", std::ceil(pr.largestOuterLimit() + ProfileOuterStockAllowance));
-    if (p.b("autoStockBore"))
-        p.set("stockBore", pr.suggestedOpening());
-    assignSetups(pr, p);
+    if (prepared.blank.autoStockDiameter)
+        p.set("stockDiameter", prepared.blank.stockDiameter);
+    if (prepared.blank.autoStockBore)
+        p.set("stockBore", prepared.blank.stockBore);
     p.set("turning", pr.json());
-    const auto c = profileCalculations(p, pr);
-    p.set("blankLength", c.rawStockLength);
-    p.set("blankOverhang", c.stockOverhang);
+    p.set("blankLength", prepared.blank.blankLength);
+    p.set("blankOverhang", prepared.blank.blankOverhang);
     return p;
 }
+
 std::optional<Calculations> oppositeGrip(const TurningProfile& pr, const Parameters& p)
 {
     auto alternate = pr;
@@ -884,58 +916,7 @@ QString profileGripProblem(const TurningProfile& pr, const Calculations& c, cons
 }
 Calculations profileCalculations(const Parameters& p, const TurningProfile& pr)
 {
-    const auto targetLength = pr.total(true);
-    const auto size = [](const ProfileSize& spec) { return compute::SizeSpec{spec.nominal, spec.lower, spec.upper}; };
-    const auto chamfer = [](const Chamfer& edge) { return compute::ChamferSpec{edge.axial, edge.radial}; };
-
-    // Keep the first matching interior surface as in TurningProfile::externalGroove,
-    // without calculating the diameters of bands that the first-fit algorithm never reaches.
-    QHash<QString, std::size_t> grooveCenters;
-    for (qsizetype i = 1; i + 1 < pr.outer.size(); ++i)
-        if (!grooveCenters.contains(pr.outer[i].id))
-            grooveCenters.insert(pr.outer[i].id, static_cast<std::size_t>(i));
-    QSet<QString> firstSetupSurfaces;
-    for (const auto& cut : pr.cuts)
-        if (cut.setup == "010")
-            firstSetupSurfaces.insert(cut.surface);
-
-    std::vector<compute::ProfileGripLand> outer;
-    outer.reserve(static_cast<std::size_t>(pr.outer.size()));
-    for (const auto& land : pr.outer)
-    {
-        const auto [begin, end] = pr.span(land.id);
-        const auto center = grooveCenters.constFind(land.id);
-        outer.push_back({begin, end, size(land.diameter), chamfer(land.frontChamfer), chamfer(land.backChamfer),
-                         firstSetupSurfaces.contains(land.id), center == grooveCenters.cend()
-                             ? std::nullopt : std::optional<std::size_t>(*center)});
-    }
-
-    std::optional<compute::ProfileDrillPoint> drill;
-    if (pr.needsDrilling(p))
-    {
-        if (const auto* tool = pr.tool(pr.drilling.tool); tool && tool->drill)
-            drill = compute::ProfileDrillPoint{tool->drill->diameter, tool->drill->angle};
-    }
-
-    const auto c = compute::calculateProfileSetup({
-        .targetLength = targetLength,
-        .outer = outer,
-        .lastBoreDiameter = pr.inner.isEmpty() ? std::nullopt : std::optional(size(pr.inner.last().diameter)),
-        .drill = drill,
-        .trimAllowance = p.n("trimAllowance"),
-        .cutoffWidth = p.n("cutoffWidth"),
-        .frontFacingAllowance = p.n("frontFacingAllowance"),
-        .stockDiameter = p.n("stockDiameter"),
-        .stockBore = p.n("stockBore"),
-        .clearanceX = p.n("clearanceX"),
-        .clearanceZ = p.n("clearanceZ"),
-        .chuckClearance = p.n("chuckClearance"),
-        .inputGripLength = p.n("gripLength"),
-        .blankOverhang = p.n("blankOverhang"),
-        .blankLength = p.n("blankLength"),
-        .autoBlankOverhang = p.b("autoBlankOverhang"),
-        .autoBlankLength = p.b("autoBlankLength"),
-    });
+    const auto c = compute::profileSetupFor(makeProfilePlanModel(pr), blankInput(p));
     return {
         .stockLength = c.stockLength,
         .cutLength = c.cutLength,

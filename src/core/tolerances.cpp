@@ -1,12 +1,10 @@
 #include "tolerances.h"
+#include "compute/sleeve_readiness.h"
 #include "compute/tolerance_math.h"
-#include "engine.h"
+#include "sleeve_input_adapter.h"
 #include "tooling.h"
 #include "turning_profile.h"
 #include <QRegularExpression>
-#include <algorithm>
-#include <initializer_list>
-#include <cmath>
 #include <stdexcept>
 
 namespace pf
@@ -56,49 +54,31 @@ Parameters setTolerance(Parameters p, const QString& key, const QString& designa
 double minimumStockDiameter(const Parameters& parameters)
 {
     const auto p = resolveTolerances(parameters);
-    return roundedDimensionSum({target(p.n("flangeDiameter"), p.n("flangeLowerDeviation"), p.n("flangeUpperDeviation")),
-                                p.n("finishAllowance"), p.n("finishAllowance"), .1});
+    return compute::minimumSleeveStockDiameter(sleeve_detail::geometryInput(p).flangeDiameter, p.n("finishAllowance"));
 }
 std::pair<double, double> boreLimits(const Parameters& parameters)
 {
     const auto p = resolveTolerances(parameters);
-    const auto minimum = dimensionTicks(boringTool(p).minBore) + 2 * dimensionTicks(p.n("clearanceX"));
-    const auto maximum =
-        dimensionTicks(target(p.n("boreDiameter"), p.n("boreLowerDeviation"), p.n("boreUpperDeviation"))) -
-        2 * dimensionTicks(p.n("finishAllowance")) - dimensionTicks(.1);
-    return {static_cast<double>(minimum) / 10000, static_cast<double>(maximum) / 10000};
+    return compute::sleeveBoreLimits(sleeve_detail::geometryInput(p).boreDiameter, boringTool(p).minBore,
+                                    p.n("clearanceX"), p.n("finishAllowance"));
 }
 Parameters resolveStock(Parameters p)
 {
     if (hasProfile(p))
         return resolveProfile(p);
     p = resolveTolerances(p);
-    bool axialValid = true;
-    for (const auto& key : {"length", "lengthLowerDeviation", "lengthUpperDeviation", "trimAllowance", "cutoffWidth",
-                            "frontFacingAllowance", "gripLength", "chuckClearance", "blankLength", "blankOverhang"})
-        axialValid &= std::isfinite(p.n(key)) && std::abs(p.n(key)) <= 10000;
-    if (axialValid)
+    auto blank = sleeve_detail::stockInput(p);
+    if (compute::resolveSleeveAxialBlank(blank))
     {
-        const auto c = calculate(p);
-        p.set("blankLength", c.rawStockLength);
-        p.set("blankOverhang", c.stockOverhang);
+        p.set("blankLength", blank.blankLength);
+        p.set("blankOverhang", blank.blankOverhang);
     }
-    if (!p.b("autoStockDiameter") && !p.b("autoStockBore"))
-        return p;
-    const auto usable = [&](std::initializer_list<const char*> keys)
-    {
-        return std::all_of(keys.begin(), keys.end(), [&](const char* key)
-        {
-            return std::isfinite(p.n(key)) && std::abs(p.n(key)) <= 10000;
-        });
-    };
-    if (p.b("autoStockDiameter") && usable({"flangeDiameter", "flangeLowerDeviation", "flangeUpperDeviation", "finishAllowance"}))
-        p.set("stockDiameter", std::ceil(std::max(p.n("flangeDiameter") + 4, minimumStockDiameter(p))));
-    if (p.b("autoStockBore") && usable({"boreDiameter", "boreLowerDeviation", "boreUpperDeviation", "finishAllowance", "clearanceX"}))
-    {
-        const auto [minimum, maximum] = boreLimits(p);
-        p.set("stockBore", std::max(minimum, std::floor(std::min(p.n("boreDiameter") - 2, maximum))));
-    }
+    const auto finish = p.n("finishAllowance");
+    if (p.b("autoStockDiameter") && compute::sleeveAutomaticDiameterUsable(blank, finish))
+        p.set("stockDiameter", compute::automaticSleeveStockDiameter(blank.flangeDiameter, finish));
+    if (p.b("autoStockBore") && compute::sleeveAutomaticBoreUsable(blank, finish))
+        p.set("stockBore", compute::automaticSleeveStockBore(blank.boreDiameter, boringTool(p).minBore,
+                                                           blank.clearanceX, finish));
     return p;
 }
 } // namespace pf

@@ -1,9 +1,8 @@
 #include "profile_plan_adapter.h"
 #include "card_additions.h"
-#include "compute/profile_route.h"
+#include "compute/profile_preparation.h"
 #include "geometry.h"
 #include "turning_profile.h"
-#include <utility>
 
 namespace pf
 {
@@ -28,6 +27,8 @@ compute::ProfilePlanInput profileReleaseFields(const Parameters& p, const Calcul
         .secondSetupId = operationNumber(p, "020").toStdString(),
         .stockDiameter = p.n("stockDiameter"),
         .stockBore = p.n("stockBore"),
+        .trimAllowance = p.n("trimAllowance"),
+        .frontFacingAllowance = p.n("frontFacingAllowance"),
         .clearanceX = p.n("clearanceX"),
         .clearanceZ = p.n("clearanceZ"),
         .rpmMax = p.n("rpmMax"),
@@ -110,26 +111,12 @@ compute::ProfilePlanInput makeProfilePlanInput(const Parameters& p, const Calcul
     const auto split = splitBores(pr, p, c);
     auto input = profileReleaseFields(p, c);
     input.model = makeProfilePlanModel(pr, true);
-    input.trimAllowance = p.n("trimAllowance");
-    input.frontFacingAllowance = p.n("frontFacingAllowance");
     input.finishAllowance = p.n("finishAllowance");
 
     input.split.reserve(static_cast<std::size_t>(split.size()));
     for (auto it = split.cbegin(); it != split.cend(); ++it)
         input.split.emplace(it.key().toStdString(), compute::ProfileSplitBore{it->frontDepth, it->backDepth, it->overlap});
-    if (!input.split.empty())
-    {
-        auto& cuts = input.model.cuts;
-        const auto assigned = cuts.size();
-        for (std::size_t i = 0; i < assigned; ++i)
-            if (input.split.contains(cuts[i].surface))
-            {
-                auto cut = cuts[i];
-                cut.setup = cut.setup == "010" ? "020" : "010";
-                cuts.push_back(std::move(cut));
-            }
-        compute::orderProfileCuts(input.model);
-    }
+    compute::expandBoreSplits(input.model, input.split);
     return input;
 }
 

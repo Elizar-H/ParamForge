@@ -1,5 +1,6 @@
 #include "planning.h"
 #include "card_additions.h"
+#include "compute/profile_dimensions.h"
 #include "compute/profile_geometry_validation.h"
 #include "geometry.h"
 #include "turning_profile.h"
@@ -97,15 +98,13 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
                     std::any_of(l.name.begin(), l.name.end(), [](QChar c) { return !c.isPrint() && !c.isSurrogate(); }))
                     report(l.id, "Название участка должно занимать одну строку до 45 знаков.");
                 for (const auto* size : {&l.diameter, &l.length})
-                    if (!in(size->nominal, .001, 10000) || size->lower > size->upper ||
-                        size->nominal + size->lower <= 0 ||
-                        !in(size->aim(), size->nominal + size->lower - 1.e-8, size->nominal + size->upper + 1.e-8))
+                    if (!compute::profileSizeWithinRange({size->nominal, size->lower, size->upper}))
                         report(l.id, pr.label(l.id) + ": проверьте размер и предельные отклонения.");
-                if (pr.span(l.id).second - pr.span(l.id).first <= .00001)
+                // Retain raw QString equality for duplicate or malformed IDs before checking the numerical span.
+                if (!compute::profileSpanHasPositiveLength(pr.span(l.id)))
                     report(l.id, "Длина ступени должна быть положительной.");
             }
-        const auto total = pr.total(true);
-        if (!in(total, .001, 9900))
+        if (!compute::profileTotalWithinRange(pr.total(true)))
             report("turning", "Суммарная длина находится вне диапазона расчёта.");
         compute::visitProfileToleranceIssues(geometry_detail::axialProfile(pr), !errors.isEmpty(),
             [&](const compute::GeometryIssue& issue) { errors.append(geometryError(pr, issue)); });

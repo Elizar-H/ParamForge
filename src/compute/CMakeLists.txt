@@ -16,13 +16,16 @@ add_library(ParamForge.Compute STATIC
     passes.h passes.cpp
     axial_stock.h axial_stock.cpp
     axial_profile.h axial_profile.cpp axial_metric.h
+    profile_dimensions.h profile_dimensions.cpp
     profile_geometry_validation.h profile_geometry_validation.cpp
     legacy_geometry_validation.h legacy_geometry_validation.cpp
     stock_setup.h stock_setup.cpp
+    sleeve_readiness.h sleeve_readiness.cpp
     profile_setup.h profile_setup.cpp
+    profile_preparation.h profile_preparation.cpp
     wire_number.h wire_number.cpp
     tolerance_math.h tolerance_math.cpp
-    planned_setup.h native_plan_builder.h
+    planned_setup.h native_plan_builder.h transition_metrics.h
     legacy_planning.h legacy_planning.cpp
     profile_plan_input.h profile_plan_input.cpp
     profile_route.h profile_route.cpp
@@ -46,7 +49,9 @@ if(BUILD_TESTING)
     add_executable(ParamForge.Compute.Tests
         ../../tests/compute/compute_tests.cpp
         ../../tests/compute/geometry_tests.inc
+        ../../tests/compute/profile_dimensions_tests.inc
         ../../tests/compute/stock_setup_tests.inc
+        ../../tests/compute/sleeve_readiness_tests.inc
         ../../tests/compute/tolerance_math_tests.inc
         ../../tests/compute/nc_words_tests.inc
         ../../tests/compute/profile_setup_tests.inc
@@ -58,6 +63,9 @@ if(BUILD_TESTING)
         ../../tests/compute/profile_route_tests.inc
         ../../tests/compute/profile_cut_check_tests.inc
         ../../tests/compute/profile_prepared_e2e_tests.inc
+        ../../tests/compute/profile_fixture_release_tests.inc
+        ../../tests/compute/profile_preparation_tests.inc
+        ../../tests/compute/prepared_timing_guards_tests.inc
         ../../tests/compute/fixtures/profile_step_fixtures.h
         ../../tests/compute/fixtures/profile_plan_oracle.h)
     target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.Compute)

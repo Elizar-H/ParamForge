@@ -1,6 +1,7 @@
 #include "generation.h"
 #include <charconv>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
@@ -151,7 +152,10 @@ PreparedGeneration completePrepared(const PreparedGenerationInput& request, std:
             if constexpr (std::is_same_v<std::remove_cvref_t<decltype(p)>, LegacySleeveInput>)
                 return first == p.first && second == p.second;
             else
-                return first.id == p.firstSetupId && second.id == p.secondSetupId;
+            {
+                const auto fixtures = profileSetupFixtures(p);
+                return first == fixtures[0] && second == fixtures[1];
+            }
         }, request.turning);
         if (first.flipped || !second.flipped || !setupMatches)
             throw std::invalid_argument("Порядок или данные установов не совпадают с расчётным заданием.");
@@ -191,8 +195,16 @@ PreparedGeneration completePrepared(const PreparedGenerationInput& request, std:
                 }
             double plannedTime = 0;
             for (const auto& transition : plan.transitions)
+            {
+                if (!std::isfinite(transition.cutMinutes) || transition.cutMinutes < 0)
+                {
+                    plannedTime = std::numeric_limits<double>::quiet_NaN();
+                    break;
+                }
                 plannedTime += transition.cutMinutes;
-            if (std::abs(plannedTime - actual.cutMinutes) > 1.e-9)
+            }
+            if (!std::isfinite(plannedTime) || !std::isfinite(actual.cutMinutes) ||
+                std::abs(plannedTime - actual.cutMinutes) > 1.e-9)
                 result.errors.emplace_back("Время G1 плана и УП различается.");
             checked.cutMinutes += actual.cutMinutes;
             checked.operations.push_back({std::move(plan), std::move(program), std::move(actual)});

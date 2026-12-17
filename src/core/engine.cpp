@@ -2,6 +2,7 @@
 #include "card_additions.h"
 #include "compute/generation.h"
 #include "compute/sha256.h"
+#include "compute/sleeve_readiness.h"
 #include "compute/legacy_geometry_validation.h"
 #include "planning.h"
 #include "postprocessor.h"
@@ -99,11 +100,8 @@ Verification desktopVerification(const compute::NcVerification& native)
 }
 } // namespace
 
-Calculations calculate(const Parameters& p)
+static Calculations desktopSleeveStock(const compute::SleeveStock& c)
 {
-    if (hasProfile(p))
-        return profileCalculations(p, profileOf(p));
-    const auto c = compute::calculateSleeveStock(sleeve_detail::stockInput(p));
     return {.stockLength = c.stockLength,
             .cutLength = c.cutLength,
             .clearOut = c.clearOut,
@@ -128,6 +126,13 @@ Calculations calculate(const Parameters& p)
             .softJawPocketDepth = c.softJawPocketDepth,
             .targetBodyDiameter = c.targetBodyDiameter,
             .targetFlangeWidth = c.targetFlangeWidth};
+}
+
+Calculations calculate(const Parameters& p)
+{
+    if (hasProfile(p))
+        return profileCalculations(p, profileOf(p));
+    return desktopSleeveStock(compute::calculateSleeveStock(sleeve_detail::stockInput(p)));
 }
 static bool validText(const QJsonValue& value, int maximum, bool required)
 {
@@ -194,31 +199,41 @@ QVector<Error> validate(const Parameters& input)
     }
     for (const auto& f : fields())
     {
-        const auto value = p.n(f.key);
-        if (!std::isfinite(value))
+        using Reason = compute::NumericFieldProblem;
+        const int precision = f.key.endsWith("Deviation") ? 4 : 3;
+        switch (compute::checkNumericField(p.n(f.key), f.minimum, f.maximum, precision))
+        {
+        case Reason::None: break;
+        case Reason::NonFinite:
             error(f.key, f.label + ": требуется конечное число.");
-        else if (value < f.minimum || value > f.maximum)
+            break;
+        case Reason::OutsideRange:
             error(f.key,
                   f.label + ": диапазон " + localized(f.minimum) + "…" + localized(f.maximum) + " " + f.unit + ".");
-        else
-        {
-            const int precision = f.key.endsWith("Deviation") ? 4 : 3;
-            if (std::abs(value - roundTo(value, precision)) > 1e-10)
-                error(f.key, f.label + ": слишком много знаков после запятой.");
+            break;
+        case Reason::TooManyDecimals:
+            error(f.key, f.label + ": слишком много знаков после запятой.");
+            break;
         }
     }
     if (!errors.isEmpty())
         return errors + independent;
     for (const auto& d : dimensions())
     {
-        const auto nominal = p.n(d.nominal), lo = p.n(d.lower), hi = p.n(d.upper);
-        if (hi < lo)
-            error(d.upper, "Верхнее отклонение должно быть не меньше нижнего.");
-        if (nominal + lo <= 0)
-            error(d.lower, "Нижняя граница размера должна быть положительной.");
-        const auto t = target(nominal, lo, hi);
-        if (hi >= lo && (t < nominal + lo - 1e-10 || t > nominal + hi + 1e-10))
-            error(d.upper, "В интервал допуска не попадает цель с точностью 0,001 мм.");
+        using Reason = compute::SleeveDimensionProblem;
+        for (const auto issue : compute::sleeveDimensionProblems({p.n(d.nominal), p.n(d.lower), p.n(d.upper)}))
+            switch (issue)
+            {
+            case Reason::ReversedLimits:
+                error(d.upper, "Верхнее отклонение должно быть не меньше нижнего.");
+                break;
+            case Reason::NonPositiveMinimum:
+                error(d.lower, "Нижняя граница размера должна быть положительной.");
+                break;
+            case Reason::NoReachableTarget:
+                error(d.upper, "В интервал допуска не попадает цель с точностью 0,001 мм.");
+                break;
+            }
     }
     if (!errors.isEmpty())
         return errors + independent;
@@ -231,57 +246,69 @@ QVector<Error> validate(const Parameters& input)
     reportGeometry(compute::sleeveNominalGeometryIssues(geometry));
     if (!errors.isEmpty())
         return errors + independent;
-    const auto c = calculate(p);
+    const auto stock = sleeve_detail::stockInput(p);
+    const auto native = compute::calculateSleeveStock(stock);
+    const auto c = desktopSleeveStock(native);
     if (p.n("rpmMax") != std::floor(p.n("rpmMax")))
         error("rpmMax", "Ограничение оборотов задаётся целым числом.");
     reportGeometry(compute::sleeveToleranceGeometryIssues(geometry));
-    const auto minRemoval = 2 * (p.n("finishAllowance") + .05);
-    if (p.n("stockDiameter") < minimumStockDiameter(p) - 1e-8)
-        error("stockDiameter", "Недостаточно наружного припуска на обработку буртика.");
-    if (c.targetBoreDiameter - p.n("stockBore") < minRemoval - 1e-8)
+    const auto selectedTool = toolErrors.isEmpty() ? std::optional(boringTool(p)) : std::nullopt;
+    const auto issues = compute::sleeveManufacturingProblems(stock, native,
+        {p.n("finishAllowance"), p.n("depthOutside"), p.n("depthInside"), p.n("boringOverhang")},
+        selectedTool ? std::optional(compute::SleeveBoringLimits{selectedTool->minBore}) : std::nullopt);
+    for (const auto& issue : issues)
     {
-        QString message = "Недостаточно припуска на растачивание отверстия.";
-        if (toolErrors.isEmpty())
+        using Reason = compute::SleeveManufacturingReason;
+        switch (issue.reason)
         {
-            const auto selectedTool = boringTool(p);
-            const auto requiredBore = selectedTool.minBore + 2 * p.n("clearanceX");
-            if (requiredBore > c.targetBoreDiameter - minRemoval)
-                message = "Оправка " + selectedTool.name + " требует исходное отверстие от " + localized(requiredBore) +
+        case Reason::InsufficientOutsideAllowance:
+            error("stockDiameter", "Недостаточно наружного припуска на обработку буртика.");
+            break;
+        case Reason::InsufficientBoreAllowance:
+        {
+            QString message = "Недостаточно припуска на растачивание отверстия.";
+            if (issue.obstructingOpening && selectedTool)
+                message = "Оправка " + selectedTool->name + " требует исходное отверстие от " +
+                          localized(issue.obstructingOpening->first) +
                           " мм с учётом отвода. Для этой детали нужно отверстие не больше " +
-                          localized(c.targetBoreDiameter - minRemoval) + " мм. Выберите меньшую оправку.";
+                          localized(issue.obstructingOpening->second) + " мм. Выберите меньшую оправку.";
+            error("stockBore", message);
+            break;
         }
-        error("stockBore", message);
+        case Reason::OutsideStepTooSmall:
+            error("bodyDiameter", "Перепад наружных диаметров слишком мал.");
+            break;
+        case Reason::InsideStepTooSmall:
+            error("counterboreDiameter", "Перепад внутренних диаметров слишком мал.");
+            break;
+        case Reason::FinishAllowanceExceedsDepth:
+            error("finishAllowance", "Чистовой припуск превышает глубину прохода.");
+            break;
+        case Reason::ToolCannotEnterRawOpening:
+        case Reason::ToolCannotEnterAfterClearance:
+            error(issue.reason == Reason::ToolCannotEnterRawOpening ? "stockBore" : "clearanceX",
+                  "Для " + selectedTool->name + " с радиальным отводом " + localized(p.n("clearanceX")) +
+                      " мм исходное отверстие должно быть не меньше " +
+                      localized(selectedTool->minBore + 2 * p.n("clearanceX")) + " мм.");
+            break;
+        case Reason::InsufficientBoringReach:
+            error("length",
+                  "В этом маршруте отверстие растачивается целиком в первом установе. Второй установ обрабатывает задний торец. "
+                  "При текущем вылете допустимая глубина с задним припуском — " +
+                      localized(p.n("boringOverhang") - 5) + " мм, сейчас " + localized(c.cutLength) +
+                      " мм. Двустороннее растачивание этим маршрутом не предусмотрено.");
+            break;
+        case Reason::FirstGripTooShort:
+            error("blankLength", "Длина заготовки должна быть не меньше " + localized(c.stockOverhang + 25) +
+                                     " мм: после вылета нужен участок зажима не менее 25 мм.");
+            break;
+        case Reason::ChuckClearanceTooSmall:
+            error("blankOverhang", "Вылет должен быть не меньше " +
+                                       localized(c.cutLength + c.cutoffWidth + p.n("frontFacingAllowance") + 10) +
+                                       " мм: нужно место для детали, припусков, отрезки и зазора до кулачков 10 мм.");
+            break;
+        }
     }
-    if (c.targetFlangeDiameter - c.targetBodyDiameter < minRemoval - 1e-8)
-        error("bodyDiameter", "Перепад наружных диаметров слишком мал.");
-    if (c.targetCounterboreDiameter - c.targetBoreDiameter < minRemoval - 1e-8)
-        error("counterboreDiameter", "Перепад внутренних диаметров слишком мал.");
-    if (p.n("finishAllowance") > std::min(p.n("depthOutside"), p.n("depthInside")))
-        error("finishAllowance", "Чистовой припуск превышает глубину прохода.");
-    if (toolErrors.isEmpty())
-    {
-        const auto tool = boringTool(p);
-        const auto boreMessage = "Для " + tool.name + " с радиальным отводом " + localized(p.n("clearanceX")) +
-                                 " мм исходное отверстие должно быть не меньше " +
-                                 localized(tool.minBore + 2 * p.n("clearanceX")) + " мм.";
-        if (p.n("stockBore") < tool.minBore)
-            error("stockBore", boreMessage);
-        if (c.clearIn < tool.minBore - 1e-8)
-            error("clearanceX", boreMessage);
-    }
-    if (c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
-        error("length",
-              "В этом маршруте отверстие растачивается целиком в первом установе. Второй установ обрабатывает задний торец. "
-              "При текущем вылете допустимая глубина с задним припуском — " +
-                  localized(p.n("boringOverhang") - 5) + " мм, сейчас " + localized(c.cutLength) +
-                  " мм. Двустороннее растачивание этим маршрутом не предусмотрено.");
-    if (c.gripLength < 25 - 1e-8)
-        error("blankLength", "Длина заготовки должна быть не меньше " + localized(c.stockOverhang + 25) +
-                                 " мм: после вылета нужен участок зажима не менее 25 мм.");
-    if (c.chuckClearance < 10 - 1e-8)
-        error("blankOverhang", "Вылет должен быть не меньше " +
-                                   localized(c.cutLength + c.cutoffWidth + p.n("frontFacingAllowance") + 10) +
-                                   " мм: нужно место для детали, припусков, отрезки и зазора до кулачков 10 мм.");
     reportGeometry(compute::sleeveFinishingGeometryIssues(geometry, c.secondClampEnd));
     if (p.n("feedFinish") > p.n("feedRough"))
         error("feedFinish", "Чистовая подача превышает черновую.");

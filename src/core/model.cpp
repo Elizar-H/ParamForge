@@ -1,5 +1,6 @@
 #include "model.h"
 #include "compute/numerics.h"
+#include "compute/transition_metrics.h"
 #include "compute/wire_number.h"
 #include "tolerances.h"
 #include <QFile>
@@ -228,12 +229,7 @@ QJsonObject Calculations::json() const
 double Transition::actualMaximumDepth() const
 {
     const bool facing = kind == "face";
-    double maximum = 0, previous = facing ? zStart : startDiameter;
-    for (auto current : passes)
-    {
-        maximum = std::max(maximum, std::abs(current - previous));
-        previous = current;
-    }
-    return roundTo(facing ? maximum : maximum / 2, 4);
+    return compute::actualMaximumPassDepth({passes.constData(), static_cast<std::size_t>(passes.size())},
+                                            facing ? zStart : startDiameter, facing);
 }
 } // namespace pf

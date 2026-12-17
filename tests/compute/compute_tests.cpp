@@ -11,10 +11,14 @@
 #include "compute/passes.h"
 #include "compute/profile_cut_check.h"
 #include "compute/profile_geometry_validation.h"
+#include "compute/profile_dimensions.h"
 #include "compute/profile_route.h"
 #include "compute/profile_setup.h"
+#include "compute/profile_preparation.h"
 #include "compute/sha256.h"
 #include "compute/stock_setup.h"
+#include "compute/sleeve_readiness.h"
+#include "compute/transition_metrics.h"
 #include "compute/tolerance_math.h"
 #include "compute/wire_number.h"
 #include "fixtures/profile_step_fixtures.h"
@@ -348,6 +352,7 @@ void stockAgainstUnitCells()
 }
 #include "geometry_tests.inc"
 #include "stock_setup_tests.inc"
+#include "sleeve_readiness_tests.inc"
 #include "tolerance_math_tests.inc"
 #include "nc_words_tests.inc"
 #include "profile_setup_tests.inc"
@@ -356,9 +361,13 @@ void stockAgainstUnitCells()
 #include "legacy_wire_e2e_tests.inc"
 #include "profile_geometry_validation_tests.inc"
 #include "legacy_geometry_validation_tests.inc"
+#include "profile_dimensions_tests.inc"
 #include "profile_route_tests.inc"
 #include "profile_cut_check_tests.inc"
 #include "profile_prepared_e2e_tests.inc"
+#include "profile_fixture_release_tests.inc"
+#include "profile_preparation_tests.inc"
+#include "prepared_timing_guards_tests.inc"
 } // namespace
 
 int main()
@@ -381,6 +390,7 @@ int main()
     run("axial stock unit-cell oracle", stockAgainstUnitCells);
     run("axial profile geometry", axialProfileGeometry);
     run("fixed sleeve stock/setup", sleeveStockSetup);
+    run("fixed sleeve blank selection and manufacturing readiness", sleeveReadiness);
     run("numeric tolerance table and deviations", toleranceMath);
     run("NC block lexing", ncWords);
     run("profiled stock and setup", profileSetupCalculation);
@@ -390,8 +400,12 @@ int main()
     run("profile geometry tolerance validation", profileGeometryValidation);
     run("legacy sleeve numerical geometry", legacyGeometryValidation);
     run("profile setup access and stable cut order", profileRoute);
+    run("profile dimensions, standard tolerances and axial closure", profileDimensions);
     run("profile tool demands, setup checks and bore splits", profileCutChecks);
     run("prepared genuine STEP profiles end to end", profilePreparedEndToEnd);
+    run("exact calculated fixtures for both posted profiles", profileFixtureRelease);
+    run("profile stock normalization and joint setup assignment", profilePreparation);
+    run("retained planned timings are finite and consistent", preparedTimingGuards);
     std::cout << "ParamForge.Compute: " << assertions << " assertions, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;
 }

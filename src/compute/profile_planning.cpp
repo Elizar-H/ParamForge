@@ -365,6 +365,17 @@ bool cutEndChamfer(NativePlanBuilder& b, std::string& active, int& totalPasses, 
 
 } // namespace
 
+std::array<NcSetup, 2> profileSetupFixtures(const ProfilePlanInput& input)
+{
+    const auto& c = input.stock;
+    return {{
+        {input.firstSetupId, false, input.frontFacingAllowance, c.jawsFrontZ,
+         c.gripLength, input.stockDiameter, -c.stockLength},
+        {input.secondSetupId, true, input.trimAllowance, roundTo(-c.targetLength + c.secondClampEnd),
+         c.secondClampEnd - c.secondClampStart, c.softJawPocketDiameter, -c.targetLength},
+    }};
+}
+
 std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
 {
     // The boundary has already validated the route and expanded/sorted split-bore cuts.
@@ -376,23 +387,19 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
     int totalPasses = 0;
     std::vector<PlannedSetup> plans;
     plans.reserve(2);
-    for (const bool flipped : {false, true})
+    auto fixtures = profileSetupFixtures(input);
+    for (auto& fixture : fixtures)
     {
+        const bool flipped = fixture.flipped;
         if (flipped)
         {
             outsideStock.flip(c.targetLength);
             boreStock.flip(c.targetLength);
         }
         const std::string_view setup = flipped ? "020" : "010";
-        const auto allowance = flipped ? input.trimAllowance : input.frontFacingAllowance;
+        const auto allowance = fixture.stockFrontZ;
         const double safeZ = roundTo(allowance + input.clearanceZ);
-        NativePlanBuilder b({flipped ? input.secondSetupId : input.firstSetupId,
-                             flipped,
-                             allowance,
-                             flipped ? roundTo(-c.targetLength + c.secondClampEnd) : c.jawsFrontZ,
-                             flipped ? c.secondClampEnd - c.secondClampStart : c.gripLength,
-                             flipped ? c.softJawPocketDiameter : input.stockDiameter,
-                             flipped ? -c.targetLength : -c.stockLength});
+        NativePlanBuilder b(std::move(fixture));
         b.plan.nc.profileSummary = "STEPPED PROFILE - L " + number(c.targetLength) + " MM - Z0 " +
                                    ((flipped != pr.geometry.firstEndLeft) ? "LEFT" : "RIGHT") + " DRAWING END D" +
                                    number((flipped ? pr.geometry.outer.back() : pr.geometry.outer.front()).diameter.nominal);
