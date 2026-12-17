@@ -6,6 +6,7 @@
 #include "compute/legacy_geometry_validation.h"
 #include "compute/legacy_prepare.h"
 #include "compute/meridian_curve.h"
+#include "compute/meridian_profile.h"
 #include "compute/legacy_planning.h"
 #include "compute/nc_post.h"
 #include "compute/nc_verify.h"
@@ -358,6 +359,7 @@ void stockAgainstUnitCells()
 }
 #include "geometry_tests.inc"
 #include "meridian_curve_tests.inc"
+#include "meridian_profile_tests.inc"
 #include "stock_setup_tests.inc"
 #include "sleeve_readiness_tests.inc"
 #include "tolerance_math_tests.inc"
@@ -421,6 +423,7 @@ int main()
     run("legacy sleeve numerical geometry", legacyGeometryValidation);
     run("profile shape checks and ordered editor diagnostics", profileShapeReadiness);
     run("exact analytic meridian lines, circular arcs and reflections", meridianCurves);
+    run("closed analytic meridians and continuous wall proof", meridianProfiles);
     run("profile setup access and stable cut order", profileRoute);
     run("default route, first-end reversal, and initial drill", profileRouteDefaults);
     run("shared bore-end and virtual tip reach", borePassMath);

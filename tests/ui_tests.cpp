@@ -4586,7 +4586,11 @@ class UiTests final : public QObject
         QVERIFY(detail && model && back && save && saveAs && stepExport);
         const auto verifyPreview = [&]
         {
-            QTRY_VERIFY(detail->isVisible() && model->isVisible() && back->isVisible());
+            QTRY_VERIFY(back->isVisible());
+            if (auto* toggle = w.findChild<QToolButton*>("rejectedStepDiagnosticToggle");
+                toggle && toggle->isVisible() && !toggle->isChecked())
+                toggle->click();
+            QTRY_VERIFY(detail->isVisible() && model->isVisible());
             QVERIFY(!model->pixmap().isNull());
             QVERIFY(detail->accessibleName().contains("радиус 2 мм"));
             QVERIFY(detail->accessibleDescription().contains("Не ноль станка"));
@@ -4662,6 +4666,105 @@ class UiTests final : public QObject
         QCOMPARE(w.parameters().json(), prior);
         QCOMPARE(w.windowFilePath(), source);
         QCOMPARE(sourceBytes(), bytes);
+    }
+    void stepFullAnalyticProfileShowsExactSectionAndRevolution()
+    {
+        const auto arcFile = QFINDTESTDATA("fixtures/analytic/shaft-r2.step");
+        const auto unsupported = QFINDTESTDATA("data/step/cross-drilled-shaft.step");
+        QVERIFY(!arcFile.isEmpty() && !unsupported.isEmpty());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto previous = w.parameters().json();
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(!w.openProject(arcFile));
+        auto* profile = w.findChild<QWidget*>("analyticStepProfilePreview");
+        auto* section = w.findChild<QWidget*>("analyticStepSectionCanvas");
+        auto* to2D = w.findChild<QToolButton*>("analyticStepShow2D");
+        auto* to3D = w.findChild<QToolButton*>("analyticStepShow3D");
+        auto* diagnostic = w.findChild<QToolButton*>("rejectedStepDiagnosticToggle");
+        auto* back = w.findChild<QPushButton*>("backFromStepError");
+        QVERIFY(profile && section && to2D && to3D && diagnostic && back);
+        QTRY_VERIFY(profile->isVisible() && section->isVisible() && to2D->isChecked() && diagnostic->isVisible());
+        QVERIFY(!w.currentProject().has_value() && !w.exportButton->isEnabled());
+        QCOMPARE(w.parameters().json(), previous);
+        const auto colorMatch = [](QRgb a, QRgb b)
+        {
+            return std::abs(qRed(a) - qRed(b)) + std::abs(qGreen(a) - qGreen(b)) +
+                   std::abs(qBlue(a) - qBlue(b)) < 45;
+        };
+        const auto measurePixels = [&](const QImage& image, QRgb color)
+        {
+            QRect bounds;
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x)
+                    if (colorMatch(image.pixel(x, y), color))
+                        bounds = bounds.united(QRect(x, y, 1, 1));
+            return bounds;
+        };
+        const auto draw = section->grab().toImage().convertToFormat(QImage::Format_RGB32);
+        const auto outline = measurePixels(draw, pf::ui::contourColor().rgb());
+        QVERIFY(outline.width() > 35 && outline.height() > 35);
+        const auto fillets = measurePixels(draw, pf::ui::rapidColor().rgb());
+        QVERIFY(!fillets.isEmpty());
+        // The real shaft is 60 mm, max R30. Its R2 feature lies at
+        // Z=-25..-23 and R=20..22, drawn symmetrically about the axis.
+        const auto featureX = double(fillets.center().x() - outline.left()) / outline.width();
+        const auto featureTop = double(fillets.top() - outline.top()) / outline.height();
+        const auto featureBottom = double(fillets.bottom() - outline.top()) / outline.height();
+        QVERIFY(featureX > .55 && featureX < .65);
+        QVERIFY(featureTop > .08 && featureTop < .22 && featureBottom > .78 && featureBottom < .92);
+        screenshot(w, "step-full-r2-section");
+
+        QTest::mouseClick(to3D, Qt::LeftButton);
+        auto* solid = w.findChild<QOpenGLWidget*>("analyticStepRevolvedCanvas");
+        QVERIFY(solid);
+        QTRY_VERIFY(solid->isVisible() && solid->isValid() && to3D->isChecked());
+        const auto shaded = solid->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(!shaded.isNull());
+        const auto bg = pf::ui::paper().rgb();
+        int bodyPixels = 0, filletPixels = 0;
+        for (int y = 0; y < shaded.height(); ++y)
+            for (int x = 0; x < shaded.width(); ++x)
+            {
+                const auto p = shaded.pixel(x, y);
+                bodyPixels += !colorMatch(p, bg);
+                filletPixels += qRed(p) - qGreen(p) > 30 && qRed(p) - qBlue(p) > 25;
+            }
+        QVERIFY(bodyPixels > shaded.width() * shaded.height() / 20);
+        QVERIFY(filletPixels > 25);
+        if (!output.isEmpty())
+            QVERIFY(shaded.save(QDir(output).filePath("step-full-r2-revolved.png")));
+
+        const QPointF center(solid->rect().center()), offset(48, 16);
+        QMouseEvent press(QEvent::MouseButtonPress, center, solid->mapToGlobal(center),
+                          Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent move(QEvent::MouseMove, center + offset, solid->mapToGlobal(center + offset),
+                         Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, center + offset, solid->mapToGlobal(center + offset),
+                            Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(solid, &press);
+        QApplication::sendEvent(solid, &move);
+        QApplication::sendEvent(solid, &release);
+        QVERIFY(solid->grabFramebuffer().convertToFormat(QImage::Format_RGB32) != shaded);
+        QTest::mouseClick(to2D, Qt::LeftButton);
+        QVERIFY(section->isVisible() && !solid->isVisible());
+        QVERIFY(!w.currentProject().has_value());
+
+        QTest::mouseClick(diagnostic, Qt::LeftButton);
+        QVERIFY(w.findChild<QWidget*>("rejectedStepAnalyticPreview")->isVisible());
+        QVERIFY(!profile->isVisible());
+        QTest::mouseClick(diagnostic, Qt::LeftButton);
+        QVERIFY(section->isVisible() && !diagnostic->isChecked());
+        w.resize(w.minimumSize());
+        QApplication::processEvents();
+        QVERIFY(w.rect().contains(QRect(back->mapTo(&w, QPoint()), back->size())));
+        screenshot(w, "step-full-r2-compact");
+
+        QVERIFY(!w.openProject(unsupported));
+        QVERIFY(!profile->isVisible() && !diagnostic->isVisible());
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.parameters().json(), previous);
     }
     void dropStepFromExplorer()
     {

@@ -1,6 +1,7 @@
 #pragma once
 
 #include "compute/meridian_curve.h"
+#include "compute/meridian_profile.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <optional>
@@ -19,8 +20,9 @@ struct StepReply
     QString rejection;
     QJsonArray diagnostic;
     std::optional<StepAnalyticPreview> analytic;
+    std::optional<compute::MeridianProfile> analyticProfile;
 };
-// The mere presence of analyticPreview always prevents legacy admission,
+// The mere presence of either analytic key always prevents legacy admission,
 // independent of any simultaneous outer/inner keys or missing error string.
 StepReply classifyStepReply(const QJsonObject&);
 } // namespace pf::step_detail

@@ -17,6 +17,7 @@ add_library(ParamForge.Compute STATIC
     axial_stock.h axial_stock.cpp
     axial_profile.h axial_profile.cpp axial_metric.h
     meridian_curve.h meridian_curve.cpp
+    meridian_profile.h meridian_profile.cpp
     profile_dimensions.h profile_dimensions.cpp
     profile_geometry_validation.h profile_geometry_validation.cpp
     profile_shape_readiness.h profile_shape_readiness.cpp
@@ -60,6 +61,7 @@ if(BUILD_TESTING)
         ../../tests/compute/compute_tests.cpp
         ../../tests/compute/geometry_tests.inc
         ../../tests/compute/meridian_curve_tests.inc
+        ../../tests/compute/meridian_profile_tests.inc
         ../../tests/compute/profile_dimensions_tests.inc
         ../../tests/compute/stock_setup_tests.inc
         ../../tests/compute/sleeve_readiness_tests.inc

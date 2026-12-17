@@ -62,7 +62,8 @@ target_compile_definitions(ParamForge.Core PUBLIC QT_NO_KEYWORDS PARAMFORGE_VERS
 add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp src/files/cards.cpp
     src/files/kit_location.h src/files/kit_location.cpp
     src/files/step_import.cpp src/files/step_import.h src/files/part_file.cpp src/files/part_file.h
-    src/files/step_preview_protocol.cpp src/files/step_preview_protocol.h)
+    src/files/step_preview_protocol.cpp src/files/step_preview_protocol.h
+    src/files/step_full_profile_protocol.cpp src/files/step_full_profile_protocol.h)
 add_dependencies(ParamForge.Files ParamForge.Step)
 target_link_libraries(ParamForge.Files PUBLIC ParamForge.Core PRIVATE ParamForge.Compute miniz nlohmann_json::nlohmann_json)
 if(WIN32)
@@ -70,6 +71,7 @@ if(WIN32)
 endif()
 if(PARAMFORGE_BUILD_DESKTOP)
     add_library(ParamForge.Desktop STATIC
+        src/desktop/analytic_step_view.cpp src/desktop/analytic_step_view.h
         src/desktop/documentation_view.h src/desktop/documentation_view.cpp src/desktop/documentation_steps.cpp
         src/desktop/profile_length_editor.cpp src/desktop/profile_length_editor.h
         src/desktop/profile_dimensions.cpp src/desktop/profile_dimensions.h

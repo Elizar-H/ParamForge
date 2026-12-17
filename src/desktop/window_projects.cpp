@@ -1,3 +1,4 @@
+#include "analytic_step_view.h"
 #include "core/turning_profile.h"
 #include "core/tolerances.h"
 #include <QLineEdit>
@@ -24,6 +25,7 @@
 #include <QRegularExpression>
 #include <QSettings>
 #include <QStandardPaths>
+#include <QToolButton>
 #include <QUrl>
 #include <QVBoxLayout>
 #include <QtConcurrent>
@@ -48,15 +50,15 @@ StepRead readStep(const QString& path, std::stop_token stop = {})
     {
         QByteArray source;
         auto parameters = importStep(path, &source, stop);
-        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}};
+        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}};
     }
     catch (const StepGeometryError& e)
     {
-        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview};
+        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile};
     }
     catch (const std::exception& e)
     {
-        return {{}, QString::fromUtf8(e.what()), {}, {}};
+        return {{}, QString::fromUtf8(e.what()), {}, {}, {}};
     }
 }
 QPixmap diagnosticPicture(const QJsonArray& geometry, double dpi, QSize size = {440, 245})
@@ -699,18 +701,32 @@ void Window::rejectStep(const QString& file, const StepRead& result)
         rejectedPage = new QWidget(pages);
         auto* layout = new QVBoxLayout(rejectedPage);
         layout->addStretch();
-        auto* pictures = new QHBoxLayout;
+        rejectedPictures = new QWidget(rejectedPage);
+        auto* pictures = new QHBoxLayout(rejectedPictures);
+        pictures->setContentsMargins(0, 0, 0, 0);
         pictures->setSpacing(10);
         pictures->addStretch();
-        rejectedGeometry = new QLabel(rejectedPage);
+        rejectedGeometry = new QLabel(rejectedPictures);
         rejectedGeometry->setObjectName("rejectedStepGeometry");
         rejectedGeometry->setAccessibleName(tr("Рёбра исходной модели STEP"));
         rejectedGeometry->setAlignment(Qt::AlignCenter);
         pictures->addWidget(rejectedGeometry);
-        rejectedAnalytic = new StepArcPreview(rejectedPage);
+        rejectedAnalytic = new StepArcPreview(rejectedPictures);
         pictures->addWidget(rejectedAnalytic, 0, Qt::AlignVCenter);
         pictures->addStretch();
-        layout->addLayout(pictures);
+        layout->addWidget(rejectedPictures);
+        rejectedProfile = new AnalyticStepView(rejectedPage);
+        layout->addWidget(rejectedProfile, 1, Qt::AlignHCenter);
+        rejectedDiagnosticToggle = new QToolButton(rejectedPage);
+        rejectedDiagnosticToggle->setObjectName("rejectedStepDiagnosticToggle");
+        rejectedDiagnosticToggle->setCheckable(true);
+        layout->addWidget(rejectedDiagnosticToggle, 0, Qt::AlignCenter);
+        connect(rejectedDiagnosticToggle, &QToolButton::clicked, this, [this](bool diagnostics)
+        {
+            rejectedPictures->setVisible(diagnostics);
+            rejectedProfile->setVisible(!diagnostics);
+            rejectedDiagnosticToggle->setText(diagnostics ? tr("К профилю STEP") : tr("Диагностика исходной модели"));
+        });
         rejectedMessage = new QLabel(rejectedPage);
         rejectedMessage->setTextFormat(Qt::PlainText);
         rejectedMessage->setWordWrap(true);
@@ -728,6 +744,15 @@ void Window::rejectStep(const QString& file, const StepRead& result)
                                                   hasDetail ? QSize(244, 180) : QSize(440, 245)));
     rejectedGeometry->setVisible(!result.preview.isEmpty());
     rejectedAnalytic->setDetail(result.analyticPreview);
+    if (!result.analyticProfile)
+        rejectedProfile->clear();
+    const bool full = result.analyticProfile && rejectedProfile->setProfile(*result.analyticProfile);
+    const bool diagnostics = hasDetail || !result.preview.isEmpty();
+    rejectedProfile->setVisible(full);
+    rejectedPictures->setVisible(!full && diagnostics);
+    rejectedDiagnosticToggle->setChecked(false);
+    rejectedDiagnosticToggle->setText(tr("Диагностика исходной модели"));
+    rejectedDiagnosticToggle->setVisible(full && diagnostics);
     rejectedMessage->setText(QFileInfo(file).fileName() + "\n" + rejectedStep);
     pages->setCurrentWidget(rejectedPage);
     updateDocumentActions();

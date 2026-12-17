@@ -22,12 +22,14 @@ class ProfileView;
 class DocumentationView;
 class NavigationSidebar;
 class StepArcPreview;
+class AnalyticStepView;
 struct StepRead
 {
     std::optional<PartFile> part;
     QString error;
     QJsonArray preview;
     std::optional<step_detail::StepAnalyticPreview> analyticPreview;
+    std::optional<compute::MeridianProfile> analyticProfile;
 };
 
 // STEP parsing can run while the widgets are being constructed.
@@ -149,8 +151,11 @@ class Window final : public QMainWindow
     QLabel* rejectedMessage = nullptr;
     void rejectStep(const QString& file, const StepRead& result);
     void dismissStepError();
+    QWidget* rejectedPictures = nullptr;
     QLabel* rejectedGeometry = nullptr;
     StepArcPreview* rejectedAnalytic = nullptr;
+    AnalyticStepView* rejectedProfile = nullptr;
+    QToolButton* rejectedDiagnosticToggle = nullptr;
     Parameters savedBase;
     QByteArray sourceStep;
     QMenu* recentMenu = nullptr;

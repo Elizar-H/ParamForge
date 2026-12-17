@@ -1,4 +1,5 @@
 #include "step_preview_protocol.h"
+#include "step_full_profile_protocol.h"
 #include <utility>
 
 namespace pf::step_detail
@@ -51,15 +52,16 @@ std::optional<StepAnalyticPreview> decode(const QJsonValue& value)
 
 StepReply classifyStepReply(const QJsonObject& data)
 {
-    if (data.contains("analyticPreview"))
+    if (data.contains("analyticPreview") || data.contains("analyticProfile"))
     {
         auto preview = decode(data.value("analyticPreview"));
+        auto profile = decodeAnalyticProfile(data.value("analyticProfile"));
         auto rejection = data.value("error").toString();
         rejection.replace(QChar(u'\0'), QChar(u' ')); // runtime_error transport is NUL-terminated.
         if (rejection.trimmed().isEmpty())
-            rejection = preview ? QStringLiteral("В STEP распознана дуга. Доступен только просмотр; УП и карты не формируются.")
+            rejection = preview || profile ? QStringLiteral("В STEP распознана дуга. Доступен только просмотр; УП и карты не формируются.")
                                 : QStringLiteral("Модуль STEP вернул некорректный предпросмотр дуги. УП не сформирована.");
-        return {{}, std::move(rejection), data.value("preview").toArray(), std::move(preview)};
+        return {{}, std::move(rejection), data.value("preview").toArray(), std::move(preview), std::move(profile)};
     }
     if (data.contains("error"))
     {
@@ -67,8 +69,8 @@ StepReply classifyStepReply(const QJsonObject& data)
         rejection.replace(QChar(u'\0'), QChar(u' ')); // runtime_error transport is NUL-terminated.
         if (rejection.trimmed().isEmpty())
             rejection = QStringLiteral("Модуль STEP не распознал геометрию. УП не сформирована.");
-        return {{}, std::move(rejection), data.value("preview").toArray(), {}};
+        return {{}, std::move(rejection), data.value("preview").toArray(), {}, {}};
     }
-    return {data, {}, {}, {}};
+    return {data, {}, {}, {}, {}};
 }
 } // namespace pf::step_detail

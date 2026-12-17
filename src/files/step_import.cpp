@@ -54,7 +54,8 @@ static QJsonObject runStepModule(const QStringList& arguments, const QByteArray&
     const auto data = QJsonDocument::fromJson(out.mid(marker + 9).trimmed()).object();
     auto reply = step_detail::classifyStepReply(data);
     if (!reply.rejection.isEmpty())
-        throw StepGeometryError(reply.rejection, std::move(reply.diagnostic), std::move(reply.analytic));
+        throw StepGeometryError(reply.rejection, std::move(reply.diagnostic), std::move(reply.analytic),
+                                std::move(reply.analyticProfile));
     if (cad.exitCode() != 0 || reply.linear.isEmpty())
         throw std::runtime_error("Модуль STEP вернул некорректный результат.");
     return reply.linear;

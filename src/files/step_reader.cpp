@@ -1,4 +1,5 @@
 #include "step_analytic_preview.h"
+#include "step_analytic_profile.h"
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -179,7 +180,8 @@ nlohmann::json previewEdges(const TopoDS_Shape& shape, const TopoDS_Face& suspec
     return drawing;
 }
 nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
-                         std::optional<pf_step::FilletDetail>& detail)
+                         std::optional<pf_step::FilletDetail>& detail,
+                         std::optional<pf_step::AnalyticProfile>& profile)
 {
     STEPControl_Reader reader;
     if (reader.ReadStream("part.step", std::cin) != IFSelect_RetDone)
@@ -247,6 +249,8 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
             try
             {
                 detail = pf_step::recognizeFilletDetail(solid, face, *axis);
+                if (detail)
+                    profile = pf_step::recognizeAnalyticProfile(solid, *axis);
             }
             catch (const Standard_Failure&)
             { /* The optional analytical detail must not replace the existing rejection. */ }
@@ -390,6 +394,39 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
     auto inner = landChain(bands, true, suspect);
     return {{"outer", outer}, {"inner", inner}};
 }
+std::string_view analyticSurfaceName(pf_step::MeridianSurface role)
+{
+    using enum pf_step::MeridianSurface;
+    switch (role)
+    {
+        case outerCylinder: return "outer-cylinder";
+        case outerShoulder: return "outer-shoulder";
+        case outerFillet: return "outer-fillet";
+        case frontEnd: return "front-end";
+        case backEnd: return "back-end";
+        case solidAxis: return "solid-axis";
+    }
+    return {};
+}
+
+nlohmann::json analyticProfileReply(const pf_step::AnalyticProfile& profile)
+{
+    auto outline = nlohmann::json::array();
+    for (const auto& edge : profile.outline)
+    {
+        nlohmann::json record = {{"id", edge.id}, {"surface", analyticSurfaceName(edge.surface)},
+                                {"from", edge.from}, {"to", edge.to}};
+        if (edge.arc)
+        {
+            record["center"] = edge.arc->center;
+            record["sweepRadians"] = edge.arc->signedSweepRadians;
+        }
+        outline.push_back(std::move(record));
+    }
+    return {{"version", 1}, {"units", "mm"}, {"scope", "full-meridian"}, {"datum", "cad-end"},
+            {"motionAllowed", false}, {"lengthMm", profile.lengthMm}, {"volumeMm3", profile.volumeMm3},
+            {"outline", std::move(outline)}};
+}
 } // namespace
 std::string writeStepModel(std::istream& input);
 
@@ -402,10 +439,11 @@ int main(int argc, char** argv)
     TopoDS_Shape preview;
     TopoDS_Face suspect;
     std::optional<pf_step::FilletDetail> detail;
+    std::optional<pf_step::AnalyticProfile> profile;
     try
     {
         if (argc == 1)
-            reply = recognize(preview, suspect, detail);
+            reply = recognize(preview, suspect, detail, profile);
         else if (argc == 2 && std::string_view(argv[1]) == "--write")
             reply = {{"step", writeStepModel(std::cin)}};
         else
@@ -438,6 +476,8 @@ int main(int argc, char** argv)
                                              {"to", detail->to}, {"center", detail->center},
                                              {"sweepRadians", detail->sweepRadians}}})},
         };
+    if (reply.contains("error") && profile)
+        reply["analyticProfile"] = analyticProfileReply(*profile);
     std::cout << "\nPF_STEP " << reply.dump() << '\n';
     return reply.contains("error") ? 1 : 0;
 }
