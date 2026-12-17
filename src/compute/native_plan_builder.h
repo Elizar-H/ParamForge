@@ -17,6 +17,8 @@ class NativePlanBuilder
 
     PlannedSetup plan;
 
+    const std::optional<std::pair<double, double>>& currentPosition() const noexcept { return position; }
+
     std::string nextId() const
     {
         const auto index = plan.transitions.size() + 1;

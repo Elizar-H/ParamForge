@@ -23,6 +23,8 @@ add_library(ParamForge.Compute STATIC
     tolerance_math.h tolerance_math.cpp
     planned_setup.h native_plan_builder.h
     legacy_planning.h legacy_planning.cpp
+    profile_plan_input.h profile_plan_input.cpp
+    profile_planning.h profile_planning.cpp
     nc_plan.h nc_words.h nc_words.cpp
     nc_verify.h nc_verify.cpp
     nc_post.h nc_post.cpp
