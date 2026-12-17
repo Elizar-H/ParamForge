@@ -1,5 +1,6 @@
 #include "profile_plan_input.h"
 #include "numerics.h"
+#include "profile_route.h"
 #include <algorithm>
 #include <cmath>
 #include <numbers>
@@ -86,7 +87,7 @@ std::pair<double, double> ProfilePlanModel::span(std::string_view id) const
 
 bool ProfilePlanModel::continuesToPartingPlane(const ProfilePlanCut& cut) const
 {
-    return cut.setup == "010" && std::ranges::find(toPartingFromFirst, cut.surface) != toPartingFromFirst.end();
+    return pf::compute::continuesToPartingPlane(*this, cut);
 }
 
 ProfileBorePassEnd ProfilePlanModel::borePassEnd(std::string_view surface, bool flipped, double noseRadius,

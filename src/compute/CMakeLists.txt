@@ -17,6 +17,7 @@ add_library(ParamForge.Compute STATIC
     axial_stock.h axial_stock.cpp
     axial_profile.h axial_profile.cpp axial_metric.h
     profile_geometry_validation.h profile_geometry_validation.cpp
+    legacy_geometry_validation.h legacy_geometry_validation.cpp
     stock_setup.h stock_setup.cpp
     profile_setup.h profile_setup.cpp
     wire_number.h wire_number.cpp
@@ -24,6 +25,8 @@ add_library(ParamForge.Compute STATIC
     planned_setup.h native_plan_builder.h
     legacy_planning.h legacy_planning.cpp
     profile_plan_input.h profile_plan_input.cpp
+    profile_route.h profile_route.cpp
+    generation.h generation.cpp
     profile_planning.h profile_planning.cpp
     nc_plan.h nc_words.h nc_words.cpp
     nc_verify.h nc_verify.cpp
@@ -49,7 +52,12 @@ if(BUILD_TESTING)
         ../../tests/compute/nc_post_tests.inc
         ../../tests/compute/nc_verify_tests.inc
         ../../tests/compute/legacy_wire_e2e_tests.inc
-        ../../tests/compute/profile_geometry_validation_tests.inc)
+        ../../tests/compute/profile_geometry_validation_tests.inc
+        ../../tests/compute/legacy_geometry_validation_tests.inc
+        ../../tests/compute/profile_route_tests.inc
+        ../../tests/compute/profile_prepared_e2e_tests.inc
+        ../../tests/compute/fixtures/profile_step_fixtures.h
+        ../../tests/compute/fixtures/profile_plan_oracle.h)
     target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.Compute)
     set_target_properties(ParamForge.Compute.Tests PROPERTIES FOLDER "Tests"
         AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)

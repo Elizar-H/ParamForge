@@ -1,9 +1,10 @@
 #include "engine.h"
 #include "card_additions.h"
 #include "compute/sha256.h"
-#include "compute/stock_setup.h"
+#include "compute/legacy_geometry_validation.h"
 #include "planning.h"
 #include "postprocessor.h"
+#include "sleeve_input_adapter.h"
 #include "tolerances.h"
 #include "tooling.h"
 #include "turning_profile.h"
@@ -14,34 +15,78 @@
 
 namespace pf
 {
+namespace
+{
+QString sleeveGeometryKey(compute::SleeveGeometryField field)
+{
+    using Field = compute::SleeveGeometryField;
+    switch (field)
+    {
+    case Field::Length: return QStringLiteral("length");
+    case Field::BoreDiameter: return QStringLiteral("boreDiameter");
+    case Field::CounterboreDiameter: return QStringLiteral("counterboreDiameter");
+    case Field::CounterboreDepth: return QStringLiteral("counterboreDepth");
+    case Field::BodyDiameter: return QStringLiteral("bodyDiameter");
+    case Field::FlangeWidth: return QStringLiteral("flangeWidth");
+    }
+    throw std::logic_error("Unknown sleeve geometry field");
+}
+
+QString sleeveGeometryMessage(compute::SleeveGeometryReason reason)
+{
+    using Reason = compute::SleeveGeometryReason;
+    switch (reason)
+    {
+    case Reason::FlangeNotShorterThanPart:
+        return QStringLiteral("Требуется b < L.");
+    case Reason::CounterboreNotShallowerThanPart:
+        return QStringLiteral("Требуется h < L.");
+    case Reason::BodyNotSmallerThanFlange:
+        return QStringLiteral("Требуется Db < D.");
+    case Reason::BoreNotSmallerThanCounterbore:
+        return QStringLiteral("Требуется d < d2.");
+    case Reason::BoreNotSmallerThanBody:
+        return QStringLiteral("Требуется d < Db.");
+    case Reason::CounterboreNotSmallerThanFlange:
+        return QStringLiteral("Требуется d2 < D.");
+    case Reason::CounterboreNotSmallerThanBodyPastFlange:
+        return QStringLiteral("При h ≥ b требуется d2 < Db.");
+    case Reason::TolerancedFlangeNotShorterThanPart:
+        return QStringLiteral("Ширина буртика по допускам должна быть меньше длины.");
+    case Reason::TolerancedCounterboreNotShallowerThanPart:
+        return QStringLiteral("Глубина расточки по допускам должна быть меньше длины.");
+    case Reason::TolerancedBodyNotSmallerThanFlange:
+        return QStringLiteral("Тело по допускам должно быть меньше буртика.");
+    case Reason::TolerancedBoreNotSmallerThanCounterbore:
+        return QStringLiteral("Расточка по допускам должна быть шире отверстия.");
+    case Reason::BodyWallBelowMinimum:
+        return QStringLiteral("Стенка тела по допускам должна быть не менее 3 мм.");
+    case Reason::FlangeWallBelowMinimum:
+        return QStringLiteral("Стенка буртика по допускам должна быть не менее 3 мм.");
+    case Reason::BodyCounterboreWallBelowMinimum:
+        return QStringLiteral("Стенка тела в зоне расточки должна быть не менее 3 мм.");
+    case Reason::OutsideShoulderLacksFlat:
+        return QStringLiteral("Недостаточно плоской части наружного уступа при R≤0,5.");
+    case Reason::InsideShoulderLacksFlat:
+        return QStringLiteral("Недостаточно плоской части внутреннего уступа при R≤0,5.");
+    case Reason::SecondSetupTailTooShort:
+        return QStringLiteral("Для второго установа нужны пояс зажима 25 мм и свободный участок 5 мм.");
+    case Reason::BodyStraightTooShort:
+        return QStringLiteral("После галтели должна оставаться прямая часть тела.");
+    case Reason::FlangeWidthTooSmallForFillet:
+        return QStringLiteral("Ширина буртика недостаточна для галтели R≤0,5.");
+    case Reason::CounterboreTooShallowForFillet:
+        return QStringLiteral("Глубина расточки недостаточна для галтели R≤0,5.");
+    }
+    throw std::logic_error("Unknown sleeve geometry reason");
+}
+} // namespace
+
 Calculations calculate(const Parameters& p)
 {
     if (hasProfile(p))
         return profileCalculations(p, profileOf(p));
-    const auto dimension = [&](const char* nominal, const char* lower, const char* upper) {
-        return compute::SleeveDimension{p.n(nominal), p.n(lower), p.n(upper)};
-    };
-    const auto c = compute::calculateSleeveStock({
-        .length = dimension("length", "lengthLowerDeviation", "lengthUpperDeviation"),
-        .boreDiameter = dimension("boreDiameter", "boreLowerDeviation", "boreUpperDeviation"),
-        .counterboreDiameter = dimension("counterboreDiameter", "counterboreLowerDeviation", "counterboreUpperDeviation"),
-        .flangeDiameter = dimension("flangeDiameter", "flangeLowerDeviation", "flangeUpperDeviation"),
-        .counterboreDepth = dimension("counterboreDepth", "counterboreDepthLowerDeviation", "counterboreDepthUpperDeviation"),
-        .bodyDiameter = dimension("bodyDiameter", "bodyLowerDeviation", "bodyUpperDeviation"),
-        .flangeWidth = dimension("flangeWidth", "flangeWidthLowerDeviation", "flangeWidthUpperDeviation"),
-        .cutoffWidth = p.n("cutoffWidth"),
-        .trimAllowance = p.n("trimAllowance"),
-        .frontFacingAllowance = p.n("frontFacingAllowance"),
-        .chuckClearance = p.n("chuckClearance"),
-        .gripLength = p.n("gripLength"),
-        .stockDiameter = p.n("stockDiameter"),
-        .stockBore = p.n("stockBore"),
-        .clearanceX = p.n("clearanceX"),
-        .blankOverhang = p.n("blankOverhang"),
-        .blankLength = p.n("blankLength"),
-        .autoBlankOverhang = p.b("autoBlankOverhang"),
-        .autoBlankLength = p.b("autoBlankLength"),
-    });
+    const auto c = compute::calculateSleeveStock(sleeve_detail::stockInput(p));
     return {.stockLength = c.stockLength,
             .cutLength = c.cutLength,
             .clearOut = c.clearOut,
@@ -160,49 +205,19 @@ QVector<Error> validate(const Parameters& input)
     }
     if (!errors.isEmpty())
         return errors + independent;
-    if (p.n("flangeWidth") >= p.n("length"))
-        error("flangeWidth", "Требуется b < L.");
-    if (p.n("counterboreDepth") >= p.n("length"))
-        error("counterboreDepth", "Требуется h < L.");
-    if (p.n("bodyDiameter") >= p.n("flangeDiameter"))
-        error("bodyDiameter", "Требуется Db < D.");
-    if (p.n("boreDiameter") >= p.n("counterboreDiameter"))
-        error("counterboreDiameter", "Требуется d < d2.");
-    if (p.n("boreDiameter") >= p.n("bodyDiameter"))
-        error("boreDiameter", "Требуется d < Db.");
-    if (p.n("counterboreDiameter") >= p.n("flangeDiameter"))
-        error("counterboreDiameter", "Требуется d2 < D.");
-    if (p.n("counterboreDepth") >= p.n("flangeWidth") && p.n("counterboreDiameter") >= p.n("bodyDiameter"))
-        error("counterboreDiameter", "При h ≥ b требуется d2 < Db.");
+    const auto geometry = sleeve_detail::geometryInput(p);
+    const auto reportGeometry = [&](const std::vector<compute::SleeveGeometryIssue>& issues)
+    {
+        for (const auto& issue : issues)
+            error(sleeveGeometryKey(issue.field), sleeveGeometryMessage(issue.reason));
+    };
+    reportGeometry(compute::sleeveNominalGeometryIssues(geometry));
     if (!errors.isEmpty())
         return errors + independent;
     const auto c = calculate(p);
-    const auto flangeMin = p.n("flangeDiameter") + p.n("flangeLowerDeviation");
-    const auto boreMax = p.n("boreDiameter") + p.n("boreUpperDeviation");
-    const auto cbMin = p.n("counterboreDiameter") + p.n("counterboreLowerDeviation");
-    const auto cbMax = p.n("counterboreDiameter") + p.n("counterboreUpperDeviation");
-    const auto lengthMin = p.n("length") + p.n("lengthLowerDeviation");
-    const auto depthMax = p.n("counterboreDepth") + p.n("counterboreDepthUpperDeviation");
-    const auto bodyMin = p.n("bodyDiameter") + p.n("bodyLowerDeviation");
-    const auto bodyMax = p.n("bodyDiameter") + p.n("bodyUpperDeviation");
-    const auto widthMin = p.n("flangeWidth") + p.n("flangeWidthLowerDeviation");
-    const auto widthMax = p.n("flangeWidth") + p.n("flangeWidthUpperDeviation");
     if (p.n("rpmMax") != std::floor(p.n("rpmMax")))
         error("rpmMax", "Ограничение оборотов задаётся целым числом.");
-    if (widthMax >= lengthMin)
-        error("flangeWidth", "Ширина буртика по допускам должна быть меньше длины.");
-    if (depthMax >= lengthMin)
-        error("counterboreDepth", "Глубина расточки по допускам должна быть меньше длины.");
-    if (bodyMax >= flangeMin)
-        error("bodyDiameter", "Тело по допускам должно быть меньше буртика.");
-    if (boreMax >= cbMin)
-        error("counterboreDiameter", "Расточка по допускам должна быть шире отверстия.");
-    if ((bodyMin - boreMax) / 2 < 3 - 1e-8)
-        error("boreDiameter", "Стенка тела по допускам должна быть не менее 3 мм.");
-    if ((flangeMin - cbMax) / 2 < 3 - 1e-8)
-        error("counterboreDiameter", "Стенка буртика по допускам должна быть не менее 3 мм.");
-    if (depthMax >= widthMin - 1e-8 && (bodyMin - cbMax) / 2 < 3 - 1e-8)
-        error("counterboreDiameter", "Стенка тела в зоне расточки должна быть не менее 3 мм.");
+    reportGeometry(compute::sleeveToleranceGeometryIssues(geometry));
     const auto minRemoval = 2 * (p.n("finishAllowance") + .05);
     if (p.n("stockDiameter") < minimumStockDiameter(p) - 1e-8)
         error("stockDiameter", "Недостаточно наружного припуска на обработку буртика.");
@@ -250,18 +265,7 @@ QVector<Error> validate(const Parameters& input)
         error("blankOverhang", "Вылет должен быть не меньше " +
                                    localized(c.cutLength + c.cutoffWidth + p.n("frontFacingAllowance") + 10) +
                                    " мм: нужно место для детали, припусков, отрезки и зазора до кулачков 10 мм.");
-    if ((flangeMin - bodyMax) / 2 - .5 < .001 - 1e-8)
-        error("bodyDiameter", "Недостаточно плоской части наружного уступа при R≤0,5.");
-    if ((cbMin - boreMax) / 2 - .5 < .001 - 1e-8)
-        error("counterboreDiameter", "Недостаточно плоской части внутреннего уступа при R≤0,5.");
-    if (lengthMin - c.secondClampEnd < 5 - 1e-8)
-        error("length", "Для второго установа нужны пояс зажима 25 мм и свободный участок 5 мм.");
-    if (lengthMin - widthMax - .5 < .001 - 1e-8)
-        error("flangeWidth", "После галтели должна оставаться прямая часть тела.");
-    if (widthMin - .5 < .001 - 1e-8)
-        error("flangeWidth", "Ширина буртика недостаточна для галтели R≤0,5.");
-    if (p.n("counterboreDepth") + p.n("counterboreDepthLowerDeviation") - .5 < .001 - 1e-8)
-        error("counterboreDepth", "Глубина расточки недостаточна для галтели R≤0,5.");
+    reportGeometry(compute::sleeveFinishingGeometryIssues(geometry, c.secondClampEnd));
     if (p.n("feedFinish") > p.n("feedRough"))
         error("feedFinish", "Чистовая подача превышает черновую.");
     if (sleevePassCount(p, c) > 400)

@@ -1,7 +1,9 @@
 #pragma once
 #include "compute/axial_profile.h"
+#include "compute/legacy_geometry_validation.h"
 #include "engine.h"
 #include "model.h"
+#include "sleeve_input_adapter.h"
 #include "turning_profile.h"
 #include <QLineF>
 #include <QPointF>
@@ -101,22 +103,7 @@ inline bool drawablePart(const Parameters& p)
             p.n(d.nominal) + p.n(d.lower) <= 0)
             return false;
     }
-    const auto lo = [&](const QString& key)
-    {
-        const auto& d = dimension(key);
-        return p.n(key) + p.n(d.lower);
-    };
-    const auto hi = [&](const QString& key)
-    {
-        const auto& d = dimension(key);
-        return p.n(key) + p.n(d.upper);
-    };
-    return hi("flangeWidth") < lo("length") && hi("counterboreDepth") < lo("length") &&
-           hi("bodyDiameter") < lo("flangeDiameter") && hi("boreDiameter") < lo("counterboreDiameter") &&
-           lo("bodyDiameter") - hi("boreDiameter") >= 6 - 1e-8 &&
-           lo("flangeDiameter") - hi("counterboreDiameter") >= 6 - 1e-8 &&
-           (hi("counterboreDepth") < lo("flangeWidth") || lo("bodyDiameter") - hi("counterboreDiameter") >= 6 - 1e-8) &&
-           lo("flangeWidth") > .5 && lo("counterboreDepth") > .5;
+    return compute::sleeveDrawableGeometry(sleeve_detail::geometryInput(p));
 }
 inline bool drawableSetup(const Parameters& p)
 {

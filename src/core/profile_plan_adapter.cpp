@@ -1,7 +1,9 @@
 #include "profile_plan_adapter.h"
 #include "card_additions.h"
+#include "compute/profile_route.h"
 #include "geometry.h"
 #include "turning_profile.h"
+#include <utility>
 
 namespace pf
 {
@@ -41,19 +43,8 @@ compute::ProfileSetup nativeProfileStock(const Calculations& c)
 
 compute::ProfilePlanInput makeProfilePlanInput(const Parameters& p, const Calculations& c)
 {
-    auto pr = profileOf(p);
+    const auto pr = profileOf(p);
     const auto split = splitBores(pr, p, c);
-    if (!split.isEmpty())
-    {
-        const auto assigned = pr.cuts;
-        for (auto cut : assigned)
-            if (split.contains(cut.surface))
-            {
-                cut.setup = cut.setup == "010" ? "020" : "010";
-                pr.cuts.append(cut);
-            }
-        pr.orderCuts();
-    }
 
     compute::ProfilePlanInput input;
     auto& model = input.model;
@@ -73,9 +64,6 @@ compute::ProfilePlanInput makeProfilePlanInput(const Parameters& p, const Calcul
         model.cuts.push_back({cut.surface.toStdString(), cut.setup.toStdString(), cut.tool.toStdString(),
                               cut.finishPass, cut.depth, cut.feed, cut.finishFeed, cut.speed,
                               cut.finishTool.toStdString(), cut.fixedRpm});
-        // Evaluate this against the expanded route, not the pre-expansion assignments.
-        if (pr.continuesToPartingPlane(cut))
-            model.toPartingFromFirst.push_back(model.cuts.back().surface);
     }
     model.drilling = {pr.drilling.tool.toStdString(), pr.drilling.feed, pr.drilling.rpm, pr.drilling.speed};
     model.labels.reserve(model.geometry.outer.size() + model.geometry.inner.size() + 3);
@@ -89,6 +77,18 @@ compute::ProfilePlanInput makeProfilePlanInput(const Parameters& p, const Calcul
     input.split.reserve(static_cast<std::size_t>(split.size()));
     for (auto it = split.cbegin(); it != split.cend(); ++it)
         input.split.emplace(it.key().toStdString(), compute::ProfileSplitBore{it->frontDepth, it->backDepth, it->overlap});
+    if (!input.split.empty())
+    {
+        const auto assigned = model.cuts.size();
+        for (std::size_t i = 0; i < assigned; ++i)
+            if (input.split.contains(model.cuts[i].surface))
+            {
+                auto cut = model.cuts[i];
+                cut.setup = cut.setup == "010" ? "020" : "010";
+                model.cuts.push_back(std::move(cut));
+            }
+        compute::orderProfileCuts(model);
+    }
     input.stock = nativeProfileStock(c);
     input.firstSetupId = operationNumber(p, "010").toStdString();
     input.secondSetupId = operationNumber(p, "020").toStdString();

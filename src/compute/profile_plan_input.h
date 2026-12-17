@@ -59,7 +59,6 @@ struct ProfilePlanModel
     std::vector<ProfilePlanCut> cuts; // Includes the expanded split-bore cuts, in approved route order.
     ProfilePlanDrilling drilling;
     std::unordered_map<std::string, std::string> labels;
-    std::vector<std::string> toPartingFromFirst;
 
     const AxialLand* land(std::string_view id) const;
     const ProfilePlanTool* tool(std::string_view id) const;
