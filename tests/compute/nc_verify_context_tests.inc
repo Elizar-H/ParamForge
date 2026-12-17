@@ -68,6 +68,27 @@ void ncVerifyContextSanity()
                   "nonfinite setup geometry cannot travel with a verified record");
         }
     }
+    // A valid NC string cannot vouch for nonfinite coordinates in the approved plan.
+    constexpr std::array expectedAxes{&c::NcMotion::x, &c::NcMotion::z};
+    constexpr std::string_view mismatch =
+        "Строка 13. Движение или режим в переходе 010.01 отличается от расчёта.";
+    for (const auto axis : expectedAxes)
+    {
+        auto changed = approved;
+        auto badPlan = context;
+        badPlan.expectedInstructions = changed;
+        auto& expected = changed[2].motion;
+        for (const double value : {expected.*axis + .5, inf, -inf, nan})
+        {
+            expected.*axis = value;
+            const auto rejected = c::verifyNc(clean, badPlan);
+            const auto label = std::isnan(value)
+                ? (axis == &c::NcMotion::x ? "reject NaN expected X" : "reject NaN expected Z")
+                : "reject changed finite or infinite expected X/Z";
+            check(!rejected.ok && rejected.errors.size() == 1 && rejected.errors.front() == mismatch, label);
+        }
+    }
+
     auto invalid = context;
     invalid.minZ = nan;
     const auto malformedInput = c::verifyNc(u"\u00a0\t\r\n", invalid);

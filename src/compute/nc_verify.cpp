@@ -523,8 +523,10 @@ NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context
                  std::abs(*actual.rpm - expected.rpm) <= 1.e-9);
             // The expected side is an independently prepared plan. Do not
             // round or canonicalize text with the emitter during verification.
-            if (actual.tool != expectedTool || actual.mode != expected.mode ||
-                std::abs(actual.x - expected.x) > 1.e-9 || std::abs(actual.z - expected.z) > 1.e-9 || !sameCut)
+            // Require agreement on both axes: NaN must not pass a coordinate comparison.
+            const bool samePosition = std::abs(actual.x - expected.x) <= 1.e-9 &&
+                                      std::abs(actual.z - expected.z) <= 1.e-9;
+            if (actual.tool != expectedTool || actual.mode != expected.mode || !samePosition || !sameCut)
             {
                 const auto location = expected.transition.empty() ? std::string("подходе или отводе") :
                                                                     "переходе " + expected.transition;
