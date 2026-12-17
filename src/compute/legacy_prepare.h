@@ -47,6 +47,7 @@ struct LegacyPreparation
     LegacyNumericInputs normalized;
     std::optional<Controller> controller;
     std::optional<SleeveStock> stock;
+    bool rejectedAtRawNumericGate = false;
     std::vector<LegacyIssue> issues;
     std::vector<LegacyIssue> independentIssues; // App compatibility inserts unrelated text errors here.
     std::optional<LegacySleeveInput> recipe;

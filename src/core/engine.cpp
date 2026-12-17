@@ -1,10 +1,11 @@
 #include "engine.h"
 #include "card_additions.h"
-#include "compute/generation.h"
+#include "compute/legacy_prepare.h"
 #include "compute/sha256.h"
 #include "compute/sleeve_readiness.h"
 #include "compute/legacy_geometry_validation.h"
-#include "planning.h"
+#include "legacy_prepare_adapter.h"
+#include "native_plan_adapter.h"
 #include "postprocessor.h"
 #include "profile_plan_adapter.h"
 #include "sleeve_input_adapter.h"
@@ -155,179 +156,192 @@ static bool validText(const QJsonValue& value, int maximum, bool required)
     }
     return true;
 }
-QVector<Error> validate(const Parameters& input)
+static QVector<Error> legacyPreparationErrors(const Parameters& p, const compute::LegacyPreparation& ready)
 {
-    if (hasProfile(input))
-        return validateProfile(input);
     QVector<Error> errors;
-    QVector<Error> independent;
     auto error = [&](const QString& key, const QString& message) { errors.append({key, message}); };
-    for (const auto& key : {"bodyDiameter", "flangeWidth", "blankLength", "blankOverhang"})
+    const auto fieldName = [](compute::LegacyNumericKey key) {
+        const auto name = compute::legacyNumericRules()[static_cast<std::size_t>(key)].key;
+        return QString::fromLatin1(name.data(), static_cast<qsizetype>(name.size()));
+    };
+    const auto report = [&](const compute::LegacyIssue& item)
     {
-        const auto& f = field(key);
-        const auto value = input.n(key);
-        if (!std::isfinite(value) || value < f.minimum || value > f.maximum)
-            error(key, f.label + ": размер вне диапазона.");
-    }
-    if (input.s("controller") != "axioma" && input.s("controller") != "sinumerik840dsl")
-        independent.append(Error{"controller", "Неизвестный профиль ЧПУ."});
-    if (!input.json().value("simulationBlank").isBool())
-        independent.append(
-            Error{"simulationBlank", "Настройка заготовки для моделирования должна быть включена или выключена."});
-    auto p = input;
-    const auto toolErrors = validateToolSetup(p);
-    independent += toolErrors;
+        if (const auto* numeric = std::get_if<compute::LegacyNumericIssue>(&item))
+        {
+            using R = compute::NumericFieldProblem;
+            const auto& f = field(fieldName(numeric->key));
+            if (ready.rejectedAtRawNumericGate)
+                error(f.key, f.label + ": размер вне диапазона.");
+            else if (numeric->reason == R::NonFinite)
+                error(f.key, f.label + ": требуется конечное число.");
+            else if (numeric->reason == R::OutsideRange)
+                error(f.key, f.label + ": диапазон " + localized(f.minimum) + "…" + localized(f.maximum)
+                                 + " " + f.unit + ".");
+            else if (numeric->reason == R::TooManyDecimals)
+                error(f.key, f.label + ": слишком много знаков после запятой.");
+        }
+        else if (const auto* toolIssue = std::get_if<compute::LegacyToolIssue>(&item))
+            errors.append(legacyToolIssue(p, *toolIssue));
+        else if (const auto* dimension = std::get_if<compute::LegacyDimensionIssue>(&item))
+        {
+            using R = compute::SleeveDimensionProblem;
+            const auto key = fieldName(dimension->key);
+            switch (dimension->reason)
+            {
+            case R::ReversedLimits:
+                error(key, "Верхнее отклонение должно быть не меньше нижнего.");
+                break;
+            case R::NonPositiveMinimum:
+                error(key, "Нижняя граница размера должна быть положительной.");
+                break;
+            case R::NoReachableTarget:
+                error(key, "В интервал допуска не попадает цель с точностью 0,001 мм.");
+                break;
+            }
+        }
+        else if (const auto* geometry = std::get_if<compute::SleeveGeometryIssue>(&item))
+            error(sleeveGeometryKey(geometry->field), sleeveGeometryMessage(geometry->reason));
+        else if (const auto* issue = std::get_if<compute::SleeveManufacturingIssue>(&item))
+        {
+            using R = compute::SleeveManufacturingReason;
+            const auto& c = ready.stock.value();
+            switch (issue->reason)
+            {
+            case R::InsufficientOutsideAllowance:
+                error("stockDiameter", "Недостаточно наружного припуска на обработку буртика.");
+                break;
+            case R::InsufficientBoreAllowance:
+            {
+                QString message = "Недостаточно припуска на растачивание отверстия.";
+                if (issue->obstructingOpening)
+                    message = "Оправка " + boringTool(p).name + " требует исходное отверстие от " +
+                              localized(issue->obstructingOpening->first) +
+                              " мм с учётом отвода. Для этой детали нужно отверстие не больше " +
+                              localized(issue->obstructingOpening->second) + " мм. Выберите меньшую оправку.";
+                error("stockBore", message);
+                break;
+            }
+            case R::OutsideStepTooSmall:
+                error("bodyDiameter", "Перепад наружных диаметров слишком мал.");
+                break;
+            case R::InsideStepTooSmall:
+                error("counterboreDiameter", "Перепад внутренних диаметров слишком мал.");
+                break;
+            case R::FinishAllowanceExceedsDepth:
+                error("finishAllowance", "Чистовой припуск превышает глубину прохода.");
+                break;
+            case R::ToolCannotEnterRawOpening:
+            case R::ToolCannotEnterAfterClearance:
+            {
+                const auto tool = boringTool(p);
+                error(issue->reason == R::ToolCannotEnterRawOpening ? "stockBore" : "clearanceX",
+                      "Для " + tool.name + " с радиальным отводом " + localized(p.n("clearanceX")) +
+                          " мм исходное отверстие должно быть не меньше " +
+                          localized(tool.minBore + 2 * p.n("clearanceX")) + " мм.");
+                break;
+            }
+            case R::InsufficientBoringReach:
+                error("length",
+                      "В этом маршруте отверстие растачивается целиком в первом установе. Второй установ обрабатывает задний торец. "
+                      "При текущем вылете допустимая глубина с задним припуском — " +
+                          localized(p.n("boringOverhang") - 5) + " мм, сейчас " + localized(c.cutLength) +
+                          " мм. Двустороннее растачивание этим маршрутом не предусмотрено.");
+                break;
+            case R::FirstGripTooShort:
+                error("blankLength", "Длина заготовки должна быть не меньше " + localized(c.stockOverhang + 25) +
+                                         " мм: после вылета нужен участок зажима не менее 25 мм.");
+                break;
+            case R::ChuckClearanceTooSmall:
+                error("blankOverhang", "Вылет должен быть не меньше " +
+                                           localized(c.cutLength + c.cutoffWidth + p.n("frontFacingAllowance") + 10) +
+                                           " мм: нужно место для детали, припусков, отрезки и зазора до кулачков 10 мм.");
+                break;
+            }
+        }
+        else if (const auto* fault = std::get_if<compute::LegacyPreparationIssue>(&item))
+        {
+            using R = compute::LegacyPreparationFault;
+            switch (fault->reason)
+            {
+            case R::UnknownController:
+                error("controller", "Неизвестный профиль ЧПУ.");
+                break;
+            case R::InvalidSimulationBlank:
+                error("simulationBlank", "Настройка заготовки для моделирования должна быть включена или выключена.");
+                break;
+            case R::Tolerance:
+                error("tolerances", QString::fromStdString(fault->detail));
+                break;
+            case R::NonIntegralRpm:
+                error("rpmMax", "Ограничение оборотов задаётся целым числом.");
+                break;
+            case R::FinishFeedAboveRough:
+                error("feedFinish", "Чистовая подача превышает черновую.");
+                break;
+            case R::PassBudget:
+                error("depthOutside", "Слишком много проходов: более 400.");
+                break;
+            case R::Calculation:
+                error("nc", QString::fromStdString(fault->detail));
+                break;
+            }
+        }
+    };
+    for (const auto& issue : ready.issues)
+        report(issue);
+    for (const auto& issue : ready.independentIssues)
+        report(issue);
     for (const auto& item : {std::pair{"partName", 45}, std::pair{"material", 35}})
         if (!validText(p.json().value(item.first), item.second, true))
-            independent.append(Error{item.first, "Введите короткое наименование без переносов строки."});
+            error(item.first, "Введите короткое наименование без переносов строки.");
     for (const auto& item : schema()["cardFields"].toArray())
     {
         const auto f = item.toObject();
         if (!validText(p.json().value(f["key"].toString()), f["maximum"].toInt(), false))
-            independent.append({f["key"].toString(), "Реквизит слишком длинный или содержит недопустимые символы."});
+            error(f["key"].toString(), "Реквизит слишком длинный или содержит недопустимые символы.");
     }
-    if (!errors.isEmpty())
-        return errors + independent;
-    try
-    {
-        p = toolErrors.isEmpty() ? resolveStock(p) : resolveTolerances(p);
-    }
-    catch (const std::exception& e)
-    {
-        error("tolerances", QString::fromUtf8(e.what()));
-        return errors + independent;
-    }
-    for (const auto& f : fields())
-    {
-        using Reason = compute::NumericFieldProblem;
-        const int precision = f.key.endsWith("Deviation") ? 4 : 3;
-        switch (compute::checkNumericField(p.n(f.key), f.minimum, f.maximum, precision))
-        {
-        case Reason::None: break;
-        case Reason::NonFinite:
-            error(f.key, f.label + ": требуется конечное число.");
-            break;
-        case Reason::OutsideRange:
-            error(f.key,
-                  f.label + ": диапазон " + localized(f.minimum) + "…" + localized(f.maximum) + " " + f.unit + ".");
-            break;
-        case Reason::TooManyDecimals:
-            error(f.key, f.label + ": слишком много знаков после запятой.");
-            break;
-        }
-    }
-    if (!errors.isEmpty())
-        return errors + independent;
-    for (const auto& d : dimensions())
-    {
-        using Reason = compute::SleeveDimensionProblem;
-        for (const auto issue : compute::sleeveDimensionProblems({p.n(d.nominal), p.n(d.lower), p.n(d.upper)}))
-            switch (issue)
-            {
-            case Reason::ReversedLimits:
-                error(d.upper, "Верхнее отклонение должно быть не меньше нижнего.");
-                break;
-            case Reason::NonPositiveMinimum:
-                error(d.lower, "Нижняя граница размера должна быть положительной.");
-                break;
-            case Reason::NoReachableTarget:
-                error(d.upper, "В интервал допуска не попадает цель с точностью 0,001 мм.");
-                break;
-            }
-    }
-    if (!errors.isEmpty())
-        return errors + independent;
-    const auto geometry = sleeve_detail::geometryInput(p);
-    const auto reportGeometry = [&](const std::vector<compute::SleeveGeometryIssue>& issues)
-    {
-        for (const auto& issue : issues)
-            error(sleeveGeometryKey(issue.field), sleeveGeometryMessage(issue.reason));
-    };
-    reportGeometry(compute::sleeveNominalGeometryIssues(geometry));
-    if (!errors.isEmpty())
-        return errors + independent;
-    const auto stock = sleeve_detail::stockInput(p);
-    const auto native = compute::calculateSleeveStock(stock);
-    const auto c = desktopSleeveStock(native);
-    if (p.n("rpmMax") != std::floor(p.n("rpmMax")))
-        error("rpmMax", "Ограничение оборотов задаётся целым числом.");
-    reportGeometry(compute::sleeveToleranceGeometryIssues(geometry));
-    const auto selectedTool = toolErrors.isEmpty() ? std::optional(boringTool(p)) : std::nullopt;
-    const auto issues = compute::sleeveManufacturingProblems(stock, native,
-        {p.n("finishAllowance"), p.n("depthOutside"), p.n("depthInside"), p.n("boringOverhang")},
-        selectedTool ? std::optional(compute::SleeveBoringLimits{selectedTool->minBore}) : std::nullopt);
-    for (const auto& issue : issues)
-    {
-        using Reason = compute::SleeveManufacturingReason;
-        switch (issue.reason)
-        {
-        case Reason::InsufficientOutsideAllowance:
-            error("stockDiameter", "Недостаточно наружного припуска на обработку буртика.");
-            break;
-        case Reason::InsufficientBoreAllowance:
-        {
-            QString message = "Недостаточно припуска на растачивание отверстия.";
-            if (issue.obstructingOpening && selectedTool)
-                message = "Оправка " + selectedTool->name + " требует исходное отверстие от " +
-                          localized(issue.obstructingOpening->first) +
-                          " мм с учётом отвода. Для этой детали нужно отверстие не больше " +
-                          localized(issue.obstructingOpening->second) + " мм. Выберите меньшую оправку.";
-            error("stockBore", message);
-            break;
-        }
-        case Reason::OutsideStepTooSmall:
-            error("bodyDiameter", "Перепад наружных диаметров слишком мал.");
-            break;
-        case Reason::InsideStepTooSmall:
-            error("counterboreDiameter", "Перепад внутренних диаметров слишком мал.");
-            break;
-        case Reason::FinishAllowanceExceedsDepth:
-            error("finishAllowance", "Чистовой припуск превышает глубину прохода.");
-            break;
-        case Reason::ToolCannotEnterRawOpening:
-        case Reason::ToolCannotEnterAfterClearance:
-            error(issue.reason == Reason::ToolCannotEnterRawOpening ? "stockBore" : "clearanceX",
-                  "Для " + selectedTool->name + " с радиальным отводом " + localized(p.n("clearanceX")) +
-                      " мм исходное отверстие должно быть не меньше " +
-                      localized(selectedTool->minBore + 2 * p.n("clearanceX")) + " мм.");
-            break;
-        case Reason::InsufficientBoringReach:
-            error("length",
-                  "В этом маршруте отверстие растачивается целиком в первом установе. Второй установ обрабатывает задний торец. "
-                  "При текущем вылете допустимая глубина с задним припуском — " +
-                      localized(p.n("boringOverhang") - 5) + " мм, сейчас " + localized(c.cutLength) +
-                      " мм. Двустороннее растачивание этим маршрутом не предусмотрено.");
-            break;
-        case Reason::FirstGripTooShort:
-            error("blankLength", "Длина заготовки должна быть не меньше " + localized(c.stockOverhang + 25) +
-                                     " мм: после вылета нужен участок зажима не менее 25 мм.");
-            break;
-        case Reason::ChuckClearanceTooSmall:
-            error("blankOverhang", "Вылет должен быть не меньше " +
-                                       localized(c.cutLength + c.cutoffWidth + p.n("frontFacingAllowance") + 10) +
-                                       " мм: нужно место для детали, припусков, отрезки и зазора до кулачков 10 мм.");
-            break;
-        }
-    }
-    reportGeometry(compute::sleeveFinishingGeometryIssues(geometry, c.secondClampEnd));
-    if (p.n("feedFinish") > p.n("feedRough"))
-        error("feedFinish", "Чистовая подача превышает черновую.");
-    if (sleevePassCount(p, c) > 400)
-        error("depthOutside", "Слишком много проходов: более 400.");
-    return errors + independent;
+    return errors;
+}
+
+QVector<Error> validate(const Parameters& input)
+{
+    if (hasProfile(input))
+        return validateProfile(input);
+    return legacyPreparationErrors(input, compute::prepareLegacy(makeRawLegacyInput(input)));
 }
 Generation generate(const Parameters& input)
 {
     Generation result;
     QVector<Plan> plans;
-    result.errors = hasProfile(input) ? validateProfile(input, &plans) : validate(input);
+    const bool profiled = hasProfile(input);
+    std::optional<compute::LegacyPreparation> legacy;
+    if (profiled)
+        result.errors = validateProfile(input, &plans);
+    else
+    {
+        legacy = compute::prepareLegacy(makeRawLegacyInput(input));
+        result.errors = legacyPreparationErrors(input, *legacy);
+    }
     if (const auto error = checkCardAdditions(input.json().value("cardAdditions")); !error.isEmpty())
         result.errors.append({"cardAdditions", error});
     if (!result.errors.isEmpty())
         return result;
     Project project;
-    project.parameters = resolveStock(input);
-    project.calculations = calculate(project.parameters);
+    if (legacy)
+    {
+        if (!legacy->ok())
+        {
+            result.errors.append(Error{"turning", "Не удалось подготовить расчёт втулки."});
+            return result;
+        }
+        project.parameters = materializeLegacyParameters(input, *legacy);
+        project.calculations = desktopSleeveStock(legacy->stock.value());
+    }
+    else
+    {
+        project.parameters = resolveStock(input);
+        project.calculations = calculate(project.parameters);
+    }
     auto activeParameters = project.parameters.json();
     activeParameters.remove("cardOverrides");
     activeParameters.remove("cardAdditions");
@@ -343,8 +357,29 @@ Generation generate(const Parameters& input)
                            QJsonDocument(activeParameters).toJson(QJsonDocument::Compact);
     const auto digest = compute::sha256({canonical.constData(), static_cast<std::size_t>(canonical.size())});
     project.id = "V-" + QString::fromStdString(compute::sha256Hex(digest).substr(0, 16));
-    if (!hasProfile(input))
-        plans = {firstSetup(project.parameters, project.calculations), secondSetup(project.parameters, project.calculations)};
+    const auto heading = (QStringLiteral("PARAMFORGE ") + QString::fromUtf8(Version) +
+                          QStringLiteral(" - ") + project.id).toStdString();
+    if (legacy)
+    {
+        const auto checked = compute::generatePrepared({*legacy->controller, heading, std::move(*legacy->recipe)});
+        if (!checked.ok())
+        {
+            for (const auto& problem : checked.errors)
+                result.errors.append({"nc", QString::fromStdString(problem)});
+            return result;
+        }
+        project.ncRevision = QString::fromStdString(checked.release->revision);
+        project.calculations.totalCutMinutes = checked.release->cutMinutes;
+        for (const auto& operation : checked.release->operations)
+        {
+            auto program = restorePostedProgram(desktopPlan(operation.planned), operation.posted);
+            program.verification = desktopVerification(operation.verification);
+            project.programs.append(std::move(program));
+        }
+        updateOperations(project);
+        result.project = std::move(project);
+        return result;
+    }
     // Persisted identity and desktop diagnostics are still compatibility
     // concerns here; wire generation and independent release are one native
     // transaction for every preflighted plan.
@@ -352,19 +387,13 @@ Generation generate(const Parameters& input)
             return preparedVerificationBlocker(project.parameters, project.calculations, plan).isEmpty();
         }))
     {
-        const bool profiled = hasProfile(input);
         compute::PreparedGenerationInput request;
         request.controller = project.parameters.s("controller") == "sinumerik840dsl" ?
                              compute::Controller::Sinumerik840Dsl : compute::Controller::AxiomaControl;
-        request.legacyHeading = (QStringLiteral("PARAMFORGE ") + QString::fromUtf8(Version) +
-                                 QStringLiteral(" - ") + project.id).toStdString();
+        request.legacyHeading = heading;
         try
         {
-            if (profiled)
-                request.turning = makeProfileReleaseInput(project.parameters, project.calculations);
-            else
-                request.turning = makeLegacyReleaseInput(project.parameters, project.calculations,
-                                                         plans.front().setup, plans.back().setup);
+            request.turning = makeProfileReleaseInput(project.parameters, project.calculations);
             std::vector<compute::PlannedSetup> preparedPlans;
             preparedPlans.reserve(static_cast<std::size_t>(plans.size()));
             for (const auto& plan : plans)

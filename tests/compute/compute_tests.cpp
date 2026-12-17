@@ -396,7 +396,7 @@ int main()
     run("axial stock unit-cell oracle", stockAgainstUnitCells);
     run("axial profile geometry", axialProfileGeometry);
     run("fixed sleeve stock/setup", sleeveStockSetup);
-    run("legacy angular tooling and holder readiness", legacyTooling);
+    run("legacy tooling and holder readiness", legacyTooling);
     run("raw fixed sleeve preparation through verified wire release", rawLegacyPreparation);
     run("fixed sleeve blank selection and manufacturing readiness", sleeveReadiness);
     run("numeric tolerance table and deviations", toleranceMath);

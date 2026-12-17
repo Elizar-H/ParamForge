@@ -27,6 +27,7 @@ LegacyPreparation prepareLegacy(const RawLegacySleeve& request)
             result.issues.emplace_back(issue);
     };
     append(legacyEarlyNumericIssues(numerical));
+    result.rejectedAtRawNumericGate = !result.issues.empty();
     if (request.controller == "axioma")
         result.controller = Controller::AxiomaControl;
     else if (request.controller == "sinumerik840dsl")

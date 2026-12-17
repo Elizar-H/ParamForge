@@ -119,29 +119,47 @@ BoringTool boringTool(const Parameters& p)
         throw std::invalid_argument("Неизвестная расточная оправка.");
     return desktopBoringTool(*selected, custom ? p.s("customBoringName") : QString());
 }
-QVector<Error> validateToolSetup(const Parameters& p)
+compute::LegacyToolNameChecks legacyToolNameChecks(const Parameters& p)
 {
-    const auto controller = p.s("controller").toStdString();
     const auto outer = p.s("outerTool").toStdString();
     const auto body = p.s("bodyTool").toStdString();
     const auto boring = p.s("boringTool").toStdString();
-    compute::LegacyToolInput input{controller, outer, body, boring, {}};
+    compute::LegacyToolNameChecks out;
     const auto readName = [&](const char* key)
     {
         const auto name = p.s(key);
         return !name.trimmed().isEmpty() && name.size() <= 35 && printable(name);
     };
     if (outer == compute::LegacyCustomToolId)
-        input.names.outerCustomAccepted = readName("customOuterName");
+        out.outerCustomAccepted = readName("customOuterName");
     if (body == compute::LegacyCustomToolId)
-        input.names.bodyCustomAccepted = readName("customBodyName");
+        out.bodyCustomAccepted = readName("customBodyName");
     const bool custom = boring == compute::LegacyCustomToolId;
     const auto name = custom ? p.s("customBoringName") : QString();
     if (custom)
     {
-        input.names.boringLengthAccepted = !name.trimmed().isEmpty() && name.size() <= 35;
-        input.names.boringPrintable = printable(name);
+        out.boringLengthAccepted = !name.trimmed().isEmpty() && name.size() <= 35;
+        out.boringPrintable = printable(name);
     }
+    return out;
+}
+
+Error legacyToolIssue(const Parameters& p, const compute::LegacyToolIssue& issue)
+{
+    using Reason = compute::LegacyToolIssueKind;
+    const auto selected = issue.kind == Reason::CustomBoringOffset || issue.kind == Reason::BoringOverhang ?
+                          std::optional(boringTool(p)) : std::nullopt;
+    return desktopIssue(issue, selected);
+}
+
+QVector<Error> validateToolSetup(const Parameters& p)
+{
+    const auto controller = p.s("controller").toStdString();
+    const auto outer = p.s("outerTool").toStdString();
+    const auto body = p.s("bodyTool").toStdString();
+    const auto boring = p.s("boringTool").toStdString();
+    const compute::LegacyToolInput input{controller, outer, body, boring, legacyToolNameChecks(p)};
+    const auto name = boring == compute::LegacyCustomToolId ? p.s("customBoringName") : QString();
     const auto checked = compute::validateLegacyToolSetup(input, legacyNumericInput(p));
     const auto selected = checked.boringTool ? std::optional(desktopBoringTool(*checked.boringTool, name)) : std::nullopt;
     QVector<Error> errors;
