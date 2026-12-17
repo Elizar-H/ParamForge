@@ -17,6 +17,7 @@
 #include "compute/profile_route.h"
 #include "compute/profile_setup.h"
 #include "compute/profile_preparation.h"
+#include "compute/profile_prepare.h"
 #include "compute/sha256.h"
 #include "compute/stock_setup.h"
 #include "compute/sleeve_readiness.h"
@@ -373,6 +374,8 @@ void stockAgainstUnitCells()
 #include "profile_prepared_e2e_tests.inc"
 #include "profile_fixture_release_tests.inc"
 #include "profile_preparation_tests.inc"
+#include "profile_process_readiness_tests.inc"
+#include "raw_profile_preparation_tests.inc"
 #include "prepared_timing_guards_tests.inc"
 } // namespace
 
@@ -415,6 +418,8 @@ int main()
     run("prepared genuine STEP profiles end to end", profilePreparedEndToEnd);
     run("exact calculated fixtures for both posted profiles", profileFixtureRelease);
     run("profile stock normalization and joint setup assignment", profilePreparation);
+    run("raw profile stock, tools and route readiness", profileProcessReadiness);
+    run("raw authentic STEP inputs through two verified CNC programs", rawProfilePreparation);
     run("retained planned timings are finite and consistent", preparedTimingGuards);
     std::cout << "ParamForge.Compute: " << assertions << " assertions, " << failures << " failures\n";
     return failures == 0 ? 0 : 1;

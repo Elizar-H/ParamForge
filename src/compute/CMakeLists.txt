@@ -27,6 +27,8 @@ add_library(ParamForge.Compute STATIC
     legacy_prepare.h legacy_prepare.cpp
     profile_setup.h profile_setup.cpp
     profile_preparation.h profile_preparation.cpp
+    profile_process_readiness.h profile_process_readiness.cpp
+    profile_prepare.h profile_prepare.cpp
     wire_number.h wire_number.cpp
     tolerance_math.h tolerance_math.cpp
     planned_setup.h native_plan_builder.h transition_metrics.h
@@ -75,6 +77,8 @@ if(BUILD_TESTING)
         ../../tests/compute/profile_prepared_e2e_tests.inc
         ../../tests/compute/profile_fixture_release_tests.inc
         ../../tests/compute/profile_preparation_tests.inc
+        ../../tests/compute/profile_process_readiness_tests.inc
+        ../../tests/compute/raw_profile_preparation_tests.inc
         ../../tests/compute/prepared_timing_guards_tests.inc
         ../../tests/compute/fixtures/profile_step_fixtures.h
         ../../tests/compute/fixtures/profile_plan_oracle.h)

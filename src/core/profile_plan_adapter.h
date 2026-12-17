@@ -15,6 +15,7 @@ compute::ProfilePlanTool makeProfilePlanTool(const ProfileTool&);
 compute::ProfilePlanCut makeProfilePlanCut(const SurfaceCut&);
 compute::ProfilePlanModel makeProfilePlanModel(const TurningProfile&, bool includeLabels = false);
 compute::ProfileSetup makeProfileStock(const Calculations&);
+Calculations desktopProfileStock(const compute::ProfileSetup&);
 
 // Takes resolved inputs and prepares split cuts for the motion planner.
 compute::ProfilePlanInput makeProfilePlanInput(const Parameters&, const Calculations&);

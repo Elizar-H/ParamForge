@@ -49,6 +49,8 @@ add_library(ParamForge.Core STATIC
     src/core/profile_plan_adapter.h src/core/profile_plan_adapter.cpp
     src/core/sleeve_input_adapter.h src/core/legacy_numeric_adapter.h
     src/core/legacy_prepare_adapter.h src/core/legacy_prepare_adapter.cpp
+    src/core/raw_profile_job.h src/core/profile_prepare_adapter.h src/core/profile_prepare_adapter.cpp
+    src/core/profile_process_adapter.h src/core/profile_process_adapter.cpp
     src/core/engine.h src/core/tolerances.h src/core/tooling.h src/core/planning.h src/core/postprocessor.h src/core/verifier.h src/core/operations.h
     src/core/model.cpp src/core/tolerances.cpp src/core/engine.cpp src/core/tooling.cpp
     src/core/planning.cpp src/core/postprocessor.cpp src/core/verifier.cpp src/core/operations.cpp

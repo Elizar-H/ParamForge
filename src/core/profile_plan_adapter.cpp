@@ -105,6 +105,37 @@ compute::ProfileSetup makeProfileStock(const Calculations& c)
     };
 }
 
+Calculations desktopProfileStock(const compute::ProfileSetup& c)
+{
+    return {
+        .stockLength = c.stockLength,
+        .cutLength = c.cutLength,
+        .clearOut = c.clearOut,
+        .clearIn = c.clearIn,
+        .boreEntryDiameter = c.boreEntryDiameter,
+        .drillDepth = c.drillDepth,
+        .targetBoreDiameter = c.targetBoreDiameter,
+        .targetFlangeDiameter = c.targetFlangeDiameter,
+        .targetLength = c.targetLength,
+        .cutoffWidth = c.cutoffWidth,
+        .partingFrontZ = c.partingFrontZ,
+        .partingBackZ = c.partingBackZ,
+        .jawsFrontZ = c.jawsFrontZ,
+        .rawStockLength = c.rawStockLength,
+        .stockOverhang = c.stockOverhang,
+        .gripLength = c.gripLength,
+        .chuckClearance = c.chuckClearance,
+        .secondClampStart = c.secondClampStart,
+        .secondClampEnd = c.secondClampEnd,
+        .availableSecondGrip = c.availableSecondGrip,
+        .firstGripLand = static_cast<qsizetype>(c.firstGripLand),
+        .lastGripLand = static_cast<qsizetype>(c.lastGripLand),
+        .softJawPocketDiameter = c.softJawPocketDiameter,
+        .softJawPocketDepth = c.softJawPocketDepth,
+        .targetBodyDiameter = c.targetBodyDiameter,
+    };
+}
+
 compute::ProfilePlanInput makeProfilePlanInput(const Parameters& p, const Calculations& c)
 {
     const auto pr = profileOf(p);

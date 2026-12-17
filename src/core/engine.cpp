@@ -8,6 +8,7 @@
 #include "native_plan_adapter.h"
 #include "postprocessor.h"
 #include "profile_plan_adapter.h"
+#include "raw_profile_job.h"
 #include "sleeve_input_adapter.h"
 #include "tolerances.h"
 #include "tooling.h"
@@ -315,8 +316,20 @@ Generation generate(const Parameters& input)
     QVector<Plan> plans;
     const bool profiled = hasProfile(input);
     std::optional<compute::LegacyPreparation> legacy;
+    std::optional<ProfileJob> profile;
     if (profiled)
-        result.errors = validateProfile(input, &plans);
+    {
+        profile = prepareProfileJob(input);
+        if (profile)
+        {
+            result.errors = profile->errors;
+            if (result.errors.isEmpty() && profile->prepared.ok())
+                for (const auto& plan : profile->prepared.plans)
+                    plans.append(desktopPlan(plan));
+        }
+        else
+            result.errors = validateProfile(input, &plans);
+    }
     else
     {
         legacy = compute::prepareLegacy(makeRawLegacyInput(input));
@@ -337,6 +350,16 @@ Generation generate(const Parameters& input)
         project.parameters = materializeLegacyParameters(input, *legacy);
         project.calculations = desktopSleeveStock(legacy->stock.value());
     }
+    else if (profile)
+    {
+        if (!profile->prepared.ok())
+        {
+            result.errors.append(Error{"turning", "Не удалось подготовить обработку профиля."});
+            return result;
+        }
+        project.parameters = *profile->parameters;
+        project.calculations = profile->stock;
+    }
     else
     {
         project.parameters = resolveStock(input);
@@ -346,12 +369,12 @@ Generation generate(const Parameters& input)
     activeParameters.remove("cardOverrides");
     activeParameters.remove("cardAdditions");
     activeParameters.remove("surfaceNames");
-    auto profile = activeParameters.value("turning").toObject();
+    auto activeProfile = activeParameters.value("turning").toObject();
     if (activeParameters.contains("turning"))
     {
-        profile.remove("leftFaceName");
-        profile.remove("rightFaceName");
-        activeParameters.insert("turning", profile);
+        activeProfile.remove("leftFaceName");
+        activeProfile.remove("rightFaceName");
+        activeParameters.insert("turning", activeProfile);
     }
     const auto canonical = QByteArray(Version) + "|" +
                            QJsonDocument(activeParameters).toJson(QJsonDocument::Compact);
@@ -393,11 +416,19 @@ Generation generate(const Parameters& input)
         request.legacyHeading = heading;
         try
         {
-            request.turning = makeProfileReleaseInput(project.parameters, project.calculations);
             std::vector<compute::PlannedSetup> preparedPlans;
-            preparedPlans.reserve(static_cast<std::size_t>(plans.size()));
-            for (const auto& plan : plans)
-                preparedPlans.push_back(nativePreparedPlan(plan));
+            if (profile)
+            {
+                request.turning = std::move(*profile->prepared.recipe);
+                preparedPlans = std::move(profile->prepared.plans);
+            }
+            else
+            {
+                request.turning = makeProfileReleaseInput(project.parameters, project.calculations);
+                preparedPlans.reserve(static_cast<std::size_t>(plans.size()));
+                for (const auto& plan : plans)
+                    preparedPlans.push_back(nativePreparedPlan(plan));
+            }
             auto completed = compute::completePrepared(request, std::move(preparedPlans));
             if (!completed.ok())
             {
