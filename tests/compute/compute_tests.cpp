@@ -3,6 +3,7 @@
 #include "compute/errors.h"
 #include "compute/generation.h"
 #include "compute/legacy_geometry_validation.h"
+#include "compute/legacy_prepare.h"
 #include "compute/legacy_planning.h"
 #include "compute/nc_post.h"
 #include "compute/nc_verify.h"
@@ -11,6 +12,7 @@
 #include "compute/passes.h"
 #include "compute/profile_cut_check.h"
 #include "compute/profile_geometry_validation.h"
+#include "compute/profile_shape_readiness.h"
 #include "compute/profile_dimensions.h"
 #include "compute/profile_route.h"
 #include "compute/profile_setup.h"
@@ -358,8 +360,12 @@ void stockAgainstUnitCells()
 #include "profile_setup_tests.inc"
 #include "nc_post_tests.inc"
 #include "nc_verify_tests.inc"
+#include "nc_verify_context_tests.inc"
 #include "legacy_wire_e2e_tests.inc"
+#include "legacy_tooling_tests.inc"
+#include "raw_legacy_preparation_tests.inc"
 #include "profile_geometry_validation_tests.inc"
+#include "profile_shape_readiness_tests.inc"
 #include "legacy_geometry_validation_tests.inc"
 #include "profile_dimensions_tests.inc"
 #include "profile_route_tests.inc"
@@ -390,15 +396,19 @@ int main()
     run("axial stock unit-cell oracle", stockAgainstUnitCells);
     run("axial profile geometry", axialProfileGeometry);
     run("fixed sleeve stock/setup", sleeveStockSetup);
+    run("legacy angular tooling and holder readiness", legacyTooling);
+    run("raw fixed sleeve preparation through verified wire release", rawLegacyPreparation);
     run("fixed sleeve blank selection and manufacturing readiness", sleeveReadiness);
     run("numeric tolerance table and deviations", toleranceMath);
     run("NC block lexing", ncWords);
     run("profiled stock and setup", profileSetupCalculation);
     run("native NC wire and revision", ncPostWire);
     run("NC modal verification", ncVerifyModal);
+    run("finite NC verification context", ncVerifyContextSanity);
     run("fixed sleeve native planning, posting and verification", legacyWireEndToEnd);
     run("profile geometry tolerance validation", profileGeometryValidation);
     run("legacy sleeve numerical geometry", legacyGeometryValidation);
+    run("profile shape checks and ordered editor diagnostics", profileShapeReadiness);
     run("profile setup access and stable cut order", profileRoute);
     run("profile dimensions, standard tolerances and axial closure", profileDimensions);
     run("profile tool demands, setup checks and bore splits", profileCutChecks);

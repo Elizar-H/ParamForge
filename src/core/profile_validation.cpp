@@ -2,6 +2,7 @@
 #include "card_additions.h"
 #include "compute/profile_dimensions.h"
 #include "compute/profile_geometry_validation.h"
+#include "compute/profile_shape_readiness.h"
 #include "geometry.h"
 #include "turning_profile.h"
 #include <QSet>
@@ -58,6 +59,134 @@ Error geometryError(const TurningProfile& profile, const compute::GeometryIssue&
     }
     throw std::logic_error("Unknown profile geometry issue");
 }
+
+using ShapeReason = compute::ProfileShapeReason;
+using ShapeStage = compute::ProfileShapeStage;
+using ShapeChain = compute::ProfileLandChain;
+using ShapeSide = compute::GeometryEdge;
+
+bool rejectLandName(const Land& land)
+{
+    return land.name.size() > 45 ||
+           std::any_of(land.name.begin(), land.name.end(), [](QChar c) { return !c.isPrint() && !c.isSurrogate(); });
+}
+
+Error structuralError(const TurningProfile& profile, ShapeReason reason, const QString& surface = {},
+                      ShapeSide edge = ShapeSide::None)
+{
+    switch (reason)
+    {
+    case ShapeReason::MissingOuter:
+        return {"turning", "У детали нет наружного профиля."};
+    case ShapeReason::DuplicateOrReservedSurface:
+        return {"turning", "Повторяется обозначение поверхности."};
+    case ShapeReason::IntermediateChamfer:
+        return {surface, edgeLocation(profile, surface, edge == ShapeSide::Front) +
+                         ": фаска промежуточного уступа требует отдельного контурного перехода. "
+                         "Программа пока рассчитывает фаски на торцах детали и у входов в отверстие."};
+    case ShapeReason::RejectedLandMetadata:
+        return {surface, "Название участка должно занимать одну строку до 45 знаков."};
+    case ShapeReason::InvalidDiameter:
+    case ShapeReason::InvalidLength:
+        return {surface, profile.label(surface) + ": проверьте размер и предельные отклонения."};
+    case ShapeReason::NonPositiveSpan:
+        return {surface, "Длина ступени должна быть положительной."};
+    case ShapeReason::TotalOutOfRange:
+        return {"turning", "Суммарная длина находится вне диапазона расчёта."};
+    }
+    throw std::logic_error("Unknown profile shape issue");
+}
+
+bool roundTripsShapeIds(const TurningProfile& original, const compute::ProfileGeometry& projected)
+{
+    if (QString::fromStdString(projected.derivedBoreId) != original.derivedBoreId)
+        return false;
+    const auto chain = [](const QVector<Land>& raw, const std::vector<compute::AxialLand>& native)
+    {
+        for (qsizetype i = 0; i < raw.size(); ++i)
+            if (QString::fromStdString(native[static_cast<std::size_t>(i)].id) != raw[i].id)
+                return false;
+        return true;
+    };
+    return chain(original.outer, projected.outer) && chain(original.inner, projected.inner);
+}
+
+void validateShapeWithRawIds(const TurningProfile& pr, const compute::ProfileGeometry& geometry,
+                             QSet<QString>& surfaces, QVector<Error>& errors)
+{
+    // JSON-normalized IDs use the native path. Internally constructed malformed UTF-16
+    // must retain QString equality, especially when several keys map to the same UTF-8 replacement.
+    errors += profileChamferProblems(pr);
+    if (errors.isEmpty())
+        errors += profileChamferProblems(pr, true);
+    const auto report = [&](ShapeReason reason, const QString& where = {}, ShapeSide edge = ShapeSide::None)
+    {
+        errors.append(structuralError(pr, reason, where, edge));
+    };
+    for (const auto* chain : {&pr.outer, &pr.inner})
+        for (const auto& land : *chain)
+        {
+            if (land.id.isEmpty() || land.id == "drill" || surfaces.contains(land.id))
+                report(ShapeReason::DuplicateOrReservedSurface);
+            surfaces.insert(land.id);
+            if (&land != &chain->first() && land.frontChamfer.present())
+                report(ShapeReason::IntermediateChamfer, land.id, ShapeSide::Front);
+            if (&land != &chain->last() && land.backChamfer.present())
+                report(ShapeReason::IntermediateChamfer, land.id, ShapeSide::Back);
+            if (rejectLandName(land))
+                report(ShapeReason::RejectedLandMetadata, land.id);
+            if (!compute::profileSizeWithinRange({land.diameter.nominal, land.diameter.lower, land.diameter.upper}))
+                report(ShapeReason::InvalidDiameter, land.id);
+            if (!compute::profileSizeWithinRange({land.length.nominal, land.length.lower, land.length.upper}))
+                report(ShapeReason::InvalidLength, land.id);
+            if (!compute::profileSpanHasPositiveLength(pr.span(land.id)))
+                report(ShapeReason::NonPositiveSpan, land.id);
+        }
+    if (!compute::profileTotalWithinRange(pr.total(true)))
+        report(ShapeReason::TotalOutOfRange);
+    compute::visitProfileToleranceIssues(geometry, !errors.isEmpty(),
+        [&](const compute::GeometryIssue& issue) { errors.append(geometryError(pr, issue)); });
+}
+
+void validateShape(const TurningProfile& pr, QSet<QString>& surfaces, QVector<Error>& errors)
+{
+    const auto geometry = geometry_detail::axialProfile(pr);
+    if (!roundTripsShapeIds(pr, geometry))
+    {
+        validateShapeWithRawIds(pr, geometry, surfaces, errors);
+        return;
+    }
+
+    const auto landAt = [&](ShapeChain chain, std::size_t index) -> const Land&
+    {
+        return (chain == ShapeChain::Outer ? pr.outer : pr.inner).at(static_cast<qsizetype>(index));
+    };
+    QVector<Error> pendingChamfers;
+    compute::visitProfileShapeIssues(geometry,
+        [&](ShapeStage stage, const compute::ProfileShapeIssue& issue)
+        {
+            auto& destination = stage == ShapeStage::Inspection ? errors : pendingChamfers;
+            if (const auto* frame = std::get_if<compute::GeometryIssue>(&issue))
+                destination.append(geometryError(pr, *frame));
+            else
+            {
+                const auto& shape = std::get<compute::ProfileShapeStructuralIssue>(issue);
+                const auto where = shape.land ? landAt(shape.land->chain, shape.land->index).id : QString{};
+                destination.append(structuralError(pr, shape.reason, where, shape.edge));
+            }
+        },
+        [&](ShapeChain chain, std::size_t index)
+        {
+            const auto& land = landAt(chain, index);
+            surfaces.insert(land.id); // Downstream route checks still consume original QString IDs.
+            return rejectLandName(land);
+        },
+        [&](ShapeStage)
+        {
+            errors += pendingChamfers;
+            pendingChamfers.clear();
+        });
+}
 } // namespace
 
 QVector<Error> profileChamferProblems(const TurningProfile& pr, bool calculated)
@@ -77,37 +206,10 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
         const auto pr = profileOf(p);
         if (pr.outer.isEmpty())
             return {{"turning", "У детали нет наружного профиля."}};
-        errors += profileChamferProblems(pr);
-        if (errors.isEmpty())
-            errors += profileChamferProblems(pr, true);
         QSet<QString> surfaces{"front", "back"}, toolIds, seen;
         QHash<int, QString> numbers;
         auto in = [](double n, double low, double high) { return std::isfinite(n) && n >= low && n <= high; };
-        for (auto* chain : {&pr.outer, &pr.inner})
-            for (const auto& l : *chain)
-            {
-                if (l.id.isEmpty() || l.id == "drill" || surfaces.contains(l.id))
-                    report("turning", "Повторяется обозначение поверхности.");
-                surfaces.insert(l.id);
-                for (const bool front : {true, false})
-                    if (front ? (&l != &chain->first() && l.frontChamfer.present()) :
-                                (&l != &chain->last() && l.backChamfer.present()))
-                        report(l.id, edgeLocation(pr, l.id, front) + ": фаска промежуточного уступа требует отдельного "
-                                     "контурного перехода. Программа пока рассчитывает фаски на торцах детали и у входов в отверстие.");
-                if (l.name.size() > 45 ||
-                    std::any_of(l.name.begin(), l.name.end(), [](QChar c) { return !c.isPrint() && !c.isSurrogate(); }))
-                    report(l.id, "Название участка должно занимать одну строку до 45 знаков.");
-                for (const auto* size : {&l.diameter, &l.length})
-                    if (!compute::profileSizeWithinRange({size->nominal, size->lower, size->upper}))
-                        report(l.id, pr.label(l.id) + ": проверьте размер и предельные отклонения.");
-                // Retain raw QString equality for duplicate or malformed IDs before checking the numerical span.
-                if (!compute::profileSpanHasPositiveLength(pr.span(l.id)))
-                    report(l.id, "Длина ступени должна быть положительной.");
-            }
-        if (!compute::profileTotalWithinRange(pr.total(true)))
-            report("turning", "Суммарная длина находится вне диапазона расчёта.");
-        compute::visitProfileToleranceIssues(geometry_detail::axialProfile(pr), !errors.isEmpty(),
-            [&](const compute::GeometryIssue& issue) { errors.append(geometryError(pr, issue)); });
+        validateShape(pr, surfaces, errors);
         if (p.s("controller") != "axioma" && p.s("controller") != "sinumerik840dsl")
             report("controller", "Неизвестная система ЧПУ.");
         for (const auto& f :

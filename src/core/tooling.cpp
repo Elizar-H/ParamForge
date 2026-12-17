@@ -1,118 +1,153 @@
 #include "tooling.h"
-#include <cmath>
+#include "legacy_numeric_adapter.h"
+#include "compute/legacy_tooling.h"
+#include <algorithm>
 #include <stdexcept>
 
 namespace pf
 {
+namespace
+{
+QString text(std::string_view value)
+{
+    return QString::fromUtf8(value.data(), static_cast<qsizetype>(value.size()));
+}
+
+BoringTool desktopBoringTool(const compute::LegacyBoringTool& tool, const QString& customName = {})
+{
+    return {text(tool.id), tool.holder == compute::LegacyBoringHolder::Custom ? customName : text(tool.catalogName),
+            tool.diameter, tool.minBore, tool.offset, tool.length, tool.minOverhang, tool.maxOverhang};
+}
+
+bool printable(const QString& value)
+{
+    return std::ranges::all_of(value, [](QChar ch) { return ch.isPrint(); });
+}
+
+QString numericField(const compute::LegacyToolIssue& issue)
+{
+    return text(compute::legacyNumericRules()[static_cast<std::size_t>(issue.field.value())].key);
+}
+
+Error desktopIssue(const compute::LegacyToolIssue& issue, const std::optional<BoringTool>& selected)
+{
+    using Issue = compute::LegacyToolIssueKind;
+    switch (issue.kind)
+    {
+    case Issue::UnknownBoringTool:
+        return {"boringTool", "Неизвестная расточная оправка."};
+    case Issue::UnknownOuterTool:
+        return {"outerTool", "Неизвестный наружный резец."};
+    case Issue::UnknownBodyTool:
+        return {"bodyTool", "Неизвестный обратный наружный резец."};
+    case Issue::CustomOuterName:
+        return {"customOuterName", "Введите название резца в одну строку, до 35 знаков."};
+    case Issue::CustomBodyName:
+        return {"customBodyName", "Введите название резца в одну строку, до 35 знаков."};
+    case Issue::ToolNumberRange:
+    case Issue::CorrectorNumberRange:
+        return {numericField(issue),
+                QString(issue.kind == Issue::CorrectorNumberRange ? "Номер корректора" : "Номер инструмента") +
+                    " должен быть целым числом от 1 до " + QString::number(static_cast<int>(issue.maximum)) + "."};
+    case Issue::OuterBoringNumberCollision:
+        return {numericField(issue), "Наружный резец и расточная оправка должны иметь разные номера T."};
+    case Issue::BodyNumberCollision:
+        return {numericField(issue),
+                "Обратный резец, резец для буртика и расточная оправка должны иметь разные номера T."};
+    case Issue::ToolDimensionRange:
+        return {numericField(issue), "Размер инструмента должен быть положительным и не больше 1000 мм."};
+    case Issue::CustomBoringNameLength:
+        return {"customBoringName", "Введите название оправки длиной до 35 знаков."};
+    case Issue::CustomBoringNamePrintable:
+        return {"customBoringName", "Название оправки должно быть в одну строку."};
+    case Issue::CustomBoringMinimumOpening:
+        return {numericField(issue), "Минимальное отверстие должно быть не меньше диаметра оправки."};
+    case Issue::CustomBoringOffset:
+        return {numericField(issue),
+                "При диаметре оправки " + localized(selected.value().diameter) + " мм и минимальном отверстии " +
+                    localized(selected.value().minBore) + " мм вершина от оси должна быть " + localized(issue.minimum) +
+                    "…" + localized(issue.maximum) + " мм. Сейчас " + localized(issue.actual) + " мм."};
+    case Issue::BoringOverhang:
+        return {numericField(issue), "Для " + selected.value().name + " вылет должен быть " +
+                    localized(issue.minimum) + "…" + localized(issue.maximum) + " мм."};
+    case Issue::BoringClamp:
+        return {numericField(issue), "Длина зажима оправки должна быть не меньше " + localized(issue.minimum) +
+                    " мм (4 диаметра)."};
+    case Issue::BoringCombinedLength:
+        return {numericField(issue),
+                "Сумма вылета и зажима превышает длину оправки " + localized(issue.maximum) + " мм."};
+    }
+    throw std::logic_error("Неизвестная проверка настройки инструмента.");
+}
+} // namespace
+
 QString turningToolName(const Parameters& p)
 {
-    return p.s("outerTool") == "custom" ? p.s("customOuterName") : QString("SCLCR 2525M12");
+    return p.s("outerTool") == text(compute::LegacyCustomToolId) ? p.s("customOuterName")
+                                                               : text(compute::LegacyOuterToolName);
 }
 QString bodyToolName(const Parameters& p)
 {
-    return p.s("bodyTool") == "custom" ? p.s("customBodyName") : QString("SCLCL 2525M12");
+    return p.s("bodyTool") == text(compute::LegacyCustomToolId) ? p.s("customBodyName")
+                                                              : text(compute::LegacyBodyToolName);
 }
 const QVector<BoringTool>& boringTools()
 {
-    static const QVector<BoringTool> tools = {{"a32t", "A32T-SCLCR 12", 32, 40, 22, 300, 48, 128},
-                                              {"a40t", "A40T-SCLCR 12", 40, 50, 27, 300, 60, 160}};
+    static const auto tools = []
+    {
+        const auto catalog = compute::legacyBoringCatalog();
+        QVector<BoringTool> result;
+        result.reserve(static_cast<qsizetype>(catalog.size()));
+        for (const auto& tool : catalog)
+            result.append(desktopBoringTool(tool));
+        return result;
+    }();
     return tools;
 }
 QString partingToolName(const Parameters& p)
 {
-    return p.n("cutoffWidth") == 3 ? QString("QD-NN2G60C25A / QD-NG-0300-0002-CM 1125")
+    return p.n("cutoffWidth") == 3 ? text(compute::LegacyPartingToolWidth3Name)
                                    : "Отрезной инструмент под рез " + localized(p.n("cutoffWidth")) + " мм";
 }
 BoringTool boringTool(const Parameters& p)
 {
-    if (p.s("boringTool") == "custom")
-        return {"custom",
-                p.s("customBoringName"),
-                p.n("customBoringDiameter"),
-                p.n("customBoringMinBore"),
-                p.n("customBoringOffset"),
-                p.n("customBoringLength"),
-                1,
-                p.n("customBoringMaxOverhang")};
-    for (const auto& tool : boringTools())
-        if (tool.id == p.s("boringTool"))
-            return tool;
-    throw std::invalid_argument("Неизвестная расточная оправка.");
+    const auto id = p.s("boringTool").toStdString();
+    const bool custom = id == compute::LegacyCustomToolId;
+    const auto selected = compute::resolveLegacyBoringTool(id, custom ? legacyNumericInput(p)
+                                                                      : compute::LegacyNumericInputs{});
+    if (!selected)
+        throw std::invalid_argument("Неизвестная расточная оправка.");
+    return desktopBoringTool(*selected, custom ? p.s("customBoringName") : QString());
 }
 QVector<Error> validateToolSetup(const Parameters& p)
 {
-    QVector<Error> errors;
-    BoringTool tool;
-    try
+    const auto controller = p.s("controller").toStdString();
+    const auto outer = p.s("outerTool").toStdString();
+    const auto body = p.s("bodyTool").toStdString();
+    const auto boring = p.s("boringTool").toStdString();
+    compute::LegacyToolInput input{controller, outer, body, boring, {}};
+    const auto readName = [&](const char* key)
     {
-        tool = boringTool(p);
-    }
-    catch (const std::exception& e)
-    {
-        return {{"boringTool", QString::fromUtf8(e.what())}};
-    }
-    const auto fail = [&](const QString& key, const QString& text) { errors.append({key, text}); };
-    if (p.s("outerTool") != "sclcr" && p.s("outerTool") != "custom")
-        fail("outerTool", "Неизвестный наружный резец.");
-    if (p.s("bodyTool") != "sclcl" && p.s("bodyTool") != "custom")
-        fail("bodyTool", "Неизвестный обратный наружный резец.");
-    for (const auto& prefix : {QString("Outer"), QString("Body")})
-    {
-        if (p.s(prefix.toLower() + "Tool") != "custom")
-            continue;
-        const auto key = "custom" + prefix + "Name";
         const auto name = p.s(key);
-        bool printable = true;
-        for (const auto ch : name)
-            printable &= ch.isPrint();
-        if (name.trimmed().isEmpty() || name.size() > 35 || !printable)
-            fail(key, "Введите название резца в одну строку, до 35 знаков.");
-    }
-    for (const auto& key : {"outerToolNumber", "outerCorrector", "bodyToolNumber", "bodyCorrector",
-                            "boringToolNumber", "boringCorrector"})
+        return !name.trimmed().isEmpty() && name.size() <= 35 && printable(name);
+    };
+    if (outer == compute::LegacyCustomToolId)
+        input.names.outerCustomAccepted = readName("customOuterName");
+    if (body == compute::LegacyCustomToolId)
+        input.names.bodyCustomAccepted = readName("customBodyName");
+    const bool custom = boring == compute::LegacyCustomToolId;
+    const auto name = custom ? p.s("customBoringName") : QString();
+    if (custom)
     {
-        const bool corrector = QString(key).endsWith("Corrector");
-        const int maximum = corrector && p.s("controller") == "axioma" ? 4 : 99;
-        if (!std::isfinite(p.n(key)) || p.n(key) < 1 || p.n(key) > maximum || p.n(key) != std::floor(p.n(key)))
-            fail(key, QString(corrector ? "Номер корректора" : "Номер инструмента") +
-                          " должен быть целым числом от 1 до " + QString::number(maximum) + ".");
+        input.names.boringLengthAccepted = !name.trimmed().isEmpty() && name.size() <= 35;
+        input.names.boringPrintable = printable(name);
     }
-    if (p.n("outerToolNumber") == p.n("boringToolNumber"))
-        fail("boringToolNumber", "Наружный резец и расточная оправка должны иметь разные номера T.");
-    if (p.n("bodyToolNumber") == p.n("outerToolNumber") || p.n("bodyToolNumber") == p.n("boringToolNumber"))
-        fail("bodyToolNumber", "Обратный резец, резец для буртика и расточная оправка должны иметь разные номера T.");
-    for (const auto& key : {"boringOverhang", "boringClamp", "customBoringDiameter", "customBoringMinBore",
-                            "customBoringOffset", "customBoringLength", "customBoringMaxOverhang"})
-        if (!std::isfinite(p.n(key)) || p.n(key) <= 0 || p.n(key) > 1000)
-            fail(key, "Размер инструмента должен быть положительным и не больше 1000 мм.");
-    if (!errors.isEmpty())
-        return errors;
-    if (tool.id == "custom")
-    {
-        if (tool.name.trimmed().isEmpty() || tool.name.size() > 35)
-            fail("customBoringName", "Введите название оправки длиной до 35 знаков.");
-        for (const auto ch : tool.name)
-            if (!ch.isPrint())
-            {
-                fail("customBoringName", "Название оправки должно быть в одну строку.");
-                break;
-            }
-        if (tool.minBore < tool.diameter)
-            fail("customBoringMinBore", "Минимальное отверстие должно быть не меньше диаметра оправки.");
-        if (tool.offset < tool.diameter / 2 || tool.offset > tool.minBore - tool.diameter / 2)
-            fail("customBoringOffset",
-                 "При диаметре оправки " + localized(tool.diameter) + " мм и минимальном отверстии " +
-                     localized(tool.minBore) + " мм вершина от оси должна быть " + localized(tool.diameter / 2) +
-                     "…" + localized(tool.minBore - tool.diameter / 2) + " мм. Сейчас " + localized(tool.offset) + " мм.");
-    }
-    if (p.n("boringOverhang") < tool.minOverhang || p.n("boringOverhang") > tool.maxOverhang)
-        fail("boringOverhang", "Для " + tool.name + " вылет должен быть " + localized(tool.minOverhang) + "…" +
-                                   localized(tool.maxOverhang) + " мм.");
-    if (p.n("boringClamp") < 4 * tool.diameter)
-        fail("boringClamp",
-             "Длина зажима оправки должна быть не меньше " + localized(4 * tool.diameter) + " мм (4 диаметра).");
-    if (p.n("boringOverhang") + p.n("boringClamp") > tool.length + 1e-8)
-        fail("boringOverhang", "Сумма вылета и зажима превышает длину оправки " + localized(tool.length) + " мм.");
+    const auto checked = compute::validateLegacyToolSetup(input, legacyNumericInput(p));
+    const auto selected = checked.boringTool ? std::optional(desktopBoringTool(*checked.boringTool, name)) : std::nullopt;
+    QVector<Error> errors;
+    errors.reserve(static_cast<qsizetype>(checked.issues.size()));
+    for (const auto& issue : checked.issues)
+        errors.append(desktopIssue(issue, selected));
     return errors;
 }
 } // namespace pf

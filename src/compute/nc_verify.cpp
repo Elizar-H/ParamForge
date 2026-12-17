@@ -231,6 +231,22 @@ NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context
         return result;
     }
 
+    // The text/controller/line-count diagnostics above retain their ordering.
+    // The standalone entry point must not let NaN disable a physical comparison.
+    const auto& setup = context.setup;
+    if (!std::isfinite(setup.stockFrontZ) || !std::isfinite(setup.jawsFrontZ) ||
+        !std::isfinite(setup.gripLength) || !std::isfinite(setup.gripDiameter) || !std::isfinite(setup.rearZ))
+    {
+        fail("Некорректный установ УП.");
+        return result;
+    }
+    if (!std::isfinite(context.maxX) || !std::isfinite(context.minZ) || !std::isfinite(context.maxZ) ||
+        !std::isfinite(context.rpmMax))
+    {
+        fail("Для проверки нужны конечные границы установа и ограничение оборотов.");
+        return result;
+    }
+
     std::bitset<711> preparation;
     std::vector<int> cuttingTools;
     int lastN = -1, tool = 0, corrector = 0, feedMode = 0;

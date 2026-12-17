@@ -18,9 +18,13 @@ add_library(ParamForge.Compute STATIC
     axial_profile.h axial_profile.cpp axial_metric.h
     profile_dimensions.h profile_dimensions.cpp
     profile_geometry_validation.h profile_geometry_validation.cpp
+    profile_shape_readiness.h profile_shape_readiness.cpp
     legacy_geometry_validation.h legacy_geometry_validation.cpp
     stock_setup.h stock_setup.cpp
     sleeve_readiness.h sleeve_readiness.cpp
+    legacy_numeric.h legacy_numeric.cpp
+    legacy_tooling.h legacy_tooling.cpp
+    legacy_prepare.h legacy_prepare.cpp
     profile_setup.h profile_setup.cpp
     profile_preparation.h profile_preparation.cpp
     wire_number.h wire_number.cpp
@@ -36,6 +40,8 @@ add_library(ParamForge.Compute STATIC
     nc_verify.h nc_verify.cpp
     nc_post.h nc_post.cpp
     sha256.h sha256.cpp)
+include("${CMAKE_CURRENT_SOURCE_DIR}/legacy_numeric_schema.cmake")
+paramforge_embed_legacy_numeric_schema(ParamForge.Compute "${CMAKE_CURRENT_SOURCE_DIR}/../resources/schema.json")
 target_compile_features(ParamForge.Compute PUBLIC cxx_std_20)
 target_include_directories(ParamForge.Compute PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/..>")
 set_target_properties(ParamForge.Compute PROPERTIES FOLDER "Libraries"
@@ -57,8 +63,12 @@ if(BUILD_TESTING)
         ../../tests/compute/profile_setup_tests.inc
         ../../tests/compute/nc_post_tests.inc
         ../../tests/compute/nc_verify_tests.inc
+        ../../tests/compute/nc_verify_context_tests.inc
         ../../tests/compute/legacy_wire_e2e_tests.inc
+        ../../tests/compute/legacy_tooling_tests.inc
+        ../../tests/compute/raw_legacy_preparation_tests.inc
         ../../tests/compute/profile_geometry_validation_tests.inc
+        ../../tests/compute/profile_shape_readiness_tests.inc
         ../../tests/compute/legacy_geometry_validation_tests.inc
         ../../tests/compute/profile_route_tests.inc
         ../../tests/compute/profile_cut_check_tests.inc
