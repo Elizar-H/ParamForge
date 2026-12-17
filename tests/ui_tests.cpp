@@ -5134,6 +5134,71 @@ class UiTests final : public QObject
         QApplication::sendEvent(path, &wheel);
         QVERIFY(QLineF(arcPoint(0), arcPoint(1)).length() < .94 * span);
 
+        QVERIFY(verified->sourceProfile && verified->sourceProfile->length() == 60.);
+        auto* mode3D = w.inspection->findChild<QToolButton*>("trajectoryView3D");
+        auto* mode2D = w.inspection->findChild<QToolButton*>("trajectoryView2D");
+        auto* fitArc = w.inspection->findChild<QToolButton*>("fitSelection");
+        auto* model = path->findChild<pf::ui::Part3D*>("trajectory3D");
+        QVERIFY(mode3D && mode2D && fitArc && model && mode3D->isEnabled());
+        QTest::mouseClick(mode3D, Qt::LeftButton);
+        QTRY_VERIFY(path->showingModel() && model->isVisible() && model->isValid());
+        const auto whole = model->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(!whole.isNull());
+        const auto background = pf::ui::paper().rgb();
+        int bodyPixels = 0;
+        for (int y = whole.height() / 4; y < 3 * whole.height() / 4; ++y)
+            for (int x = whole.width() / 5; x < 4 * whole.width() / 5; ++x)
+                bodyPixels += whole.pixel(x, y) != background;
+        QVERIFY(bodyPixels * 10 > whole.width() * whole.height());
+
+        QTest::mouseClick(fitArc, Qt::LeftButton);
+        const auto close = model->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(QLineF(arcPoint(0), arcPoint(1)).length() > 25.);
+        const auto hasStroke = [&](const QImage& frame, QPointF point)
+        {
+            const QPointF bufferPixel(point.x() * frame.width() / model->width(),
+                                      point.y() * frame.height() / model->height());
+            const auto box = QRect(bufferPixel.toPoint() - QPoint(5, 5), QSize(11, 11)).intersected(frame.rect());
+            for (int y = box.top(); y <= box.bottom(); ++y)
+                for (int x = box.left(); x <= box.right(); ++x)
+                {
+                    const auto pixel = frame.pixel(x, y);
+                    if (std::abs(qRed(cutting) - qRed(pixel)) + std::abs(qGreen(cutting) - qGreen(pixel)) +
+                        std::abs(qBlue(cutting) - qBlue(pixel)) < 22)
+                        return true;
+                }
+            return false;
+        };
+        QVERIFY(hasStroke(close, arcPoint(.20)) && hasStroke(close, arcPoint(.48)) && hasStroke(close, arcPoint(.78)));
+        QVERIFY(!hasStroke(close, (arcPoint(0) + arcPoint(1)) / 2.)); // No chord in the framebuffer.
+
+        const auto rotation = model->viewRotation();
+        const auto orbitFrom = QPointF(model->rect().center() + QPoint(-76, -10));
+        const auto orbitTo = orbitFrom + QPointF(51, 24);
+        QMouseEvent orbitStart(QEvent::MouseButtonPress, orbitFrom, model->mapToGlobal(orbitFrom),
+                               Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent orbitDrag(QEvent::MouseMove, orbitTo, model->mapToGlobal(orbitTo),
+                              Qt::NoButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent orbitEnd(QEvent::MouseButtonRelease, orbitTo, model->mapToGlobal(orbitTo),
+                             Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(model, &orbitStart);
+        QApplication::sendEvent(model, &orbitDrag);
+        QApplication::sendEvent(model, &orbitEnd);
+        QVERIFY(rotation != model->viewRotation());
+        const auto rotated = model->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(rotated != close && hasStroke(rotated, arcPoint(.48)));
+        QTest::mouseClick(code->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          code->cursorRect(QTextCursor(code->document()->firstBlock())).center() + QPoint(8, 0));
+        QTRY_VERIFY(code->extraSelections().isEmpty());
+        QVERIFY(model->rect().contains(arcPoint(.48).toPoint()));
+        QTest::mouseClick(model, Qt::LeftButton, Qt::NoModifier, arcPoint(.48).toPoint());
+        QTRY_COMPARE(code->extraSelections().size(), 1);
+        QCOMPARE(code->textCursor().blockNumber(), 1);
+        QVERIFY(!w.currentProject().has_value() && !w.isReady() && !w.exportButton->isEnabled());
+        screenshot(w, "step-r2-existing-3d-code-and-trajectory");
+        QTest::mouseClick(mode2D, Qt::LeftButton);
+        QVERIFY(!path->showingModel() && model->isHidden());
+
         pages->setCurrentWidget(overview);
         {
             const QSignalBlocker guard(w.controller);

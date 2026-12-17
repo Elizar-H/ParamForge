@@ -1,5 +1,6 @@
 #include "part_3d.h"
 #include "core/geometry.h"
+#include "compute/meridian_profile.h"
 #include "drawing.h"
 #include "theme.h"
 #include <QMatrix4x4>
@@ -207,6 +208,80 @@ QQuaternion magneticView(const QQuaternion& freeView)
 }
 } // namespace
 
+struct Part3D::AnalyticOutline
+{
+    struct Segment
+    {
+        compute::Point fromTangent, toTangent;
+        float first, last; // fractions of one real feature, not of display facets
+    };
+    ProfileOutline outline;
+    QVector<Segment> segments;
+
+    static std::unique_ptr<const AnalyticOutline> make(const compute::MeridianProfile& profile)
+    {
+        if (profile.capability() != compute::MeridianProfileCapability::CertifiedMonotoneSection ||
+            profile.role() == compute::MeridianProfileRole::Aim || profile.outer().empty())
+            return {};
+        auto result = std::make_unique<AnalyticOutline>();
+        double span = profile.length();
+        for (const auto& edge : profile.outer())
+            span = std::max(span, 2 * compute::meridianBounds(edge.curve).maxR);
+        if (!std::isfinite(span) || !(span > 0) || profile.outer().size() + profile.inner().size() > 128)
+            return {};
+
+        int edges = 0;
+        const double sagitta = span / 4096.;
+        const auto append = [&](const compute::MeridianEdge& edge, bool reversed = false)
+        {
+            const auto curve = reversed ? compute::reverseMeridianCurve(edge.curve) : edge.curve;
+            const auto* arc = std::get_if<compute::MeridianArc>(&curve);
+            int steps = 1;
+            if (arc)
+            {
+                const auto radius = std::hypot(arc->from.z - arc->center.z, arc->from.r - arc->center.r);
+                const auto angle = 4 * std::asin(std::sqrt(std::clamp(sagitta / radius / 2., 0., 1.)));
+                if (!(angle > 0))
+                    return false;
+                steps = int(std::clamp(std::ceil(std::abs(arc->signedSweepRadians) / angle), 4., 64.));
+            }
+            if ((edges += steps) > 256)
+                return false;
+            const auto tangent = [&](compute::Point point)
+            {
+                if (arc)
+                    return compute::Point{-(point.r - arc->center.r) * arc->signedSweepRadians,
+                                           (point.z - arc->center.z) * arc->signedSweepRadians};
+                const auto& line = std::get<compute::MeridianLine>(curve);
+                return compute::Point{line.to.z - line.from.z, line.to.r - line.from.r};
+            };
+            const auto id = edge.role == compute::MeridianBoundaryRole::Axis ? QString{} : QString::fromStdString(edge.id);
+            for (int i = 0; i < steps; ++i)
+            {
+                const auto first = double(i) / steps, last = double(i + 1) / steps;
+                const auto from = compute::pointAt(curve, first), to = compute::pointAt(curve, last);
+                result->outline.points.append(QPointF(from.z, from.r));
+                result->outline.surfaces.append(id);
+                result->segments.append({tangent(from), tangent(to), float(first), float(last)});
+            }
+            return true;
+        };
+        if (const auto& face = profile.frontFace(); face && !append(*face))
+            return {};
+        for (const auto& edge : profile.outer())
+            if (!append(edge))
+                return {};
+        if (const auto& face = profile.backFace(); face && !append(*face))
+            return {};
+        for (auto edge = profile.inner().rbegin(); edge != profile.inner().rend(); ++edge)
+            if (!append(*edge, true))
+                return {};
+        if (const auto& closure = profile.axis(); closure && !append(*closure, true))
+            return {};
+        return result;
+    }
+};
+
 Part3D::Part3D(QWidget* parent) : QOpenGLWidget(parent)
 {
     // The projected tool paths share the mesh framebuffer. Painter antialiasing
@@ -235,9 +310,11 @@ Part3D::~Part3D()
 }
 void Part3D::setParameters(const Parameters& p)
 {
-    if (parameters == p)
+    const bool replacingAnalytic = bool(analyticOutline);
+    clearAnalyticMachiningSetup();
+    if (parameters == p && !replacingAnalytic)
         return;
-    if (hasProfile(parameters) && hasProfile(p))
+    if (!replacingAnalytic && hasProfile(parameters) && hasProfile(p))
     {
         const auto before = parameters.json().value("turning").toObject();
         const auto after = p.json().value("turning").toObject();
@@ -249,7 +326,7 @@ void Part3D::setParameters(const Parameters& p)
             return;
         }
     }
-    else if (!hasProfile(parameters) && !hasProfile(p))
+    else if (!replacingAnalytic && !hasProfile(parameters) && !hasProfile(p))
     {
         const auto& sizes = dimensions();
         if (std::all_of(sizes.cbegin(), sizes.cend(), [&](const Dimension& size)
@@ -264,6 +341,7 @@ void Part3D::setParameters(const Parameters& p)
 }
 void Part3D::setMachiningSetup(const Parameters& p, bool flipped, const QRectF& travel)
 {
+    clearAnalyticMachiningSetup();
     checkSetupVisibility = true;
     if (parameters == p && setupFlipped == flipped && machiningTravel == travel)
     {
@@ -274,6 +352,38 @@ void Part3D::setMachiningSetup(const Parameters& p, bool flipped, const QRectF& 
     setupFlipped = flipped;
     machiningTravel = travel;
     dirty = true;
+    update();
+}
+
+bool Part3D::setAnalyticMachiningSetup(std::shared_ptr<const compute::MeridianProfile> source, const QRectF& travel)
+{
+    if (!source || travel.isEmpty())
+        return false;
+    auto outline = AnalyticOutline::make(*source);
+    if (!outline)
+        return false;
+    // The verified trace and CAD model share one local datum, not a machining
+    // setup. Do not apply a legacy stock, mirror or working-zero offset.
+    analyticOutline = std::move(outline);
+    machiningTravel = travel;
+    setupFlipped = false;
+    checkSetupVisibility = true;
+    highlightedSurfaces.clear();
+    previewStock.reset();
+    dirty = true;
+    update();
+    return true;
+}
+
+void Part3D::clearAnalyticMachiningSetup()
+{
+    if (!analyticOutline)
+        return;
+    analyticOutline.reset();
+    machiningTravel.reset();
+    dirty = true;
+    meshCount = 0;
+    pickMesh.clear();
     update();
 }
 
@@ -307,7 +417,7 @@ void Part3D::setHighlightedSurfaces(const QStringList& surfaces, const std::opti
 }
 void Part3D::setSetupFlipped(bool flipped)
 {
-    if (setupFlipped != flipped)
+    if (!analyticOutline && setupFlipped != flipped)
     {
         setupFlipped = flipped;
         dirty = true;
@@ -458,11 +568,16 @@ void Part3D::rebuild()
     pickMesh.clear();
     surfaceVertices.clear();
     endRims.clear();
-    const auto turning = hasProfile(parameters) ? profileOf(parameters) : TurningProfile{};
-    const auto outline = turning.outer.isEmpty() ? sleeveOutline(parameters, machiningTravel.has_value()) :
-                         highlightedSurfaces.contains("drill/tip")
-                             ? drilledStock(parameters, previewStock ? *previewStock : profileCalculations(parameters, turning)) :
-                         profileOutline(turning, machiningTravel.has_value());
+    ProfileOutline legacy;
+    if (!analyticOutline)
+    {
+        const auto turning = hasProfile(parameters) ? profileOf(parameters) : TurningProfile{};
+        legacy = turning.outer.isEmpty() ? sleeveOutline(parameters, machiningTravel.has_value()) :
+                 highlightedSurfaces.contains("drill/tip")
+                     ? drilledStock(parameters, previewStock ? *previewStock : profileCalculations(parameters, turning)) :
+                 profileOutline(turning, machiningTravel.has_value());
+    }
+    const auto& outline = analyticOutline ? analyticOutline->outline : legacy;
     const auto& profile = outline.points;
     double length = 0, diameter = 0;
     for (const auto& pt : profile)
@@ -505,6 +620,34 @@ void Part3D::rebuild()
     {
         const auto a = profile[i], b = profile[(i + 1) % profile.size()];
         const auto& id = outline.surfaces[i];
+        if (analyticOutline)
+        {
+            // The virtual axis closes the cut plane, not a revolved surface.
+            if (a.y() == 0 && b.y() == 0)
+                continue;
+            const auto firstVertex = int(vertices.size());
+            const auto& curve = analyticOutline->segments[i];
+            const auto normal = [&](compute::Point t, QPointF radial)
+            {
+                return QVector3D(float(-t.r), float(t.z * radial.x()), float(t.z * radial.y()));
+            };
+            for (int step = 0; step < count; ++step)
+            {
+                const auto u = ring[step], v = ring[step + 1];
+                const auto ta = a.y() > 0 ? curve.first : .5f, tb = b.y() > 0 ? curve.last : .5f;
+                const Vertex a0{point(a, u), normal(curve.fromTangent, u), ta};
+                const Vertex a1{point(a, v), normal(curve.fromTangent, v), ta};
+                const Vertex b0{point(b, u), normal(curve.toTangent, u), tb};
+                const Vertex b1{point(b, v), normal(curve.toTangent, v), tb};
+                if (b.y() > 0)
+                    vertices << a0 << b0 << b1;
+                if (a.y() > 0)
+                    vertices << a0 << b1 << a1;
+            }
+            if (!id.isEmpty())
+                surfaceVertices.insert(id, {firstVertex, int(vertices.size()) - firstVertex});
+            continue;
+        }
         if (!id.isEmpty())
             surfaceVertices.insert(id, {int(vertices.size()), 6 * count});
         if (id == "front" || id == "back")

@@ -10,8 +10,14 @@
 #include <QVector3D>
 #include <array>
 #include <chrono>
+#include <memory>
 #include <optional>
 #include <utility>
+
+namespace pf::compute
+{
+class MeridianProfile;
+}
 
 namespace pf::ui
 {
@@ -51,6 +57,8 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
     void setSetupFlipped(bool);
     // Machine coordinates are already measured from the setup's working face.
     void setMachiningSetup(const Parameters&, bool flipped, const QRectF& travel);
+    bool setAnalyticMachiningSetup(std::shared_ptr<const compute::MeridianProfile>, const QRectF& travel);
+    void clearAnalyticMachiningSetup();
     QTransform setupProjection() const;
     void resetView();
     void fitView();
@@ -86,6 +94,8 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
         float along = .5f;
     };
     Parameters parameters;
+    struct AnalyticOutline;
+    std::unique_ptr<const AnalyticOutline> analyticOutline;
     QStringList highlightedSurfaces;
     QMultiHash<QString, std::pair<int, int>> surfaceVertices;
     QHash<QString, QVector<QVector3D>> endRims;

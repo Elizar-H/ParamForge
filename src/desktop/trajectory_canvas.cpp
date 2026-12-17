@@ -134,7 +134,15 @@ void TrajectoryCanvas::resetModel()
 
 void TrajectoryCanvas::syncModel()
 {
-    if (!model || !solid || !program)
+    if (!model || !solid)
+        return;
+    if (circularTrial)
+    {
+        if (model->setAnalyticMachiningSetup(circularTrial->sourceProfile, circularTrialArea(true)))
+            model->show();
+        return;
+    }
+    if (!program)
         return;
     QRectF travel;
     for (const auto& m : program->verification.moves)
@@ -249,7 +257,7 @@ void TrajectoryCanvas::fitSelection()
     const auto area = zoomArea();
     if (area.isEmpty())
         return;
-    if (solid)
+    if (solid && (!circularTrial || !model->isHidden()))
     {
         model->zoomToSetupArea(area);
         return;
@@ -343,7 +351,10 @@ int TrajectoryCanvas::adjacentBlock(bool forward) const
 void TrajectoryCanvas::clear()
 {
     if (model)
+    {
         model->hide();
+        model->clearAnalyticMachiningSetup();
+    }
     program.reset();
     circularTrial.reset();
     circularTrialLine = 0;
@@ -379,7 +390,7 @@ QPointF TrajectoryCanvas::projectPoint(double z, double radius) const
 {
     if (!program && !circularTrial)
         return {};
-    if (solid)
+    if (solid && (!circularTrial || !model->isHidden()))
         return model->setupProjection().map(QPointF(z, radius));
     return view ? view->map(z, radius) : fittedViewport().map(z, radius);
 }
@@ -555,11 +566,13 @@ bool TrajectoryCanvas::partInView() const
 
 void TrajectoryCanvas::setCircularTrial(const AnalyticNcTrial& value, int line)
 {
-    showModel(false);
+    if (!value.sourceProfile)
+        showModel(false);
     clear();
     circularTrial = value;
     circularTrialLine = line;
     resetView();
+    syncModel();
 }
 
 QRectF TrajectoryCanvas::circularTrialArea(bool includeLeads) const
@@ -635,6 +648,8 @@ void TrajectoryCanvas::paintEvent(QPaintEvent*)
     p.setRenderHint(QPainter::Antialiasing);
     if (circularTrial)
     {
+        if (solid && model && !model->isHidden())
+            return;
         const auto& mapping = viewport();
         QTransform projection;
         projection.translate(mapping.origin.x(), mapping.origin.y());

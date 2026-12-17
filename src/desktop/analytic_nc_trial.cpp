@@ -62,6 +62,7 @@ std::optional<AnalyticNcTrial> makeAnalyticNcTrial(const compute::MeridianProfil
     const auto physical = [](v::Point p) { return c::Point{double(p.z) / 20000, double(p.r) / 20000}; };
     return AnalyticNcTrial{trace.leadIn, trace.leadOut, {physical(decoded.from), physical(decoded.to),
                            physical(decoded.center), decoded.signedSweepRadians}, "AxiOMA Control",
-                           std::move(leadWords), std::move(arcWords), decoded.lengthMm, decoded.cutMinutes};
+                           std::move(leadWords), std::move(arcWords), decoded.lengthMm, decoded.cutMinutes,
+                           std::make_shared<const c::MeridianProfile>(part)};
 }
 } // namespace pf::ui

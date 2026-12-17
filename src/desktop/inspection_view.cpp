@@ -697,7 +697,7 @@ void InspectionView::setCircularTrial(const AnalyticNcTrial& trial)
     resetDocument();
     circularTrialLine = line;
     if (auto* solid = navigation->findChild<QToolButton*>("trajectoryView3D"))
-        solid->setEnabled(false); // No associated verified solid has been supplied.
+        solid->setEnabled(bool(trial.sourceProfile));
     programNotice->hide();
     const QSignalBlocker guard(code);
     code->setPlainText(QString::fromStdString(trial.leadWords) + "\n" + arcWords);
