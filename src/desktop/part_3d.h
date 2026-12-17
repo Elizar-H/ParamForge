@@ -57,7 +57,8 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
     void setSetupFlipped(bool);
     // Machine coordinates are already measured from the setup's working face.
     void setMachiningSetup(const Parameters&, bool flipped, const QRectF& travel);
-    bool setAnalyticMachiningSetup(std::shared_ptr<const compute::MeridianProfile>, const QRectF& travel);
+    bool setAnalyticMachiningSetup(std::shared_ptr<const compute::MeridianProfile>, const QRectF& travel,
+                                   bool flipped);
     void clearAnalyticMachiningSetup();
     QTransform setupProjection() const;
     void resetView();
@@ -127,6 +128,7 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
     float zoom = 1;
     QVector3D rotationCenter;
     std::optional<QRectF> machiningTravel;
+    std::optional<QRectF> analyticFitAfterRebuild;
     std::optional<Calculations> previewStock;
     double centerDistance = 0;
     float modelScale = 1;

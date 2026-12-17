@@ -16,6 +16,7 @@
 #include <cstddef>
 #include <limits>
 #include <numbers>
+#include <utility>
 
 namespace pf::ui
 {
@@ -356,18 +357,20 @@ void Part3D::setMachiningSetup(const Parameters& p, bool flipped, const QRectF& 
     update();
 }
 
-bool Part3D::setAnalyticMachiningSetup(std::shared_ptr<const compute::MeridianProfile> source, const QRectF& travel)
+bool Part3D::setAnalyticMachiningSetup(std::shared_ptr<const compute::MeridianProfile> source, const QRectF& travel,
+                                     bool flipped)
 {
     if (!source || travel.isEmpty())
         return false;
     auto outline = AnalyticOutline::make(*source);
     if (!outline)
         return false;
-    // The verified trace and CAD model share one local datum, not a machining
-    // setup. Do not apply a legacy stock, mirror or working-zero offset.
+    // Reflect only the CAD mesh for the rear setup; decoded moves already
+    // use its working datum and go through the ordinary setup projection.
     analyticOutline = std::move(outline);
+    analyticFitAfterRebuild.reset();
     machiningTravel = travel;
-    setupFlipped = false;
+    setupFlipped = flipped;
     checkSetupVisibility = true;
     highlightedSurfaces.clear();
     previewStock.reset();
@@ -381,6 +384,7 @@ void Part3D::clearAnalyticMachiningSetup()
     if (!analyticOutline)
         return;
     analyticOutline.reset();
+    analyticFitAfterRebuild.reset();
     machiningTravel.reset();
     dirty = true;
     meshCount = 0;
@@ -453,6 +457,7 @@ void Part3D::resetView()
 }
 void Part3D::fitView()
 {
+    analyticFitAfterRebuild.reset();
     rotationCenter = {};
     pan = {};
     zoom = 1;
@@ -460,8 +465,21 @@ void Part3D::fitView()
 }
 void Part3D::zoomToSetupArea(const QRectF& area)
 {
-    if (!machiningTravel || dirty || area.isEmpty())
+    if (!machiningTravel || area.isEmpty())
         return;
+    if (dirty)
+    {
+        // A Fit click right after 3D is shown must use the first new projection,
+        // not be lost or apply the scale of the previous part.
+        if (analyticOutline)
+        {
+            analyticFitAfterRebuild = area;
+            update();
+        }
+        return;
+    }
+    if (analyticOutline)
+        checkSetupVisibility = false;
     const auto box = setupProjection().mapRect(area);
     const auto c = area.center();
     pan = {};
@@ -630,7 +648,7 @@ void Part3D::rebuild()
             const auto& curve = analyticOutline->segments[i];
             const auto normal = [&](compute::Point t, QPointF radial)
             {
-                return QVector3D(float(-t.r), float(t.z * radial.x()), float(t.z * radial.y()));
+                return QVector3D(axialSign * float(-t.r), float(t.z * radial.x()), float(t.z * radial.y()));
             };
             for (int step = 0; step < count; ++step)
             {
@@ -856,6 +874,8 @@ void Part3D::paintGL()
         rebuild();
     if (alignment)
         advanceAlignment();
+    if (analyticFitAfterRebuild && !dirty)
+        zoomToSetupArea(*std::exchange(analyticFitAfterRebuild, std::nullopt));
     if (checkSetupVisibility && machiningTravel && !dirty)
     {
         checkSetupVisibility = false;

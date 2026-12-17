@@ -20,6 +20,9 @@ static_assert(arithmeticLimit <= (std::numeric_limits<Tick>::max() / 8) / arithm
 
 Tick square(Tick value) { return value * value; }
 bool coordinate(Tick value) { return -arithmeticLimit <= value && value <= arithmeticLimit; }
+bool positive(Tick value) { return value > 0 && coordinate(value); }
+bool coordinates(XzTickPoint p) { return coordinate(p.z) && coordinate(p.r); }
+bool wirePoint(XzTickPoint p) { return coordinates(p) && p.z % 2 == 0 && p.r >= 0; }
 bool valid(const Bounds& b)
 {
     return coordinate(b.minZ) && coordinate(b.maxZ) && coordinate(b.minR) && coordinate(b.maxR) &&
@@ -62,6 +65,19 @@ bool fixedShape(const ArcClearanceFixture& f)
            f.stock.coatedAfter == 15 * tenth && f.stock.rearTail == 2 * tenth;
 }
 
+bool stockDeclaration(const ArcClearanceFixture& f)
+{
+    const auto& stock = f.stock;
+    return stock.preparation == ArcStockPreparation::LocalizedNormalShellAndRearTail &&
+           stock.handling == ArcHandling::ManualPartAndTurnOverWithRearTail &&
+           positive(stock.normalAllowance) && stock.normalAllowance < f.filletRadius &&
+           positive(stock.coatedBefore) && positive(stock.coatedAfter) && positive(stock.rearTail) &&
+           positive(f.programmedLeadBefore) && positive(f.programmedLeadAfter) &&
+           coordinate(f.length + stock.rearTail) &&
+           f.shoulderZ + f.filletRadius + f.programmedLeadBefore < 0 &&
+           f.smallRadius + f.filletRadius + f.programmedLeadAfter < f.largeRadius;
+}
+
 std::optional<Error> checkCalibration(const ArcClearanceFixture& f, const Setup& setup, std::size_t index)
 {
     const bool front = index == 0;
@@ -69,37 +85,40 @@ std::optional<Error> checkCalibration(const ArcClearanceFixture& f, const Setup&
     const auto& tool = evidence.tool;
     const auto datum = front ? ArcSetupDatum::FrontAimAtZZero : ArcSetupDatum::ReflectedRearAimAtZZero;
     const auto sector = front ? ArcNoseSector::OdSouthWest210Degrees : ArcNoseSector::FacingNegativeZHalf;
-    const XzTickPoint centerToCommanded{-half, front ? -half : 0};
     if (evidence.datum != datum || tool.cuttingSector != sector || !tool.centerToCommanded ||
-        *tool.centerToCommanded != centerToCommanded || tool.noseRadius != half ||
+        !coordinates(*tool.centerToCommanded) || (!front && tool.centerToCommanded->r != 0) ||
+        tool.noseRadius <= 0 || tool.noseRadius > ArcMaximumQualifiedRadius ||
         tool.installationId.empty() || tool.station <= 0 || tool.corrector <= 0 ||
         tool.station != setup.tool || tool.corrector != setup.corrector ||
         tool.rpm <= 0 || tool.rpm > tool.maxRpm || tool.rpm != setup.rpm || tool.maxRpm != setup.maxRpm ||
-        tool.feedQTicks <= 0 || tool.feedQTicks > tool.maxFeedQTicks ||
-        (front ? f.stock.normalAllowance : f.stock.rearTail) > tool.maxFinishDepth ||
+        !positive(tool.feedQTicks) || !positive(tool.maxFeedQTicks) || tool.feedQTicks > tool.maxFeedQTicks ||
+        !positive(tool.maxFinishDepth) || (front ? f.stock.normalAllowance : f.stock.rearTail) > tool.maxFinishDepth ||
         !tool.holderFromCenter || !valid(*tool.holderFromCenter) ||
         tool.holderFromCenter->minZ < 0 || tool.holderFromCenter->minR < 0 ||
         tool.holderFromCenter->minZ == tool.holderFromCenter->maxZ ||
         tool.holderFromCenter->minR == tool.holderFromCenter->maxR ||
-        !evidence.clearEnvelope || !valid(*evidence.clearEnvelope) || !evidence.park ||
-        !evidence.knownStart || *evidence.park != setup.park || *evidence.knownStart != setup.park ||
-        setup.park != XzTickPoint{5 * mm, 40 * mm} ||
-        evidence.clearance <= 0 || !coordinate(evidence.clearance))
+        !evidence.clearEnvelope || !valid(*evidence.clearEnvelope) || (front && evidence.clearEnvelope->minR < 0) ||
+        !evidence.park || !evidence.knownStart || *evidence.park != setup.park || *evidence.knownStart != setup.park ||
+        !wirePoint(setup.park) || !positive(evidence.clearance))
         return Error::MissingCalibration;
+
     if (!valid(evidence.travel) || evidence.travel != setup.travel || evidence.travel.minR < 0 ||
+        evidence.travel.minZ == evidence.travel.maxZ || evidence.travel.minR == evidence.travel.maxR ||
         !contains(setup.travel, setup.park))
         return Error::TravelExceeded;
 
-    // The exposed fixture is an axial half-plane; the tested grip never
-    // touches the fillet or one of its two stock-preparation leads.
-    const Tick rawRear = -f.length - (front ? f.stock.rearTail : 0);
-    const Tick latestJawFront = front ? -445 * tenth : -45 * mm;
-    if (!coordinate(evidence.jawFrontZ) || !coordinate(evidence.gripLength) ||
-        !coordinate(evidence.minimumGrip) || evidence.jawFrontZ > latestJawFront ||
-        evidence.minimumGrip < 25 * mm || evidence.gripLength < evidence.minimumGrip ||
-        evidence.gripLength > evidence.jawFrontZ - rawRear ||
+    // In 010 the cylindrical grip is between the shoulder and the finished
+    // rear end. In 020 it is the first small cylinder, reflected about the
+    // Aim length. Never claim contact on the torus or on the sacrificial tail.
+    const Tick landFront = front ? f.shoulderZ : -f.length - (f.shoulderZ + f.filletRadius);
+    if (!coordinate(evidence.jawFrontZ) || !positive(evidence.gripLength) || !positive(evidence.minimumGrip) ||
+        evidence.jawFrontZ > landFront || evidence.gripLength < evidence.minimumGrip ||
+        evidence.jawFrontZ - evidence.gripLength < -f.length ||
         evidence.gripRadius != (front ? f.largeRadius : f.smallRadius))
         return Error::InvalidGrip;
+
+    if (!front && f.stock.rearTail + evidence.clearance > tool.noseRadius)
+        return Error::UnprovedCut;
     return std::nullopt;
 }
 
@@ -121,7 +140,7 @@ FrontWitness frontWitness(const ArcClearanceFixture& f)
 // Expected virtual-tip geometry calculated from the nominated physical lands,
 // nominal fillet, and calibrated insert. No calls to the planner.
 // Feed is checked separately against the supplied installation evidence.
-std::array<Intent, 9> frontPassages(const ArcClearanceFixture& f)
+std::array<Intent, 9> frontPassages(const ArcClearanceFixture& f, ArcTraversal traversal)
 {
     const auto& evidence = f.evidence[0];
     const auto shift = *evidence.tool.centerToCommanded;
@@ -132,6 +151,21 @@ std::array<Intent, 9> frontPassages(const ArcClearanceFixture& f)
     const auto to = translate(physical.arcTo, shift);
     const auto lastCut = translate(physical.runout, shift);
     const XzTickPoint upper{firstCut.z, park.r}, lift{firstCut.z, lastCut.r};
+    // Reconstruct from the declared physical geometry, not by reversing
+    // producer motions. On the way in to the shoulder the axial tangent
+    // approach is still a feed; radial rapid stops out in the air corridor.
+    if (traversal == ArcTraversal::ShoulderToCylinder)
+        return {{
+            {M::Rapid, P::Park, park, park, {}, 0},
+            {M::Rapid, P::Air, park, upper, {}, 0},
+            {M::Rapid, P::Air, upper, lift, {}, 0},
+            {M::Line, P::Air, lift, lastCut, {}, 0},
+            {M::Line, P::Cut, lastCut, to, {}, 0},
+            {M::CircularCcw, P::Cut, to, from, translate(physical.nominalCenter, shift), 0},
+            {M::Line, P::Cut, from, firstCut, {}, 0},
+            {M::Line, P::Air, firstCut, upper, {}, 0},
+            {M::Rapid, P::Park, upper, park, {}, 0},
+        }};
     return {{
         {M::Rapid, P::Park, park, park, {}, 0},
         {M::Rapid, P::Air, park, upper, {}, 0},
@@ -201,8 +235,8 @@ bool frontAirClear(const ArcClearanceFixture& f, const FrontWitness& w, std::siz
         return true; // park and above-stock axial motion
     if (index == 2)
     {
-        // Radial approach from above. Touching R18 only at its exact finish
-        // endpoint is an intended first contact at the uncoated entry.
+        // The radial feed meets the exact uncoated cylinder tangency at one
+        // endpoint only. Clearance from the original shell holds in either feed direction.
         return noseBox.minR == f.smallRadius && noseBox.minZ > w.nominalCenter.z &&
                missesLowerLeftCap({centers.minZ, centers.minR}, nose,
                                   w.nominalCenter.z + f.stock.coatedBefore,
@@ -210,10 +244,9 @@ bool frontAirClear(const ArcClearanceFixture& f, const FrontWitness& w, std::siz
     }
     if (index == 6)
     {
-        // +Z lift from the final face contact, not a radial or diagonal exit.
-        // At the start the nose may be tangent to the nominal shoulder. Every
-        // later point is strictly in front; the residual truncated stock cap
-        // is farther away even without relying on its having been removed.
+        // The axial feed meets shoulder tangency only at one endpoint;
+        // the other points are strictly in front. The original truncated
+        // cap is missed even when the approach has not cut anything yet.
         return noseBox.minZ == f.shoulderZ && noseBox.minR > w.nominalCenter.r &&
                missesLowerLeftCap({centers.minZ, centers.minR}, nose,
                                   f.shoulderZ + f.stock.normalAllowance,
@@ -248,7 +281,7 @@ bool frontCutClear(const ArcClearanceFixture& f, const FrontWitness& w)
 }
 
 std::optional<ArcClearanceFailure> checkSequence(const ArcClearanceFixture& f, const Setup& setup,
-                                                 std::size_t j, std::span<const Intent> expected,
+                                                 std::size_t j, std::span<const Intent> expected, ArcTraversal traversal,
                                                  ArcClearanceResult& result)
 {
     const bool front = j == 0;
@@ -267,14 +300,17 @@ std::optional<ArcClearanceFailure> checkSequence(const ArcClearanceFixture& f, c
     const Tick nose = tool.noseRadius;
     const Bounds noseFromCenter{-nose, nose, -nose, nose};
     const auto witness = frontWitness(f);
+    const bool frontCutProved = !front || frontCutClear(f, witness);
     bool rearFaceComplete = false;
     for (std::size_t i = 0; i < expected.size(); ++i)
     {
         const auto& m = setup.moves[i];
         const auto& wanted = expected[i];
         const auto feed = m.kind == M::Rapid ? Tick{0} : tool.feedQTicks;
-        if (!contains(setup.travel, m.from) || !contains(setup.travel, m.to) ||
-            ((m.kind == M::CircularCw || m.kind == M::CircularCcw) && !contains(setup.travel, m.center)))
+        if (!wirePoint(m.from) || !wirePoint(m.to) ||
+            !contains(setup.travel, m.from) || !contains(setup.travel, m.to) ||
+            ((m.kind == M::CircularCw || m.kind == M::CircularCcw) &&
+             (!wirePoint(m.center) || !contains(setup.travel, m.center))))
             return fail(Error::TravelExceeded, i);
         if ((i != 0 && m.from != setup.moves[i - 1].to) || m.feedQTicks != feed)
             return fail(Error::InvalidMotion, i);
@@ -300,11 +336,18 @@ std::optional<ArcClearanceFailure> checkSequence(const ArcClearanceFixture& f, c
                 return fail(Error::HolderInterference, i);
             if (m.passage == P::Cut)
             {
-                if (!frontCutClear(f, witness))
+                if (!frontCutProved)
                     return fail(Error::UnprovedCut, i);
             }
-            else if (!frontAirClear(f, witness, i, centers, noseBox))
-                return fail(Error::UnprovedAir, i);
+            else
+            {
+                // Both definitions use identical swept stock-clearance
+                // corridors; only the endpoint at which a tangency occurs
+                // changes. Index 0 is the unchanged park anchor.
+                const auto corridor = i != 0 && traversal == ArcTraversal::ShoulderToCylinder ? expected.size() - i : i;
+                if (!frontAirClear(f, witness, corridor, centers, noseBox))
+                    return fail(Error::UnprovedAir, i);
+            }
         }
         else
         {
@@ -338,6 +381,58 @@ std::optional<ArcClearanceFailure> checkSequence(const ArcClearanceFixture& f, c
         }
     }
     return std::nullopt;
+}
+
+ArcClearanceResult rejected(Error reason, std::size_t setup = 0)
+{
+    ArcClearanceResult result;
+    result.failure = ArcClearanceFailure{reason, setup, 0};
+    return result;
+}
+
+ArcClearanceResult verifyDeclared(const std::array<Setup, 2>& decoded, const ArcClearanceFixture& fixture,
+                                  ArcTraversal traversal)
+{
+    if (!stockDeclaration(fixture))
+        return rejected(Error::UnsupportedFixture);
+    for (std::size_t i = 0; i < decoded.size(); ++i)
+        if (const auto reason = checkCalibration(fixture, decoded[i], i))
+            return rejected(*reason, i);
+
+    const auto& frontTool = fixture.evidence[0].tool;
+    const auto& rearTool = fixture.evidence[1].tool;
+    if (frontTool.installationId == rearTool.installationId ||
+        (frontTool.station == rearTool.station && frontTool.corrector == rearTool.corrector))
+        return rejected(Error::MissingCalibration, 1);
+
+    // From here the formulas use only bounded declared evidence, and compare
+    // independently constructed continuous motion with the decoded pair.
+    ArcClearanceResult result;
+    const auto front = frontPassages(fixture, traversal);
+    const auto rear = rearPassages(fixture);
+    if (const auto failure = checkSequence(fixture, decoded[0], 0, front, traversal, result))
+        return ArcClearanceResult{failure};
+    // Only after the whole 010 contour has removed the shell may the piece
+    // be manually separated/turned over and the finished small land gripped.
+    if (const auto failure = checkSequence(fixture, decoded[1], 1, rear, ArcTraversal::CylinderToShoulder, result))
+        return ArcClearanceResult{failure};
+
+    // Check the separately requested stock corridors also at the approach
+    // and parking anchors, after the complete jaw and material sweep checks.
+    const auto& frontSetup = fixture.evidence[0];
+    const auto& rearSetup = fixture.evidence[1];
+    const auto frontShift = *frontTool.centerToCommanded, rearShift = *rearTool.centerToCommanded;
+    const auto frontPark = translate(decoded[0].park, {-frontShift.z, -frontShift.r});
+    const auto rearPark = translate(decoded[1].park, {-rearShift.z, -rearShift.r});
+    const auto retainedNose = frontWitness(fixture).runout.r - frontTool.noseRadius;
+    if (frontPark.z - frontTool.noseRadius < frontSetup.clearance ||
+        frontPark.r - frontTool.noseRadius < fixture.largeRadius + fixture.stock.normalAllowance + frontSetup.clearance ||
+        retainedNose < fixture.smallRadius + fixture.stock.normalAllowance + frontSetup.clearance)
+        return rejected(Error::UnprovedAir, 0);
+    if (rearPark.z - rearTool.noseRadius < fixture.stock.rearTail + rearSetup.clearance ||
+        rearPark.r - rearTool.noseRadius < fixture.largeRadius + rearSetup.clearance)
+        return rejected(Error::UnprovedAir, 1);
+    return result;
 }
 } // namespace
 
@@ -393,32 +488,40 @@ ArcClearanceFixture fixedOfflineArcClearanceFixture(const ArcPlanningInput& decl
 
 ArcClearanceResult verifyOfflineArcClearance(const std::array<Setup, 2>& setups, const ArcClearanceFixture& fixture)
 {
-    ArcClearanceResult result;
     if (!fixedShape(fixture))
-    {
-        result.failure = ArcClearanceFailure{Error::UnsupportedFixture, 0, 0};
-        return result;
-    }
+        return rejected(Error::UnsupportedFixture);
+    // Keep the historical offline receipt's even narrower declaration. This
+    // fixed calibration is not part of the production admission rules.
     for (std::size_t i = 0; i < setups.size(); ++i)
-        if (const auto reason = checkCalibration(fixture, setups[i], i))
-        {
-            result.failure = ArcClearanceFailure{*reason, i, 0};
-            return result;
-        }
-    if (fixture.evidence[0].tool.installationId == fixture.evidence[1].tool.installationId ||
-        (fixture.evidence[0].tool.station == fixture.evidence[1].tool.station &&
-         fixture.evidence[0].tool.corrector == fixture.evidence[1].tool.corrector))
     {
-        result.failure = ArcClearanceFailure{Error::MissingCalibration, 1, 0};
-        return result;
+        const auto& e = fixture.evidence[i];
+        const bool front = i == 0;
+        if (e.tool.centerToCommanded != XzTickPoint{-half, front ? -half : 0} ||
+            e.tool.noseRadius != half || setups[i].park != XzTickPoint{5 * mm, 40 * mm})
+            return rejected(Error::MissingCalibration, i);
+        const Tick latestJawFront = front ? -445 * tenth : -45 * mm;
+        if (e.jawFrontZ > latestJawFront || e.minimumGrip < 25 * mm)
+            return rejected(Error::InvalidGrip, i);
     }
+    return verifyDeclared(setups, fixture, ArcTraversal::CylinderToShoulder);
+}
 
-    const auto front = frontPassages(fixture);
-    const auto rear = rearPassages(fixture);
-    if (const auto failure = checkSequence(fixture, setups[0], 0, front, result))
-        result.failure = failure;
-    else if (const auto rearFailure = checkSequence(fixture, setups[1], 1, rear, result))
-        result.failure = rearFailure;
-    return result;
+ArcClearanceResult verifyProductionArcClearance(const MeridianProfile& aim, const ArcPlanningInput& input,
+                                                const std::array<Setup, 2>& decoded)
+{
+    if (input.controller != XzArcContract::Axioma67014RelativeIK &&
+        input.controller != XzArcContract::Siemens840Dsl491RelativeIK)
+        return rejected(Error::UnsupportedController);
+    if (input.traversal != ArcTraversal::CylinderToShoulder &&
+        (input.traversal != ArcTraversal::ShoulderToCylinder || !input.front.tool.bidirectionalFeed))
+        return rejected(Error::UnsupportedTraversal);
+    const auto shape = resolveProductionArcAim(aim, input.outerEdgeId);
+    if (!shape)
+        return rejected(Error::UnsupportedAim);
+    if (input.front.tool.station == input.rear.tool.station)
+        return rejected(Error::MissingCalibration, 1);
+    const ArcClearanceFixture fixture{shape->length, shape->shoulderZ, shape->smallRadius, shape->largeRadius,
+        shape->filletRadius, input.leadBefore, input.leadAfter, input.stock, {input.front, input.rear}};
+    return verifyDeclared(decoded, fixture, input.traversal);
 }
 } // namespace pf::compute::qualified_job

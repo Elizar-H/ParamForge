@@ -34,10 +34,19 @@ bool hasQualificationIdentity(const Plan& plan) noexcept
         });
 }
 
-std::string revisionFor(const Plan& plan, std::array<std::string_view, 2> rawBodies)
+bool hasProjectIdentity(const Plan& plan) noexcept
 {
-    if (!hasQualificationIdentity(plan))
-        throw std::invalid_argument("Offline arc qualification identity is missing.");
+    constexpr std::string_view prefix = "part-";
+    constexpr std::size_t length = 16;
+    const std::string_view id = plan.qualificationId;
+    return hasQualificationIdentity(plan) && id.size() == prefix.size() + length && id.starts_with(prefix) &&
+           id.substr(prefix.size()) == std::string_view(plan.sourceSha256).substr(0, length);
+}
+
+namespace
+{
+std::string digestPair(const Plan& plan, std::array<std::string_view, 2> rawBodies, std::string_view protocol)
+{
     Sha256 hash;
     const auto frame = [&](std::string_view value)
     {
@@ -47,7 +56,7 @@ std::string revisionFor(const Plan& plan, std::array<std::string_view, 2> rawBod
     };
     const auto number = [&](auto value) { frame(std::to_string(value)); };
     const auto point = [&](XzTickPoint value) { number(value.z); number(value.r); };
-    frame("PF-QARC-V1");
+    frame(protocol);
     frame(name(plan.controller));
     frame(plan.sourceSha256);
     frame(plan.evidenceSha256);
@@ -79,5 +88,20 @@ std::string revisionFor(const Plan& plan, std::array<std::string_view, 2> rawBod
     frame(rawBodies[0]);
     frame(rawBodies[1]);
     return sha256Hex(hash.digest()).substr(0, 16);
+}
+} // namespace
+
+std::string revisionFor(const Plan& plan, std::array<std::string_view, 2> rawBodies)
+{
+    if (!hasQualificationIdentity(plan))
+        throw std::invalid_argument("Offline arc qualification identity is missing.");
+    return digestPair(plan, rawBodies, "PF-QARC-V1");
+}
+
+std::string projectRevisionFor(const Plan& plan, std::array<std::string_view, 2> rawBodies)
+{
+    if (!hasProjectIdentity(plan))
+        throw std::invalid_argument("Arc project identity is missing or stale.");
+    return digestPair(plan, rawBodies, "PF-ARC-PROJECT-V1");
 }
 } // namespace pf::compute::qualified_job

@@ -1,4 +1,5 @@
 #include "generation.h"
+#include <array>
 #include <charconv>
 #include <cmath>
 #include <limits>
@@ -159,12 +160,12 @@ PreparedGeneration completePrepared(const PreparedGenerationInput& request, std:
         }, request.turning);
         if (first.flipped || !second.flipped || !setupMatches)
             throw std::invalid_argument("Порядок или данные установов не совпадают с расчётным заданием.");
-        std::vector<NcPlan> wirePlans;
-        wirePlans.reserve(plans.size());
-        for (const auto& plan : plans)
-            wirePlans.push_back(plan.nc);
+        // Postprocess takes a contiguous view; return the owned plans for independent replay.
+        std::array wirePlans{std::move(plans[0].nc), std::move(plans[1].nc)};
         auto posted = postprocess(request.controller, request.legacyHeading, wirePlans,
                                   std::visit([](const auto& p) { return display(p); }, request.turning));
+        for (std::size_t i = 0; i < wirePlans.size(); ++i)
+            plans[i].nc = std::move(wirePlans[i]);
         VerifiedGeneration checked;
         checked.revision = std::move(posted.revision);
         checked.operations.reserve(plans.size());
@@ -225,7 +226,13 @@ PreparedGeneration generatePrepared(const PreparedGenerationInput& request)
     {
         auto plans = std::visit([](const auto& input) -> std::vector<PlannedSetup> {
             if constexpr (std::is_same_v<std::remove_cvref_t<decltype(input)>, LegacySleeveInput>)
-                return {planFirstSleeveSetup(input), planSecondSleeveSetup(input)};
+            {
+                std::vector<PlannedSetup> sleevePlans;
+                sleevePlans.reserve(2);
+                sleevePlans.push_back(planFirstSleeveSetup(input));
+                sleevePlans.push_back(planSecondSleeveSetup(input));
+                return sleevePlans;
+            }
             else
                 return planProfile(input);
         }, request.turning);

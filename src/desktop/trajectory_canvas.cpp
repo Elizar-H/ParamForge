@@ -5,12 +5,13 @@
 #include "core/turning_profile.h"
 #include "drawing.h"
 #include "theme.h"
+#include <QHelpEvent>
 #include <QMetaMethod>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
-#include <QPainterPathStroker>
 #include <QResizeEvent>
+#include <QToolTip>
 #include <QWheelEvent>
 #include <QtMath>
 #include <algorithm>
@@ -21,6 +22,47 @@ namespace pf::ui
 {
 namespace
 {
+std::optional<compute::MeridianArc> commandedArc(const ParsedMove& from, const ParsedMove& to)
+{
+    if (!to.circle)
+        return {};
+    return compute::MeridianArc{{from.z, from.x / 2.}, {to.z, to.x / 2.},
+                                {to.circle->z, to.circle->r}, to.circle->signedSweepRadians};
+}
+
+QRectF curveArea(const compute::MeridianCurve& curve)
+{
+    const auto b = compute::meridianBounds(curve);
+    return QRectF(QPointF(b.minZ, b.minR), QPointF(b.maxZ, b.maxR));
+}
+
+double distanceToSegment(QPointF point, QPointF a, QPointF b)
+{
+    const auto d = b - a;
+    const auto lengthSquared = QPointF::dotProduct(d, d);
+    const auto t = lengthSquared > 0 ? std::clamp(QPointF::dotProduct(point - a, d) / lengthSquared, 0., 1.) : 0.;
+    return QLineF(point, a + d * t).length();
+}
+
+template <typename Add>
+void visitArcHitSegments(const compute::MeridianArc& arc, const QTransform& plane, Add add)
+{
+    const auto radius = std::hypot(arc.from.z - arc.center.z, arc.from.r - arc.center.r);
+    const auto origin = plane.map(QPointF());
+    const auto pixelsPerMm = std::max(QLineF(origin, plane.map(QPointF(1, 0))).length(),
+                                     QLineF(origin, plane.map(QPointF(0, 1))).length());
+    const int samples = int(std::clamp(std::ceil(std::abs(arc.signedSweepRadians) *
+                                                std::sqrt(radius * pixelsPerMm)), 4., 192.));
+    auto before = plane.map(QPointF(arc.from.z, arc.from.r));
+    for (int sample = 1; sample <= samples; ++sample)
+    {
+        const auto point = compute::pointAt(arc, double(sample) / samples);
+        const auto after = plane.map(QPointF(point.z, point.r));
+        add(before, after);
+        before = after;
+    }
+}
+
 // Reconstruct the chamfer from the verified NC moves, not the drawing.
 // In the (Z, outward radius) plane the nose centre is (R,R) from the
 // programmed tip. The tangent parallel to a diagonal (−a,b) is offset
@@ -121,6 +163,7 @@ Part3D* TrajectoryCanvas::createModel()
     model->setObjectName("trajectory3D");
     model->setGeometry(rect());
     model->setFocusPolicy(Qt::StrongFocus);
+    model->installEventFilter(this);
     model->hide();
     connect(model, &Part3D::drawMachiningOverlay, this, &TrajectoryCanvas::drawMoves, Qt::DirectConnection);
     connect(model, &Part3D::viewClicked, this, &TrajectoryCanvas::selectAt);
@@ -136,14 +179,13 @@ void TrajectoryCanvas::syncModel()
 {
     if (!model || !solid)
         return;
-    if (circularTrial)
-    {
-        if (model->setAnalyticMachiningSetup(circularTrial->sourceProfile, circularTrialArea(true)))
-            model->show();
-        return;
-    }
     if (!program)
         return;
+    if (analyticNominal)
+    {
+        model->setVisible(model->setAnalyticMachiningSetup(analyticNominal, analyticArea(), program->setup.flipped));
+        return;
+    }
     QRectF travel;
     for (const auto& m : program->verification.moves)
         travel |= QRectF(m.z - .5, m.x / 2 - .5, 1, 1);
@@ -194,6 +236,8 @@ QString TrajectoryCanvas::toolMarkerHint(int line) const
 {
     if (!program || !line)
         return {};
+    if (analyticNominal)
+        return tr("Показана запрограммированная точка. Габариты державки не показаны.");
     for (const auto& m : program->verification.moves)
         if (m.line == line)
         {
@@ -210,8 +254,6 @@ QRectF TrajectoryCanvas::zoomArea() const
 {
     // Match the visible selection. An active block takes priority over its
     // transition. For a group, long positioning moves must not set the scale.
-    if (circularTrial)
-        return circularTrialArea(!activeFrame);
     if (!program || (!all && !activeFrame && selected.isEmpty()))
         return {};
     QRectF cuts, positioning;
@@ -223,6 +265,8 @@ QRectF TrajectoryCanvas::zoomArea() const
             continue;
         const auto& a = i && moves[i - 1].tool == b.tool ? moves[i - 1] : b;
         auto area = QRectF(pathPoint(a), pathPoint(b)).normalized().adjusted(-1, -1, 1, 1);
+        if (const auto arc = commandedArc(a, b))
+            area = curveArea(*arc).adjusted(-1, -1, 1, 1);
         if (const auto* insert = grooveTool(b.tool))
             area.adjust(-insert->grooveWidth, 0., 0., insert->noseRadius);
         if (activeFrame)
@@ -257,7 +301,7 @@ void TrajectoryCanvas::fitSelection()
     const auto area = zoomArea();
     if (area.isEmpty())
         return;
-    if (solid && (!circularTrial || !model->isHidden()))
+    if (solid && model && !model->isHidden())
     {
         model->zoomToSetupArea(area);
         return;
@@ -269,22 +313,20 @@ void TrajectoryCanvas::fitSelection()
     update();
 }
 
-void TrajectoryCanvas::setProgram(const Parameters& p, const Program& value)
+void TrajectoryCanvas::setProgram(const Parameters& p, const Program& value,
+                                  std::shared_ptr<const compute::MeridianProfile> nominal)
 {
-    if (circularTrial)
-    {
-        circularTrial.reset();
-        circularTrialLine = 0;
-        resetView();
-    }
-    const auto profile = hasProfile(p) ? profileOf(p) : TurningProfile{};
-    if (hasProfile(p) != hasProfile(parameters) ||
-        (hasProfile(p) && profile.firstEndLeft != profileOf(parameters).firstEndLeft))
+    const auto profile = !nominal && hasProfile(p) ? profileOf(p) : TurningProfile{};
+    if (nominal != analyticNominal ||
+        (nominal && program && program->setup.flipped != value.setup.flipped) ||
+        (!nominal && (hasProfile(p) != hasProfile(parameters) ||
+                      (hasProfile(p) && profile.firstEndLeft != profileOf(parameters).firstEndLeft))))
         resetView();
     else if (!manualViewport)
         view.reset();
     parameters = p;
     program = value;
+    analyticNominal = std::move(nominal);
     checkPartVisibility = true;
     chamferPoints = chamferContour(profile, value);
     grooveTools.clear();
@@ -356,8 +398,7 @@ void TrajectoryCanvas::clear()
         model->clearAnalyticMachiningSetup();
     }
     program.reset();
-    circularTrial.reset();
-    circularTrialLine = 0;
+    analyticNominal.reset();
     chamferPoints.clear();
     grooveTools.clear();
     selected.clear();
@@ -369,11 +410,11 @@ void TrajectoryCanvas::clear()
 }
 SetupMapping TrajectoryCanvas::fittedViewport() const
 {
-    if (circularTrial)
+    if (analyticNominal)
     {
         auto fit = SetupMapping{};
         const auto box = QRectF(rect()).adjusted(20, SetupTopMargin, -20, -SetupBottomMargin);
-        const auto area = circularTrialArea(true);
+        const auto area = analyticArea();
         fit.scale = std::clamp(std::min(box.width() / area.width(), box.height() / area.height()), .0001, 100.);
         fit.origin = box.center() - QPointF(area.center().x(), -area.center().y()) * fit.scale;
         return fit;
@@ -388,9 +429,9 @@ SetupMapping& TrajectoryCanvas::viewport()
 }
 QPointF TrajectoryCanvas::projectPoint(double z, double radius) const
 {
-    if (!program && !circularTrial)
+    if (!program)
         return {};
-    if (solid && (!circularTrial || !model->isHidden()))
+    if (solid && model && !model->isHidden())
         return model->setupProjection().map(QPointF(z, radius));
     return view ? view->map(z, radius) : fittedViewport().map(z, radius);
 }
@@ -548,6 +589,15 @@ bool visibleSegment(QPointF& a, QPointF& b, const QRectF& bounds)
 } // namespace
 bool TrajectoryCanvas::partInView() const
 {
+    if (analyticNominal)
+    {
+        const auto fit = view ? *view : fittedViewport();
+        double radius = 0.;
+        for (const auto& edge : analyticNominal->outer())
+            radius = std::max(radius, compute::meridianBounds(edge.curve).maxR);
+        const QRectF drawn(fit.map(-analyticNominal->length(), radius), fit.map(0., -radius));
+        return drawn.normalized().intersects(rect());
+    }
     const auto contour = axisContour(parameters, true);
     const double length = program->setup.flipped ? calculate(parameters).targetLength : 0.;
     for (const int side : {1, -1})
@@ -562,33 +612,6 @@ bool TrajectoryCanvas::partInView() const
             return true;
     }
     return false;
-}
-
-void TrajectoryCanvas::setCircularTrial(const AnalyticNcTrial& value, int line)
-{
-    if (!value.sourceProfile)
-        showModel(false);
-    clear();
-    circularTrial = value;
-    circularTrialLine = line;
-    resetView();
-    syncModel();
-}
-
-QRectF TrajectoryCanvas::circularTrialArea(bool includeLeads) const
-{
-    const auto& trial = *circularTrial;
-    auto b = compute::meridianBounds(trial.decodedArc);
-    if (includeLeads)
-        for (const auto& line : {trial.leadIn, trial.leadOut})
-            for (const auto& p : {line.from, line.to})
-            {
-                b.minZ = std::min(b.minZ, p.z);
-                b.maxZ = std::max(b.maxZ, p.z);
-                b.minR = std::min(b.minR, p.r);
-                b.maxR = std::max(b.maxR, p.r);
-            }
-    return QRectF(QPointF(b.minZ, b.minR), QPointF(b.maxZ, b.maxR)).adjusted(-.35, -.35, .35, .35);
 }
 
 namespace
@@ -606,39 +629,67 @@ QPainterPath projectedCircularArc(const compute::MeridianArc& arc, const QTransf
 }
 } // namespace
 
-void TrajectoryCanvas::drawCircularTrial(QPainter& painter, const QTransform& projection)
+QRectF TrajectoryCanvas::analyticArea() const
 {
-    const auto& trial = *circularTrial;
-    const auto& arc = trial.decodedArc;
-    const auto project = [&](compute::Point point) { return projection.map(QPointF(point.z, point.r)); };
-    const bool active = activeFrame == circularTrialLine;
-    painter.save();
-    painter.setRenderHint(QPainter::Antialiasing);
-    painter.setBrush(Qt::NoBrush);
-    const auto cutting = stageColor(PathStage::Finish);
-    const auto background = paper();
-    const float fade = !active ? 0.f : dark() ? .64f : .19f;
-    const auto tangentInk = QColor::fromRgbF(std::lerp(cutting.redF(), background.redF(), fade),
-                                            std::lerp(cutting.greenF(), background.greenF(), fade),
-                                            std::lerp(cutting.blueF(), background.blueF(), fade));
-    painter.setPen(QPen(tangentInk, 1.8, Qt::SolidLine, Qt::RoundCap));
-    for (const auto& line : {trial.leadIn, trial.leadOut})
-        painter.drawLine(project(line.from), project(line.to));
-
-    painter.setPen(QPen(cutting, active ? 2.3 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-    painter.drawPath(projectedCircularArc(arc, projection));
-
-    const auto tip = project(compute::pointAt(arc, .57));
-    const auto delta = tip - project(compute::pointAt(arc, .49));
-    const auto travel = std::hypot(delta.x(), delta.y());
-    if (travel > 1)
+    double r = 0.;
+    for (const auto& edge : analyticNominal->outer())
+        r = std::max(r, compute::meridianBounds(edge.curve).maxR);
+    QRectF area(-analyticNominal->length(), -r, analyticNominal->length(), 2. * r);
+    const auto& moves = program->verification.moves;
+    for (qsizetype i = 0; i < moves.size(); ++i)
     {
-        const auto tangent = delta / travel;
-        const QPointF wing(-tangent.y() * 3.2, tangent.x() * 3.2);
-        painter.setPen(QPen(cutting, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-        painter.drawPolyline(QPolygonF{tip - tangent * 8 + wing, tip, tip - tangent * 8 - wing});
+        const auto& move = moves[i];
+        area |= QRectF(move.z - .5, move.x / 2. - .5, 1., 1.);
+        if (i)
+            if (const auto arc = commandedArc(moves[i - 1], move))
+                area |= curveArea(*arc).adjusted(-.5, -.5, .5, .5);
     }
-    painter.restore();
+    return area.adjusted(-.5, -.5, .5, .5);
+}
+
+QTransform TrajectoryCanvas::canvasProjection() const
+{
+    const auto zero = projectPoint(0, 0);
+    const auto z = projectPoint(1, 0) - zero, r = projectPoint(0, 1) - zero;
+    return {z.x(), z.y(), r.x(), r.y(), zero.x(), zero.y()};
+}
+
+void TrajectoryCanvas::drawAnalyticSection(QPainter& painter, const QTransform& projection) const
+{
+    const bool flipped = program->setup.flipped;
+    for (const double side : {1., -1.})
+    {
+        const QTransform setup(flipped ? -1. : 1., 0., 0., side, flipped ? -analyticNominal->length() : 0., 0.);
+        const auto plane = setup * projection;
+        QPainterPath outline;
+        const auto append = [&](const compute::MeridianEdge& edge, bool reversed = false)
+        {
+            const auto curve = reversed ? compute::reverseMeridianCurve(edge.curve) : edge.curve;
+            if (const auto* arc = std::get_if<compute::MeridianArc>(&curve))
+                outline.connectPath(projectedCircularArc(*arc, plane));
+            else
+            {
+                const auto& line = std::get<compute::MeridianLine>(curve);
+                if (outline.isEmpty())
+                    outline.moveTo(plane.map(QPointF(line.from.z, line.from.r)));
+                outline.lineTo(plane.map(QPointF(line.to.z, line.to.r)));
+            }
+        };
+        if (const auto& edge = analyticNominal->frontFace())
+            append(*edge);
+        for (const auto& edge : analyticNominal->outer())
+            append(edge);
+        if (const auto& edge = analyticNominal->backFace())
+            append(*edge);
+        for (auto it = analyticNominal->inner().rbegin(); it != analyticNominal->inner().rend(); ++it)
+            append(*it, true);
+        outline.closeSubpath();
+        auto fill = ink();
+        fill.setAlpha(34);
+        painter.setBrush(fill);
+        painter.setPen(QPen(ink(), 1.25));
+        painter.drawPath(outline);
+    }
 }
 
 void TrajectoryCanvas::paintEvent(QPaintEvent*)
@@ -646,20 +697,7 @@ void TrajectoryCanvas::paintEvent(QPaintEvent*)
     QPainter p(this);
     p.fillRect(rect(), paper());
     p.setRenderHint(QPainter::Antialiasing);
-    if (circularTrial)
-    {
-        if (solid && model && !model->isHidden())
-            return;
-        const auto& mapping = viewport();
-        QTransform projection;
-        projection.translate(mapping.origin.x(), mapping.origin.y());
-        projection.scale(mapping.scale * mapping.zDirection, -mapping.scale);
-        drawMoves(p, projection);
-        drawCoordinateAxes(p, size(), mapping.zDirection);
-        drawScale(p, size(), mapping);
-        return;
-    }
-    if (!program || solid)
+    if (!program || (solid && (!analyticNominal || (model && !model->isHidden()))))
         return;
     // Wait for the real pane size, including a splitter resized while hidden.
     // Never pull the view back while the user is inspecting a particular move.
@@ -671,6 +709,16 @@ void TrajectoryCanvas::paintEvent(QPaintEvent*)
             manualViewport = false;
             view.reset();
         }
+    }
+    if (analyticNominal)
+    {
+        const auto& mapping = viewport();
+        const auto projection = canvasProjection();
+        drawAnalyticSection(p, projection);
+        drawMoves(p, projection);
+        drawCoordinateAxes(p, size(), mapping.zDirection);
+        drawScale(p, size(), mapping);
+        return;
     }
     auto mapping = drawSetup(p, rect().adjusted(10, 5, -10, -5), parameters, program->setup, {},
                              SetupView::FullPath, viewport());
@@ -686,11 +734,6 @@ void TrajectoryCanvas::paintEvent(QPaintEvent*)
 void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
 {
     segments.clear();
-    if (circularTrial)
-    {
-        drawCircularTrial(p, projection);
-        return;
-    }
     if (!program)
         return;
     p.save();
@@ -740,6 +783,8 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
                 continue;
             const auto start = projection.map(pathPoint(a));
             const auto end = projection.map(pathPoint(b));
+            const auto arc = commandedArc(a, b);
+            const auto arcPath = arc ? projectedCircularArc(*arc, projection) : QPainterPath{};
             const auto stage = blockStages.value(b.line, PathStage::Rough);
             QColor color = rapid ? rapidColor() : stageColor(stage);
             const bool background = !chosen && (!selected.isEmpty() || activeFrame);
@@ -754,6 +799,13 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
                                  : stage == PathStage::Finish ? 1.8 : light ? 1.45 : 1.25;
             QPen pen(color, width, rapid ? Qt::DashLine : Qt::SolidLine);
             auto lineStart = start, lineEnd = end;
+            const auto stroke = [&]
+            {
+                if (arc)
+                    p.drawPath(arcPath);
+                else
+                    p.drawLine(lineStart, lineEnd);
+            };
             if (rapid)
             {
                 pen.setCapStyle(Qt::FlatCap);
@@ -783,20 +835,32 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
                 borderPen.setColor(light ? QColor(255, 255, 255, chosen ? 215 : 145) :
                                            QColor(20, 25, 30, focused ? 165 : 92));
                 p.setPen(borderPen);
-                p.drawLine(lineStart, lineEnd);
+                stroke();
             }
             p.setPen(pen);
-            p.drawLine(lineStart, lineEnd);
+            stroke();
             if (focused)
             {
                 const auto& steps = program->transitions;
                 const auto t = std::find_if(steps.cbegin(), steps.cend(), [this](const auto& step)
                                             { return step.blocks.contains(activeFrame); });
-                drawToolSymbol(p, projection, end, t == steps.cend() ? QString{} : t->kind, color, grooveTool(b.tool));
+                drawToolSymbol(p, projection, end, analyticNominal || t == steps.cend() ? QString{} : t->kind,
+                               color, grooveTool(b.tool));
             }
-            segments.append({start, end, b.line, focused ? 4 : (chosen ? 2 : 0) + (rapid ? 0 : 1)});
+            if (!analyticNominal)
+                segments.append({start, end, b.line, focused ? 4 : (chosen ? 2 : 0) + (rapid ? 0 : 1)});
             if (activeFrame ? !focused : !showDirections || !chosen)
                 continue;
+            if (arc)
+            {
+                const auto tail = compute::pointAt(*arc, .57), tip = compute::pointAt(*arc, .63);
+                const auto aPixel = projection.map(QPointF(tail.z, tail.r));
+                const auto bPixel = projection.map(QPointF(tip.z, tip.r));
+                const auto distance = QLineF(aPixel, bPixel).length();
+                if (distance > 2. && rect().adjusted(8, 8, -8, -8).contains(bPixel.toPoint()))
+                    arrows.append({bPixel, (bPixel - aPixel) / distance, color});
+                continue;
+            }
             auto visibleStart = start, visibleEnd = end;
             if (!visibleSegment(visibleStart, visibleEnd, rect().adjusted(8, 8, -8, -8)))
                 continue;
@@ -824,7 +888,7 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
 }
 void TrajectoryCanvas::mousePressEvent(QMouseEvent* e)
 {
-    if ((!program && !circularTrial) || (e->button() != Qt::LeftButton && e->button() != Qt::MiddleButton))
+    if (!program || (e->button() != Qt::LeftButton && e->button() != Qt::MiddleButton))
         return;
     setFocus(Qt::MouseFocusReason);
     pressed = e->button();
@@ -846,49 +910,7 @@ void TrajectoryCanvas::mouseReleaseEvent(QMouseEvent* e)
 }
 void TrajectoryCanvas::selectAt(QPointF position, Qt::KeyboardModifiers modifiers)
 {
-    if (circularTrial)
-    {
-        // A code selection or a zoom clears the previous paint's hit map
-        // immediately. Test the current exact curve even before the next paint.
-        const auto zero = projectPoint(0, 0);
-        const auto z = projectPoint(1, 0) - zero, r = projectPoint(0, 1) - zero;
-        const QTransform projection(z.x(), z.y(), r.x(), r.y(), zero.x(), zero.y());
-        QPainterPathStroker clickArea;
-        clickArea.setCapStyle(Qt::RoundCap);
-        clickArea.setJoinStyle(Qt::RoundJoin);
-        clickArea.setWidth(16.);
-        if (clickArea.createStroke(projectedCircularArc(circularTrial->decodedArc, projection)).contains(position))
-            Q_EMIT blockClicked(circularTrialLine, modifiers);
-        else
-            Q_EMIT clearSelectionRequested();
-        return;
-    }
-    const auto distanceTo = [position](QPointF a, QPointF b)
-    {
-        const auto d = b - a;
-        const auto denominator = QPointF::dotProduct(d, d);
-        const auto t = denominator > 0 ? std::clamp(QPointF::dotProduct(position - a, d) / denominator, 0., 1.) : 0.;
-        return QLineF(position, a + d * t).length();
-    };
-    int line = 0;
-    int priority = -1;
-    double best = 8;
-    for (const auto& segment : segments)
-    {
-        // A rounded mouse position is up to half a pixel away on each axis. At a crossing
-        // keep the active block, then the selected path, then the working stroke.
-        const auto offset = distanceTo(segment.a, segment.b);
-        const auto distance = offset <= std::sqrt(.5) ? 0. :
-                              offset + (!selected.isEmpty() && !selected.contains(segment.line) ? 1.5 : 0.);
-        if (distance < 8 &&
-            (!line || distance < best - 1e-6 || (std::abs(distance - best) <= 1e-6 && segment.priority >= priority)))
-        {
-            best = distance;
-            line = segment.line;
-            priority = segment.priority;
-        }
-    }
-    if (line)
+    if (const auto line = motionAt(position))
     {
         Q_EMIT blockClicked(line, modifiers);
         return;
@@ -896,10 +918,10 @@ void TrajectoryCanvas::selectAt(QPointF position, Qt::KeyboardModifiers modifier
     if (!solid && isSignalConnected(QMetaMethod::fromSignal(&TrajectoryCanvas::surfacePicked)))
     {
         QString surface;
-        best = 5.;
+        double best = 5.;
         for (const auto& [id, edge] : std::as_const(selectableEdges))
         {
-            const double distance = distanceTo(edge.p1(), edge.p2());
+            const double distance = distanceToSegment(position, edge.p1(), edge.p2());
             if (distance < best)
             {
                 best = distance;
@@ -914,9 +936,56 @@ void TrajectoryCanvas::selectAt(QPointF position, Qt::KeyboardModifiers modifier
     }
     Q_EMIT clearSelectionRequested();
 }
+
+int TrajectoryCanvas::motionAt(QPointF position) const
+{
+    int line = 0;
+    int priority = -1;
+    double best = 8;
+    const auto consider = [&](const Segment& segment)
+    {
+        // A rounded mouse position is up to half a pixel away on each axis. At a crossing
+        // keep the active block, then the selected path, then the working stroke.
+        const auto offset = distanceToSegment(position, segment.a, segment.b);
+        const auto distance = offset <= std::sqrt(.5) ? 0. :
+                              offset + (!selected.isEmpty() && !selected.contains(segment.line) ? 1.5 : 0.);
+        if (distance < 8 &&
+            (!line || distance < best - 1e-6 || (std::abs(distance - best) <= 1e-6 && segment.priority >= priority)))
+        {
+            best = distance;
+            line = segment.line;
+            priority = segment.priority;
+        }
+    };
+    if (analyticNominal && program)
+    {
+        // Selection, fitting and orbit can invalidate the last paint before a
+        // pointer event arrives. Pick against the current verified geometry.
+        const auto plane = canvasProjection();
+        const auto& moves = program->verification.moves;
+        for (qsizetype i = 1; i < moves.size(); ++i)
+        {
+            const auto& a = moves[i - 1];
+            const auto& b = moves[i];
+            const bool focused = b.line == activeFrame;
+            const bool chosen = focused || selected.contains(b.line);
+            if (a.tool != b.tool || (!all && !chosen) || !visibleMove(b))
+                continue;
+            const int rank = focused ? 4 : (chosen ? 2 : 0) + (b.mode == "G0" ? 0 : 1);
+            if (const auto arc = commandedArc(a, b))
+                visitArcHitSegments(*arc, plane, [&](QPointF from, QPointF to) { consider({from, to, b.line, rank}); });
+            else
+                consider({plane.map(pathPoint(a)), plane.map(pathPoint(b)), b.line, rank});
+        }
+    }
+    else
+        for (const auto& segment : segments)
+            consider(segment);
+    return line;
+}
 void TrajectoryCanvas::mouseMoveEvent(QMouseEvent* e)
 {
-    if (pressed == Qt::NoButton || (!program && !circularTrial))
+    if (pressed == Qt::NoButton || !program)
         return;
     if (!panning && (e->position() - pressPoint).manhattanLength() < 3)
         return;
@@ -933,6 +1002,8 @@ void TrajectoryCanvas::mouseDoubleClickEvent(QMouseEvent*)
 }
 bool TrajectoryCanvas::event(QEvent* event)
 {
+    if (event->type() == QEvent::ToolTip && showMotionToolTip(event))
+        return true;
     if (event->type() == QEvent::Show)
         checkPartVisibility = true;
     if ((event->type() == QEvent::UngrabMouse || event->type() == QEvent::WindowDeactivate ||
@@ -946,9 +1017,48 @@ bool TrajectoryCanvas::event(QEvent* event)
     }
     return QWidget::event(event);
 }
+
+bool TrajectoryCanvas::eventFilter(QObject* object, QEvent* event)
+{
+    if (object == model && event->type() == QEvent::ToolTip && model->toolTip().isEmpty() && showMotionToolTip(event))
+        return true;
+    return QWidget::eventFilter(object, event);
+}
+
+bool TrajectoryCanvas::showMotionToolTip(QEvent* event)
+{
+    if (!analyticNominal || !program)
+        return false;
+    const auto* help = static_cast<QHelpEvent*>(event);
+    const int line = motionAt(help->pos());
+    if (!line)
+    {
+        QToolTip::hideText();
+        event->ignore();
+        return true;
+    }
+    const auto& moves = program->verification.moves;
+    for (const auto& move : moves)
+        if (move.line == line)
+        {
+            QString kind;
+            if (move.circle)
+                kind = tr("Дуга");
+            else if (move.mode == "G0")
+                kind = tr("Холостой ход");
+            else
+                kind = tr("Прямой ход");
+            const auto label = tr("УП %1   N%2 %3\n%4   X%5   Z%6")
+                .arg(program->setupId).arg(line).arg(move.mode, kind, localized(move.x, 4), localized(move.z, 4));
+            QToolTip::showText(help->globalPos(), label, solid ? static_cast<QWidget*>(model) : this,
+                               QRect(help->pos() - QPoint(5, 5), QSize(11, 11)));
+            return true;
+        }
+    return false;
+}
 void TrajectoryCanvas::wheelEvent(QWheelEvent* e)
 {
-    if ((!program && !circularTrial) || pressed != Qt::NoButton)
+    if (!program || pressed != Qt::NoButton)
         return;
     auto& mapping = viewport();
     const auto next = std::clamp(mapping.scale * std::pow(1.15, e->angleDelta().y() / 120.), .0001, 100.);

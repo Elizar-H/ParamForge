@@ -385,6 +385,8 @@ void stockAgainstUnitCells()
 #include "qualified_arc_verify_tests.inc"
 #include "qualified_arc_plan_tests.inc"
 #include "qualified_arc_clearance_tests.inc"
+#include "arc_production_nc_tests.inc"
+#include "arc_production_plan_tests.inc"
 #include "nc_verify_context_tests.inc"
 #include "legacy_wire_e2e_tests.inc"
 #include "legacy_tooling_tests.inc"
@@ -440,6 +442,8 @@ int main()
     run("independent whole offline arc program replay", qualifiedArcVerify);
     run("isolated physical arc job planning", qualifiedArcPlanning);
     run("continuous offline nose, holder and jaw clearance", qualifiedArcClearance);
+    run("two project arc programs and decoded frame metadata", arcProductionNc);
+    run("parameterized analytic finish and swept clearance", arcProductionPlanning);
     run("finite NC verification context", ncVerifyContextSanity);
     run("fixed sleeve native planning, posting and verification", legacyWireEndToEnd);
     run("profile geometry tolerance validation", profileGeometryValidation);

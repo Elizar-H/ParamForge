@@ -6,8 +6,8 @@
 
 namespace pf::compute::qualified_job
 {
-// Bounded, independent certificate for one declared OFFLINE test. It is
-// impossible to derive missing physical installation evidence from NC text.
+// Legacy offline fixture value. Production derives the geometry from the
+// immutable Aim and uses only explicitly supplied installation evidence.
 struct ArcClearanceFixture
 {
     std::int64_t length = 0, shoulderZ = 0, smallRadius = 0, largeRadius = 0, filletRadius = 0;
@@ -29,6 +29,9 @@ enum class ArcClearanceError
     HolderInterference,
     UnprovedAir,
     UnprovedCut,
+    UnsupportedAim,
+    UnsupportedController,
+    UnsupportedTraversal,
 };
 
 struct ArcClearanceFailure
@@ -49,7 +52,12 @@ struct ArcClearanceResult
 ArcClearanceFixture fixedOfflineArcClearanceFixture();
 // Uses the received explicit physical calibration, stock and leads, not defaults.
 ArcClearanceFixture fixedOfflineArcClearanceFixture(const ArcPlanningInput&);
-// Input motions are final decoded/programmed virtual-tip moves. This proof
-// does not confer any post, machine, project, or publication authorization.
 ArcClearanceResult verifyOfflineArcClearance(const std::array<Setup, 2>&, const ArcClearanceFixture&);
+// The program boundary supplies final, independently decoded virtual-tip
+// motions (not encoder metadata). The proof reconstructs the intended recipe
+// without asking the planner and uses the separately declared physical stock,
+// workholding and tool envelopes. It is an application check, not machine
+// qualification. No swept result is returned if either setup fails.
+ArcClearanceResult verifyProductionArcClearance(const MeridianProfile& aim, const ArcPlanningInput&,
+                                                const std::array<Setup, 2>& decoded);
 } // namespace pf::compute::qualified_job

@@ -81,6 +81,8 @@ class CoreTests final : public QObject
     void offlineArcQualificationPublishesWholeVerifiedKit();
 #endif
     void analyticDraftRetainsSourceAndEdit();
+    void analyticMachiningGeometryReplaysSources();
+    void analyticMachiningReleasesVerifiedPair();
     void verifierRejectsUnsafeVariants()
     {
         for (const auto* controller : {"axioma", "sinumerik840dsl"})
@@ -4853,6 +4855,8 @@ class CoreTests final : public QObject
 #include "step_analytic_profile_ingress_tests.inc"
 #include "step_analytic_copy_tests.inc"
 #include "step_analytic_draft_tests.inc"
+#include "analytic_machining_geometry_tests.inc"
+#include "analytic_machining_release_tests.inc"
 #ifdef PARAMFORGE_OFFLINE_QUALIFICATION_TESTS
 #include "offline_arc_qualification_tests.inc"
 #endif

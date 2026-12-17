@@ -96,13 +96,14 @@ void comment(std::string& text, std::string_view value, bool axioma)
     text += "\r\n";
 }
 
-std::string programBody(const Setup& setup, std::size_t setupIndex, XzArcContract contract)
+std::string programBody(const Setup& setup, std::size_t setupIndex, XzArcContract contract, bool project)
 {
     const bool axioma = contract == XzArcContract::Axioma67014RelativeIK;
     const auto setupName = setupIndex == 0 ? "010" : "020";
     if (setup.id != setupName || !validTransition(setupName, setup.transition))
         reject(setupName, 0, "invalid-setup-or-transition");
-    if (setup.tool <= 0 || setup.corrector <= 0 || setup.rpm <= 0 || setup.maxRpm < setup.rpm)
+    if (setup.tool <= 0 || setup.corrector <= 0 || setup.rpm <= 0 || setup.maxRpm < setup.rpm ||
+        (project && (setup.tool > 99 || setup.corrector > (axioma ? 4 : 99))))
         reject(setupName, 0, "invalid-tool-or-spindle");
     if (!validBounds(setup.travel) || !gridPoint(setup.park) || !includes(setup.travel, setup.park))
         reject(setupName, 0, "invalid-park-or-envelope");
@@ -116,7 +117,7 @@ std::string programBody(const Setup& setup, std::size_t setupIndex, XzArcContrac
         reject(setupName, 0, "missing-park-anchor-or-return");
 
     std::string body;
-    comment(body, "OFFLINE QUALIFICATION ONLY - NOT VERIFIED ON A MACHINE", axioma);
+    comment(body, project ? "NOT VERIFIED ON A MACHINE" : "OFFLINE QUALIFICATION ONLY - NOT VERIFIED ON A MACHINE", axioma);
     comment(body, "TR " + setup.transition, axioma);
     int n = 0;
     const auto block = [&](std::string_view cmd)
@@ -213,28 +214,38 @@ std::string programBody(const Setup& setup, std::size_t setupIndex, XzArcContrac
     block("M30");
     return body;
 }
-} // namespace
-
-Programs post(const Plan& plan)
+Programs postPair(const Plan& plan, bool project)
 {
     const bool axioma = plan.controller == XzArcContract::Axioma67014RelativeIK;
     if (!axioma && plan.controller != XzArcContract::Siemens840Dsl491RelativeIK)
         reject({}, 0, "unsupported-controller");
-    if (!hasQualificationIdentity(plan))
-        reject({}, 0, "missing-qualification-identity");
-    const auto first = programBody(plan.setups[0], 0, plan.controller);
-    const auto second = programBody(plan.setups[1], 1, plan.controller);
+    if (project ? !hasProjectIdentity(plan) : !hasQualificationIdentity(plan))
+        reject({}, 0, project ? "missing-project-identity" : "missing-qualification-identity");
+    const auto first = programBody(plan.setups[0], 0, plan.controller, project);
+    const auto second = programBody(plan.setups[1], 1, plan.controller, project);
     Programs result;
-    result.revision = revisionFor(plan, {first, second});
+    result.revision = project ? projectRevisionFor(plan, {first, second}) : revisionFor(plan, {first, second});
     for (std::size_t index = 0; index < result.text.size(); ++index)
     {
         const auto setup = index == 0 ? "010" : "020";
         auto& text = result.text[index];
         if (axioma)
-            textLine(text, "% PF_QARC_" + result.revision + "_" + setup);
-        comment(text, "PF QARC V1 - NC REV " + result.revision + " - SETUP " + setup, axioma);
+            textLine(text, (project ? "% PF_" : "% PF_QARC_") + result.revision + "_" + setup);
+        comment(text, (project ? "PF ARC V1 - NC REV " : "PF QARC V1 - NC REV ") + result.revision + " - SETUP " + setup,
+                axioma);
         text += index == 0 ? first : second;
     }
     return result;
+}
+} // namespace
+
+Programs post(const Plan& plan)
+{
+    return postPair(plan, false);
+}
+
+Programs postProject(const Plan& plan)
+{
+    return postPair(plan, true);
 }
 } // namespace pf::compute::qualified_job

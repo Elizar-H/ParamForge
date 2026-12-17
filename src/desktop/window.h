@@ -13,9 +13,12 @@
 #include <QTableWidget>
 #include <QTimer>
 #include <functional>
+#include <memory>
 #include <stop_token>
 
+class QDialog;
 class QProgressDialog;
+namespace pf { class AnalyticMachiningGeometry; }
 
 namespace pf::ui
 {
@@ -39,6 +42,7 @@ struct StepRead
         double radius;
     };
     std::optional<DraftEdit> draftEdit;
+    std::shared_ptr<const AnalyticMachiningGeometry> machiningGeometry;
 };
 
 // CAD verification can run while the widgets are being constructed.
@@ -173,6 +177,22 @@ class Window final : public QMainWindow
     QString rejectedAnalyticPath;
     bool canSaveAnalyticDraft() const;
     bool canCopyAnalyticStep() const;
+    struct AnalyticMachiningSession;
+    std::shared_ptr<AnalyticMachiningSession> analyticMachining;
+    QPointer<QDialog> analyticSettings;
+    QPushButton* analyticSetupButton = nullptr;
+    QPushButton* analyticInspectionButton = nullptr;
+    QToolButton* analyticBackButton = nullptr;
+    void beginAnalyticMachining(std::shared_ptr<const AnalyticMachiningGeometry>);
+    void clearAnalyticMachining();
+    void invalidateAnalyticMachining();
+    void analyticGeometryChanged();
+    void selectAnalyticController(const QString&);
+    const Project* analyticMachiningProject() const;
+    void openAnalyticSettings();
+    void showAnalyticInspection();
+    void returnToAnalyticModel();
+    bool exportCurrentAnalyticMachining(const QString&);
     Parameters savedBase;
     QByteArray sourceStep;
     QMenu* recentMenu = nullptr;

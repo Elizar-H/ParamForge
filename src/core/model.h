@@ -87,12 +87,18 @@ struct Move
     double rpm = 0;
     bool operator==(const Move&) const = default;
 };
+struct ParsedCircularArc
+{
+    double z = 0, r = 0, signedSweepRadians = 0; // Physical center and sweep in the Z/R plane.
+    bool operator==(const ParsedCircularArc&) const = default;
+};
 struct ParsedMove
 {
     double x = 0, z = 0;
     QString mode;
     int line = 0, physicalLine = 0, tool = 0;
     std::optional<double> feed, rpm;
+    std::optional<ParsedCircularArc> circle = {};
     bool operator==(const ParsedMove&) const = default;
 };
 struct Transition
@@ -201,6 +207,7 @@ struct Project
     Calculations calculations;
     QVector<Operation> operations;
     QVector<Program> programs;
+    bool analyticMachining = false; // View/model discriminator, not a clearance or release permission.
     // Compare the working state, not its deliberately lossy compatibility JSON.
     bool operator==(const Project&) const = default;
 };

@@ -66,7 +66,9 @@ add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp 
     src/files/step_full_profile_protocol.cpp src/files/step_full_profile_protocol.h
     src/files/analytic_step_copy_io.cpp src/files/analytic_step_copy_io.h
     src/files/analytic_draft_file.cpp src/files/analytic_draft_file.h
-    src/files/analytic_draft_session.cpp src/files/analytic_draft_session.h)
+    src/files/analytic_draft_session.cpp src/files/analytic_draft_session.h
+    src/files/analytic_machining.cpp src/files/analytic_machining.h
+    src/files/qualified_arc_cards.h)
 add_dependencies(ParamForge.Files ParamForge.Step)
 target_link_libraries(ParamForge.Files PUBLIC ParamForge.Core PRIVATE ParamForge.Compute miniz nlohmann_json::nlohmann_json)
 if(WIN32)
@@ -74,12 +76,6 @@ if(WIN32)
 endif()
 if(PARAMFORGE_BUILD_DESKTOP)
     add_library(ParamForge.Desktop STATIC
-        # These candidate codecs are reachable only through the read-only
-        # inspection fixture, not the validated release engine/Files library.
-        src/desktop/analytic_nc_trial.h src/desktop/analytic_nc_trial.cpp
-        src/compute/meridian_finish_trial.h src/compute/meridian_finish_trial.cpp
-        src/compute/nc_circular_candidate.h src/compute/nc_circular_candidate.cpp
-        src/compute/nc_circular_verification.h src/compute/nc_circular_verification.cpp
         src/desktop/analytic_step_view.cpp src/desktop/analytic_step_view.h
         src/desktop/documentation_view.h src/desktop/documentation_view.cpp src/desktop/documentation_steps.cpp
         src/desktop/profile_length_editor.cpp src/desktop/profile_length_editor.h
@@ -98,7 +94,7 @@ if(PARAMFORGE_BUILD_DESKTOP)
         src/desktop/tool_illustration.cpp src/desktop/tool_illustration.h
         src/desktop/window.h src/desktop/part_view.h src/desktop/process_view.h
         src/desktop/inspection_view.h src/desktop/part_3d.h src/desktop/controls.h
-        src/desktop/window.cpp src/desktop/window_projects.cpp src/desktop/window_export.cpp
+        src/desktop/window.cpp src/desktop/window_projects.cpp src/desktop/window_export.cpp src/desktop/window_analytic.cpp
         src/desktop/part_view.cpp
         src/desktop/navigation_sidebar.cpp src/desktop/navigation_sidebar.h
         src/desktop/process_view.cpp src/desktop/inspection_view.cpp src/desktop/trajectory_canvas.cpp
@@ -114,7 +110,8 @@ if(PARAMFORGE_BUILD_DESKTOP)
         src/desktop/dimension_pane.h src/desktop/dimension_pane.cpp
         src/desktop/dimension_flyout.h src/desktop/dimension_flyout.cpp
         src/desktop/setup_drawing.h src/desktop/setup_drawing.cpp)
-    target_link_libraries(ParamForge.Desktop PUBLIC ParamForge.Files Qt6::Widgets Qt6::OpenGLWidgets Qt6::Concurrent)
+    target_link_libraries(ParamForge.Desktop PUBLIC ParamForge.Files Qt6::Widgets Qt6::OpenGLWidgets Qt6::Concurrent
+        PRIVATE ParamForge.Compute)
     add_executable(ParamForge WIN32 src/desktop/main.cpp)
     if(WIN32)
         enable_language(RC)
@@ -124,18 +121,19 @@ if(PARAMFORGE_BUILD_DESKTOP)
     set_property(DIRECTORY PROPERTY VS_STARTUP_PROJECT ParamForge)
 endif()
 if(BUILD_TESTING)
-    add_executable(ParamForge.Tests tests/core_tests.cpp)
+    add_executable(ParamForge.Tests tests/core_tests.cpp tests/analytic_machining_geometry_tests.inc
+        tests/analytic_machining_release_tests.inc)
     target_link_libraries(ParamForge.Tests PRIVATE ParamForge.Files Qt6::Test miniz)
     if(WIN32)
         target_sources(ParamForge.Tests PRIVATE src/files/qualified_arc_kit.h src/files/qualified_arc_kit.cpp
             tests/offline_arc_qualification_tests.inc)
         target_compile_definitions(ParamForge.Tests PRIVATE PARAMFORGE_OFFLINE_QUALIFICATION_TESTS)
         target_compile_definitions(ParamForge.Files PRIVATE PARAMFORGE_OFFLINE_QUALIFICATION_TESTS)
-        target_link_libraries(ParamForge.Tests PRIVATE ParamForge.OfflineQualification)
     endif()
     add_test(NAME core COMMAND ParamForge.Tests)
     if(PARAMFORGE_BUILD_DESKTOP)
-        add_executable(ParamForge.UiTests tests/ui_tests.cpp tests/final_tabs_capture.inc)
+        add_executable(ParamForge.UiTests tests/ui_tests.cpp tests/final_tabs_capture.inc
+            tests/analytic_machining_ui_tests.inc)
         target_link_libraries(ParamForge.UiTests PRIVATE ParamForge.Desktop Qt6::Test miniz)
         add_test(NAME ui COMMAND ParamForge.UiTests)
     endif()

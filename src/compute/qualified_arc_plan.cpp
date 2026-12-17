@@ -11,9 +11,6 @@ namespace
 {
 using Tick = std::int64_t;
 using Error = ArcPlanningIssueCode;
-// Keeps the concave-sector proof in exact signed integer squares. This
-// intentionally narrow test family does not cover large-radius grooves.
-constexpr Tick radiusLimit = 200'000;
 constexpr Tick coordinateLimit = ArcPhysicalCoordinateLimit;
 constexpr Tick perMm = ArcPhysicalTicksPerMillimetre;
 
@@ -40,18 +37,11 @@ XzTickPoint subtract(XzTickPoint a, XzTickPoint b) { return {a.z - b.z, a.r - b.
 std::optional<XzTickPoint> ticks(Point p) { return exactXzTickPoint(p.z, p.r); }
 double mm(Tick t) { return static_cast<double>(t) / perMm; }
 
-struct AimShape
+std::optional<ArcAimGeometry> resolveGeometry(const MeridianProfile& profile)
 {
-    XzTickPoint arcFrom, arcTo, arcCenter;
-    Tick length, smallRadius, largeRadius, filletRadius;
-};
-
-std::optional<AimShape> resolveShape(const MeridianProfile& aim, const ArcPlanningInput& input)
-{
-    const auto outer = aim.outer();
-    if (aim.role() != MeridianProfileRole::Aim || aim.capability() != MeridianProfileCapability::CertifiedMonotoneSection ||
-        !aim.inner().empty() || !aim.axis() || !aim.frontFace() || !aim.backFace() || outer.size() != 4 ||
-        outer[1].id != input.outerEdgeId)
+    const auto outer = profile.outer();
+    if (profile.capability() != MeridianProfileCapability::CertifiedMonotoneSection ||
+        !profile.inner().empty() || !profile.axis() || !profile.frontFace() || !profile.backFace() || outer.size() != 4)
         return {};
     // This proof relies on exactly these four monotone boundaries. Nearby
     // cylinders, reverse shoulders, freeform and additional arcs are not admitted.
@@ -62,18 +52,20 @@ std::optional<AimShape> resolveShape(const MeridianProfile& aim, const ArcPlanni
     if (!small || !fillet || !shoulder || !large || fillet->signedSweepRadians != -std::numbers::pi / 2. ||
         small->from.z != 0. || small->to != fillet->from || shoulder->from != fillet->to ||
         shoulder->to != large->from || small->from.r != small->to.r || large->from.r != large->to.r ||
-        shoulder->from.z != shoulder->to.z || large->to.z != -aim.length() ||
+        shoulder->from.z != shoulder->to.z || large->to.z != -profile.length() ||
         small->from.r <= 0. || small->to.z >= 0. || shoulder->from.r >= shoulder->to.r || large->from.z <= large->to.z)
         return {};
+    // The certified meridian already proved exact vertex closure of the
+    // radial faces on these outer cylinders and the axis.
     const auto start = ticks(fillet->from), end = ticks(fillet->to), center = ticks(fillet->center),
                rear = ticks(large->to);
     if (!start || !end || !center || !rear)
         return {};
     const auto radius = center->r - start->r;
     if (start->z != center->z || end->r != center->r || center->z - end->z != radius ||
-        radius <= 0 || radius > radiusLimit)
+        radius <= 0 || radius > ArcMaximumQualifiedRadius)
         return {};
-    return AimShape{*start, *end, *center, -rear->z, start->r, rear->r, radius};
+    return ArcAimGeometry{-rear->z, end->z, start->r, rear->r, radius, *start, *end, *center};
 }
 
 bool safeId(std::string_view text)
@@ -85,14 +77,14 @@ bool safeId(std::string_view text)
     });
 }
 
-std::optional<Error> checkSetup(const ArcSetupEvidence& setup, bool front, const AimShape& shape)
+std::optional<Error> checkSetup(const ArcSetupEvidence& setup, bool front, const ArcAimGeometry& shape)
 {
     if (setup.datum != (front ? ArcSetupDatum::FrontAimAtZZero : ArcSetupDatum::ReflectedRearAimAtZZero))
         return Error::InvalidDatum;
     const auto& tool = setup.tool;
     if (!safeId(tool.installationId) || tool.station <= 0 || tool.corrector <= 0 || tool.rpm <= 0 || tool.rpm > tool.maxRpm ||
         !positive(tool.feedQTicks) || !positive(tool.maxFeedQTicks) || tool.feedQTicks > tool.maxFeedQTicks ||
-        !positive(tool.maxFinishDepth) || tool.noseRadius <= 0 || tool.noseRadius > radiusLimit ||
+        !positive(tool.maxFinishDepth) || tool.noseRadius <= 0 || tool.noseRadius > ArcMaximumQualifiedRadius ||
         !tool.centerToCommanded || !coordinate(*tool.centerToCommanded) || !tool.holderFromCenter ||
         !valid(*tool.holderFromCenter) || tool.holderFromCenter->minZ < 0 || tool.holderFromCenter->minR < 0 ||
         tool.cuttingSector != (front ? ArcNoseSector::OdSouthWest210Degrees : ArcNoseSector::FacingNegativeZHalf) ||
@@ -161,21 +153,61 @@ struct Builder
 };
 } // namespace
 
-ArcPlanningResult planOfflineQualifiedArc(const MeridianProfile& aim, const ArcPlanningInput& input)
+std::optional<std::string_view> productionArcEdgeId(const MeridianProfile& profile)
+{
+    if ((profile.role() != MeridianProfileRole::Nominal && profile.role() != MeridianProfileRole::Aim) ||
+        !resolveGeometry(profile))
+        return {};
+    return profile.outer()[1].id;
+}
+
+std::optional<ArcAimGeometry> resolveProductionArcAim(const MeridianProfile& aim, std::string_view edgeId)
+{
+    if (aim.role() != MeridianProfileRole::Aim || aim.outer().size() != 4 || aim.outer()[1].id != edgeId)
+        return {};
+    return resolveGeometry(aim);
+}
+
+namespace
+{
+// Keep the original park anchor, then traverse each physically checked segment
+// backwards. Only the return is Park; neither lead becomes a rapid.
+void reverseContour(Setup& setup)
+{
+    auto& moves = setup.moves;
+    std::reverse(moves.begin() + 1, moves.end());
+    for (std::size_t i = 1; i < moves.size(); ++i)
+    {
+        auto& move = moves[i];
+        std::swap(move.from, move.to);
+        if (move.kind == MotionKind::CircularCw)
+            move.kind = MotionKind::CircularCcw;
+        if (move.passage == Passage::Park)
+            move.passage = Passage::Air;
+        if (i + 1 == moves.size())
+            move.passage = Passage::Park;
+    }
+}
+
+ArcPlanningResult planArc(const MeridianProfile& aim, const ArcPlanningInput& input, bool project)
 {
     Plan result{input.controller, input.sourceSha256, input.evidenceSha256, input.qualificationId, {}};
     if (input.controller != XzArcContract::Axioma67014RelativeIK && input.controller != XzArcContract::Siemens840Dsl491RelativeIK)
         return refused(Error::UnsupportedController);
-    if (!hasQualificationIdentity(result))
+    if (project ? !hasProjectIdentity(result) : !hasQualificationIdentity(result))
         return refused(Error::MissingQualificationIdentity);
-    const auto resolved = resolveShape(aim, input);
+    const bool reverse = input.traversal == ArcTraversal::ShoulderToCylinder;
+    if (input.traversal != ArcTraversal::CylinderToShoulder && (!reverse || !project || !input.front.tool.bidirectionalFeed))
+        return refused(Error::UnsupportedTraversal, "010", "010.01");
+    const auto resolved = resolveProductionArcAim(aim, input.outerEdgeId);
     if (!resolved)
         return refused(Error::UnsupportedAim, "010", "010.01");
     const auto& shape = *resolved;
     const auto& stock = input.stock;
     if (stock.preparation != ArcStockPreparation::LocalizedNormalShellAndRearTail ||
         stock.handling != ArcHandling::ManualPartAndTurnOverWithRearTail || !positive(stock.normalAllowance) ||
-        !positive(stock.coatedBefore) || !positive(stock.coatedAfter) || !positive(stock.rearTail))
+        !positive(stock.coatedBefore) || !positive(stock.coatedAfter) || !positive(stock.rearTail) ||
+        !bounded(shape.length + stock.rearTail))
         return refused(Error::MissingStockOrTransfer);
     if (const auto issue = checkSetup(input.front, true, shape))
         return refused(*issue, "010", "010.01");
@@ -183,6 +215,9 @@ ArcPlanningResult planOfflineQualifiedArc(const MeridianProfile& aim, const ArcP
         return refused(*issue, "020", "020.01");
     const auto& front = input.front;
     const auto& rear = input.rear;
+    if (front.tool.installationId == rear.tool.installationId ||
+        (front.tool.station == rear.tool.station && (project || front.tool.corrector == rear.tool.corrector)))
+        return refused(Error::UnsupportedTool, "020", "020.01");
     const auto nose = front.tool.noseRadius, faceNose = rear.tool.noseRadius;
     const auto a = stock.normalAllowance, rawFillet = shape.filletRadius - a, offsetR = shape.filletRadius - nose;
     if (a > front.tool.maxFinishDepth || rawFillet <= 0)
@@ -257,7 +292,20 @@ ArcPlanningResult planOfflineQualifiedArc(const MeridianProfile& aim, const ArcP
         !second.move(MotionKind::Rapid, Passage::Park, rearPark))
         return refused(Error::OffGridOrOutOfTravel, "020", "020.01");
 
+    if (reverse)
+        reverseContour(first.setup);
     result.setups = {std::move(first.setup), std::move(second.setup)};
     return {std::move(result), std::nullopt};
+}
+} // namespace
+
+ArcPlanningResult planProductionArc(const MeridianProfile& aim, const ArcPlanningInput& input)
+{
+    return planArc(aim, input, true);
+}
+
+ArcPlanningResult planOfflineQualifiedArc(const MeridianProfile& aim, const ArcPlanningInput& input)
+{
+    return planArc(aim, input, false);
 }
 } // namespace pf::compute::qualified_job

@@ -17,10 +17,48 @@ The existing file actions provide two separate CAD workflows:
   analytic surface. It does not overwrite the original. An unsupported model
   or a failed readback produces no new file.
 
-These CAD paths do not produce a manufacturing project or unlock regular
-program and card export. Ordinary linear **.pfpart** projects retain their
-existing calculation, export, and file formats. A preview-only STEP and a
-supported machining model are intentionally different types.
+These CAD paths alone do not authorize a machining kit. Ordinary linear
+**.pfpart** projects retain their existing calculation, export, and file
+formats. A **.pfarc** records only the CAD edit; machine input is not loaded
+from the draft and must be declared again after reopening it.
+
+## Finish machining from a certified outline
+
+The machining dialog is available for a solid, coaxial two-land shaft with
+one concave exterior 90-degree fillet. It is not a general turning cycle:
+the blank must already match the target outside the declared local finish
+allowance and rear tail. In setup 010 the tool finishes the fillet and its
+two tangent leads. The operator parts and turns the workpiece over between
+setups. Setup 020 faces the remaining rear tail to the target datum.
+Setup 010 can traverse the quarter from cylinder to shoulder (G2), or
+reverse the entire pass (G3) when the selected tool's bidirectional finish
+feed is explicitly confirmed. Changing just the G number is not equivalent.
+
+1. Open a supported STEP or its analytic draft. Check the measured outline
+   and confirm that it is the target, not a raw blank. Enter the normal
+   allowance and the coated and planned travel lengths along the two
+   tangent surfaces; enter the rear axial allowance separately.
+2. Select the matching NC version. For each setup declare the G54 datum,
+   known start, commanded travel, physically clear envelope, jaw position,
+   grip dimensions, tool reference shift, nose radius, holder footprint,
+   and speed, feed and depth limits. A geometric silhouette does not prove
+   the physical condition. The application does not propose these numbers.
+3. Use **Код и траектория** to review both posted programs. The arc on the
+   drawing and 3D view is reconstructed from the independent NC reader;
+   it is not the analytic edge of the CAD drawing. Selecting it identifies
+   the emitted frame, and selecting the frame identifies the arc.
+4. **Выпустить комплект** replays the original CAD bytes and any radius edit,
+   recalculates both setups, checks the exact NC and clearance again, and
+   commits both programs and both editable cards in one new folder.
+
+The controller subset is G18, absolute endpoint X in diameter and Z,
+relative I/K in physical radial/axial units. Sources: [AxiOMA programmer
+manual §§4.6 and 4.8](https://stankin.ru/nauka-i-innovatsii/chpu-aksioma-kontrol/klyuchevye-vozmozhnosti-i-osobennosti-sistemy/Руководство%20программиста.pdf#page=48)
+and [Siemens 840D sl/828D Fundamentals, CNC 4.91, pp. 172, 198–200](https://cache.industry.siemens.com/dl/files/241/109763241/att_971137/v1/840Dsl_fundamentals_progr_man_1218_en-US.pdf#page=199).
+The software check covers the given dimensions and declared configuration.
+It does not replace checking the actual tool, machine setup, simulator or
+trial run. It does not cover solid-bar roughing, inner contours, multiple
+fillets, other firmware or alternate position/center modes.
 
 ## Offline engineering checks
 
@@ -32,9 +70,7 @@ data for a machine. A dedicated native verifier checks both complete program
 bodies independently before an isolated test can publish two NC files and
 two editable review cards together. If either setup fails, there is no kit.
 
-This exercise covers the identified AxiOMA Control 6.7.014 and SINUMERIK
-840D sl 4.91 wire subsets. It does not assert firmware or simulator
-equivalence, machine acceptance, or support for arbitrary profiles,
-calibration, workholding, or collision scenarios. Neither the qualification
-kit writer nor the full offline NC workflow is linked into the regular
-desktop Release.
+The historical test output keeps its own identity and publication path.
+The live route uses the same fixed-point primitives but validates actual
+STEP and user-supplied conditions, has a separate revision, and does not
+accept the test receipt as an input.

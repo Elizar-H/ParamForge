@@ -15,7 +15,6 @@
 #include <QPainter>
 #include <QPixmapCache>
 #include <QPushButton>
-#include <QSignalBlocker>
 #include <QResizeEvent>
 #include <QScrollBar>
 #include <QScopedValueRollback>
@@ -137,6 +136,13 @@ QString frameMeasure(const Program& program, int line)
         return at->mode + tool + "   X " + localized(at->x, 3) + "   Z " + localized(at->z, 3);
     }
     const auto& from = *(at - 1);
+    if (const auto& arc = at->circle)
+    {
+        const auto radius = std::hypot(from.z - arc->z, from.x / 2. - arc->r);
+        const auto length = radius * std::abs(arc->signedSweepRadians);
+        return QObject::tr("%1   Дуга %2 мм   R%3 мм")
+            .arg(at->mode, localized(length, 3), localized(radius, 4));
+    }
     const double length = std::hypot((at->x - from.x) / 2., at->z - from.z);
     QString result = at->mode + "   Ход " + localized(length, 3) + " мм";
     if (at->mode == "G1" && at->x == from.x && at->z < from.z && from.z <= 0)
@@ -687,45 +693,6 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
         button->installEventFilter(this);
     setFocusProxy(manager);
 }
-void InspectionView::setCircularTrial(const AnalyticNcTrial& trial)
-{
-    bool ok = false;
-    const auto arcWords = QString::fromStdString(trial.arcWords);
-    const auto line = arcWords.section(' ', 0, 0).mid(1).toInt(&ok);
-    if (!ok || line <= 0)
-        return;
-    resetDocument();
-    circularTrialLine = line;
-    if (auto* solid = navigation->findChild<QToolButton*>("trajectoryView3D"))
-        solid->setEnabled(bool(trial.sourceProfile));
-    programNotice->hide();
-    const QSignalBlocker guard(code);
-    code->setPlainText(QString::fromStdString(trial.leadWords) + "\n" + arcWords);
-    trajectory->setCircularTrial(trial, line);
-    // The usual pending state disables a canvas without a Project. This
-    // independently verified view may be inspected but is still not a Project.
-    trajectory->setEnabled(true);
-}
-
-void InspectionView::selectCircularTrial(bool selectedArc)
-{
-    QTextEdit::ExtraSelection arc;
-    arc.cursor = QTextCursor(code->document()->findBlockByNumber(1));
-    auto fill = selection();
-    const auto accent = accentColor();
-    fill = QColor::fromRgbF(std::lerp(fill.redF(), accent.redF(), .45f),
-                           std::lerp(fill.greenF(), accent.greenF(), .45f),
-                           std::lerp(fill.blueF(), accent.blueF(), .45f));
-    arc.format.setBackground(fill);
-    arc.format.setProperty(QTextFormat::FullWidthSelection, true);
-    const QList<QTextEdit::ExtraSelection> marks = selectedArc ? QList<QTextEdit::ExtraSelection>{arc}
-                                                              : QList<QTextEdit::ExtraSelection>{};
-    code->setExtraSelections(marks);
-    codeScroll->setMarkedLines(marks, code->blockCount());
-    trajectory->selectBlocks(selectedArc ? QSet<int>{circularTrialLine} : QSet<int>{},
-                             selectedArc ? circularTrialLine : 0, selectedArc);
-}
-
 void InspectionView::chooseBranch(int setup, int row, const QSet<int>& blocks, const QSet<QString>& group)
 {
     if (!project || setup < 0 || setup >= project->programs.size())
@@ -840,11 +807,6 @@ bool& InspectionView::pathScope()
 }
 void InspectionView::clearSelection()
 {
-    if (circularTrialLine)
-    {
-        selectCircularTrial(false);
-        return;
-    }
     resetPlayback();
     commandRow = 0;
     updating = true;
@@ -910,7 +872,9 @@ void InspectionView::arrangePanels()
         return;
     }
     const int treeTarget = manager->overviewWidth();
-    const int codeTarget = code->fontMetrics().horizontalAdvance("N12345 G1 X123.456 Z-123.456 F0.1234") + 32;
+    const auto sample = analyticNominal ? "N12345 G191 G03 X123.45 Z-123.45 I-12.345 K-12.345 F0.1234"
+                                        : "N12345 G1 X123.456 Z-123.456 F0.1234";
+    const int codeTarget = code->fontMetrics().horizontalAdvance(sample) + 32;
     const int drawing = std::max(canvasFloor, qCeil(workspace->width() * .38));
     const int leftAuto = std::max(treeFloor, std::min(treeTarget, room - codeFloor - drawing));
     const int toolbar = navigation->toolbarWidth(false) - margins;
@@ -933,15 +897,16 @@ void InspectionView::rememberSetup()
             QPoint(code->horizontalScrollBar()->value(), code->verticalScrollBar()->value())};
     }
 }
-void InspectionView::setProject(const Project& value)
+void InspectionView::setProject(const Project& value, std::shared_ptr<const compute::MeridianProfile> nominal)
 {
-    if (circularTrialLine)
+    if (bool(nominal) != bool(analyticNominal))
         resetDocument();
     if (value.programs.isEmpty())
     {
         resetDocument();
         return;
     }
+    analyticNominal = std::move(nominal);
     rememberSetup();
     const auto previousIds = programIds;
     programIds.clear();
@@ -1031,15 +996,10 @@ void InspectionView::selectSurface(const QString& setup, const QString& surface,
 }
 void InspectionView::resetDocument()
 {
-    if (circularTrialLine)
-    {
-        circularTrialLine = 0;
-        if (auto* solid = navigation->findChild<QToolButton*>("trajectoryView3D"))
-            solid->setEnabled(true);
-    }
     resetPlayback();
     commandRow = 0;
     project.reset();
+    analyticNominal.reset();
     selected.clear();
     passBlocks.clear();
     manager->rebuild({}, -1);
@@ -1101,7 +1061,7 @@ void InspectionView::loadSetup()
     navigation->programTitle->setToolTip(p.fileName);
     navigation->arrange();
     code->setPlainText(p.text);
-    trajectory->setProgram(project->parameters, p);
+    trajectory->setProgram(project->parameters, p, analyticNominal);
     updating = false;
     selectTransitions(state.selected, false);
     passBlocks = state.pass;
@@ -1202,7 +1162,7 @@ void InspectionView::highlightSelection()
     filters->all->setChecked(pathScope());
     trajectory->selectBlocks(blocks, activeFrame, passCount == 1);
     const auto* step = selectedStep();
-    editCut->setEnabled(!pending && step && !step->surface.isEmpty() && !step->blocks.isEmpty() &&
+    editCut->setEnabled(!analyticNominal && !pending && step && !step->surface.isEmpty() && !step->blocks.isEmpty() &&
                         p.verification.ok && hasProfile(project->parameters));
     syncManager();
     updateSummary();
@@ -1253,9 +1213,10 @@ void InspectionView::updateSummary()
                     }
                 }
             }
+            const auto time = analyticNominal ? tr("Время рабочей подачи") : QStringLiteral("G1");
             text = id + "  " + t.title + "\n" + tool + "\n" +
                    "f " + localized(t.feed) + " мм/об   n " + localized(t.rpm) +
-                   " об/мин   G1 " + localized(t.cutMinutes, 3) + " мин";
+                   " об/мин   " + time + " " + localized(t.cutMinutes, 3) + " мин";
             if (activeFrame && t.kind == "groove")
             {
                 const auto hint = groovePassHint(project->programs[loadedSetup], t, activeFrame, activeFrame,
@@ -1275,8 +1236,9 @@ void InspectionView::updateSummary()
                 minutes += t.cutMinutes;
                 passes += t.passCount();
             }
+        const auto time = analyticNominal ? tr("Время рабочей подачи") : QStringLiteral("G1");
         text = frame + "Переходов: " + QString::number(selected.size()) + "   Проходов: " +
-               QString::number(passes) + "   G1 " + localized(minutes, 3) + " мин";
+               QString::number(passes) + "   " + time + " " + localized(minutes, 3) + " мин";
     }
     if (!pending && activeFrame)
     {
@@ -1303,12 +1265,6 @@ void InspectionView::updateSummary()
 }
 void InspectionView::selectCodeFrame()
 {
-    if (circularTrialLine)
-    {
-        if (!updating && !code->textCursor().hasSelection())
-            selectCircularTrial(code->textCursor().blockNumber() == 1);
-        return;
-    }
     if (updating || !project || loadedSetup < 0 || code->textCursor().hasSelection())
         return;
     resetPlayback();
@@ -1339,15 +1295,6 @@ void InspectionView::selectCodeFrame()
 }
 void InspectionView::selectFrame(int line, bool keepSelection, FrameSource source)
 {
-    if (circularTrialLine)
-    {
-        if (line == circularTrialLine)
-        {
-            moveCodeCursor(2);
-            selectCircularTrial(true);
-        }
-        return;
-    }
     if (!project)
         return;
     resetPlayback();

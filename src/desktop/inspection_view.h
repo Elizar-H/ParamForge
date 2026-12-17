@@ -1,5 +1,5 @@
 #pragma once
-#include "analytic_nc_trial.h"
+#include "compute/meridian_profile.h"
 #include "core/model.h"
 #include "core/turning_profile.h"
 #include "controls.h"
@@ -9,6 +9,7 @@
 #include <QPlainTextEdit>
 #include <QSet>
 #include <QSplitter>
+#include <memory>
 
 namespace pf::ui
 {
@@ -63,8 +64,8 @@ class TrajectoryCanvas final : public QWidget
     Q_OBJECT
   public:
     explicit TrajectoryCanvas(QWidget* parent = nullptr);
-    void setProgram(const Parameters&, const Program&);
-    void setCircularTrial(const AnalyticNcTrial&, int line);
+    void setProgram(const Parameters&, const Program&,
+                    std::shared_ptr<const compute::MeridianProfile> analyticNominal = {});
     void selectBlocks(const QSet<int>&, int activeFrame = 0, bool singlePass = false);
     bool hasChamferPath() const;
     QString toolMarkerHint(int line) const;
@@ -96,6 +97,7 @@ class TrajectoryCanvas final : public QWidget
 
   protected:
     bool event(QEvent*) override;
+    bool eventFilter(QObject*, QEvent*) override;
     void paintEvent(QPaintEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
@@ -112,10 +114,12 @@ class TrajectoryCanvas final : public QWidget
     };
     Parameters parameters;
     std::optional<Program> program;
-    std::optional<AnalyticNcTrial> circularTrial;
-    int circularTrialLine = 0;
-    QRectF circularTrialArea(bool includeLeads) const;
-    void drawCircularTrial(QPainter&, const QTransform&);
+    std::shared_ptr<const compute::MeridianProfile> analyticNominal;
+    QRectF analyticArea() const;
+    QTransform canvasProjection() const;
+    void drawAnalyticSection(QPainter&, const QTransform&) const;
+    int motionAt(QPointF) const;
+    bool showMotionToolTip(QEvent*);
     QSet<int> selected;
     QVector<QPair<QString, QLineF>> selectableEdges;
     QHash<int, PathStage> blockStages;
@@ -153,8 +157,7 @@ class InspectionView final : public QWidget
     Q_OBJECT
   public:
     explicit InspectionView(QWidget* parent = nullptr);
-    void setProject(const Project&);
-    void setCircularTrial(const AnalyticNcTrial&);
+    void setProject(const Project&, std::shared_ptr<const compute::MeridianProfile> analyticNominal = {});
     void setPending(const QString& problem = {});
     void resetDocument();
     int setupIndex() const { return loadedSetup; }
@@ -181,10 +184,9 @@ class InspectionView final : public QWidget
 
   private:
     std::optional<Project> project;
+    std::shared_ptr<const compute::MeridianProfile> analyticNominal;
     QSet<QString> selected;
     QLabel* programNotice;
-    int circularTrialLine = 0;
-    void selectCircularTrial(bool);
     QString blockingProblem;
     InspectionBar* navigation;
     QAction* editCut;

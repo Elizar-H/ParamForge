@@ -13,10 +13,11 @@ class MeridianProfile;
 
 namespace pf::ui
 {
-// A verified CAD meridian is inspectable, never an editable PartFile or a
-// machining model. This view has no connection to project/NC operations.
+// Exact CAD preview and local radius edit. Machining consumes a separately
+// verified input snapshot, not the pixels or a view-specific toolpath.
 class AnalyticStepView final : public QWidget
 {
+    Q_OBJECT
   public:
     explicit AnalyticStepView(QWidget* parent = nullptr);
     ~AnalyticStepView() override;
@@ -27,6 +28,9 @@ class AnalyticStepView final : public QWidget
     const compute::MeridianProfile* displayedProfile() const;
     void clear();
     QSize sizeHint() const override;
+
+  Q_SIGNALS:
+    void geometryChanged();
 
   protected:
     void showEvent(QShowEvent*) override;

@@ -365,14 +365,14 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
     connect(process->programTools, &ProgramTools::programRequested, this, &Window::openProgramBlock);
     connect(inspection, &InspectionView::programsChanged, this, [this](const QStringList& ids, int index)
     {
-        if (hasProfile(working) || index < 0)
+        if (analyticMachining || hasProfile(working) || index < 0)
             return;
         if (index < ids.size())
             process->setupChoice->setCurrentIndex(index);
     });
     connect(process->setupChoice, &SetupSelector::currentIndexChanged, this, [this](int choice)
     {
-        if (!hasProfile(working))
+        if (!analyticMachining && !hasProfile(working))
             inspection->setSetup(choice);
     });
     pages->addWidget(part);
@@ -492,6 +492,14 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
     messageLayout->addWidget(status, 1);
     messageLayout->addStretch();
     messageLayout->addWidget(sidebar->backButton);
+    analyticBackButton = new QToolButton(messageBar);
+    analyticBackButton->setObjectName("arcMachiningBack");
+    analyticBackButton->setText(tr("←  К модели STEP"));
+    analyticBackButton->setToolTip(tr("К модели STEP (Alt+←)"));
+    analyticBackButton->setShortcut(QKeySequence(Qt::ALT | Qt::Key_Left));
+    analyticBackButton->hide();
+    messageLayout->addWidget(analyticBackButton);
+    connect(analyticBackButton, &QToolButton::clicked, this, &Window::returnToAnalyticModel);
     messageLayout->addWidget(controller);
     messageLayout->addWidget(exportButton);
     connect(status, &QPushButton::clicked, statusToggle, &QToolButton::click);
@@ -702,6 +710,7 @@ Window::~Window()
     QObject::disconnect(qApp, &QApplication::focusChanged, this, nullptr);
     closeCardDimensions();
     cancelStepImport();
+    clearAnalyticMachining();
     // QWidget hides its children after the document and generation state are gone.
     // Releasing focus or a drag grab at that point can still emit edits from a child.
     for (auto* child : findChildren<QObject*>())
@@ -1096,6 +1105,7 @@ void Window::setParameters(const Parameters& p, bool value)
     closeCardDimensions();
     documentation->clear();
     auto next = resolveStock(p);
+    clearAnalyticMachining();
     rejectedStep.clear();
     documentOpen = true;
     updateDocumentActions();
@@ -1239,6 +1249,11 @@ void Window::editTolerance(const QString& key, const QString& designation)
 }
 void Window::setController(const QString& value)
 {
+    if (analyticMachining)
+    {
+        selectAnalyticController(value);
+        return;
+    }
     if (working.s("controller") == value)
         return;
     const auto previous = working;
@@ -1301,9 +1316,9 @@ void Window::updateStatusDetails()
     const bool expanded = statusToggle->isChecked();
     showingErrors = expanded && (statusError || (showingErrors && pending));
     const bool hasMessage = !status->text().isEmpty();
-    status->parentWidget()->setVisible(documentOpen || hasMessage);
+    status->parentWidget()->setVisible(documentOpen || analyticMachining || hasMessage);
     updateStatusLine();
-    statusToggle->setVisible(documentOpen || hasMessage);
+    statusToggle->setVisible(analyticMachining ? (analyticMachiningProject() || hasMessage) : (documentOpen || hasMessage));
     statusToggle->setProperty("errorCount", statusError ? statusEntries.size() : 0);
     statusToggle->setText(pending || (!statusError && hasMessage)
                               ? QString{} : QString::number(statusError ? statusEntries.size() : 0));
@@ -1419,6 +1434,12 @@ void Window::focusFirstProblem()
 
 void Window::focusErrorField(const Error& error)
 {
+    if (analyticMachining)
+    {
+        returnToAnalyticModel();
+        openAnalyticSettings();
+        return;
+    }
     const auto& key = error.field;
     const auto& toolId = error.toolId;
     if (hasProfile(working) && key != "nc" && key != "controller")
@@ -1588,6 +1609,8 @@ void Window::commitFocusedInput()
 }
 bool Window::exportTo(const QString& folder)
 {
+    if (analyticMachining)
+        return exportCurrentAnalyticMachining(folder);
     commitFocusedInput();
     documentation->commitEdit();
     if (!ensureReady())
@@ -1607,6 +1630,19 @@ bool Window::exportTo(const QString& folder)
 }
 bool Window::ensureReady()
 {
+    if (analyticMachining)
+    {
+        if (stepProgress)
+        {
+            setStatusMessage(tr("Дождитесь окончания операции с файлом."), true);
+            return false;
+        }
+        if (analyticMachiningProject())
+            return true;
+        if (!statusError)
+            setStatusMessage(tr("Сначала рассчитайте и проверьте оба установа."), true);
+        return false;
+    }
     if (!documentOpen)
         return false;
     if (!rejectedStep.isEmpty())

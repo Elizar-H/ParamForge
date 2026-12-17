@@ -1,4 +1,5 @@
 #include "qualified_arc_kit.h"
+#include "analytic_machining.h"
 #include "qualified_arc_cards.h"
 #include "step_import.h"
 #include "compute/qualified_arc_clearance.h"
@@ -47,34 +48,7 @@ void writeChecked(const QString& path, const QByteArray& content)
 
 QByteArray offlineArcEvidenceBytes(const q::ArcPlanningInput& input)
 {
-    QByteArray bytes;
-    const auto field = [&](const QByteArray& value) { bytes += QByteArray::number(value.size()) + ":" + value; };
-    const auto literal = [&](const std::string& value) { field(QByteArray::fromStdString(value)); };
-    const auto number = [&](auto value) { field(QByteArray::fromStdString(std::to_string(value))); };
-    const auto box = [&](q::Bounds b) { number(b.minZ); number(b.maxZ); number(b.minR); number(b.maxR); };
-    const auto point = [&](compute::XzTickPoint p) { number(p.z); number(p.r); };
-    const auto optionalPoint = [&](auto p) { number(p.has_value()); if (p) point(*p); };
-    const auto optionalBox = [&](auto b) { number(b.has_value()); if (b) box(*b); };
-    field("PF-QARC-FIXTURE-EVIDENCE-1");
-    field("OFFLINE ENGINEERING FIXTURE; NOMINAL CAD USED AS AIM; NO MACHINE QUALIFICATION");
-    number(static_cast<unsigned>(input.controller));
-    literal(input.sourceSha256); literal(input.qualificationId); literal(input.outerEdgeId);
-    number(input.leadBefore); number(input.leadAfter);
-    number(static_cast<unsigned>(input.stock.preparation)); number(static_cast<unsigned>(input.stock.handling));
-    number(input.stock.normalAllowance); number(input.stock.coatedBefore); number(input.stock.coatedAfter);
-    number(input.stock.rearTail);
-    for (const auto* setup : {&input.front, &input.rear})
-    {
-        number(static_cast<unsigned>(setup->datum));
-        optionalPoint(setup->park); optionalPoint(setup->knownStart); box(setup->travel); optionalBox(setup->clearEnvelope);
-        number(setup->jawFrontZ); number(setup->gripLength); number(setup->minimumGrip);
-        number(setup->gripRadius); number(setup->clearance);
-        const auto& tool = setup->tool;
-        literal(tool.installationId); number(tool.station); number(tool.corrector); number(tool.rpm); number(tool.maxRpm);
-        number(tool.feedQTicks); number(tool.maxFeedQTicks); number(tool.maxFinishDepth); number(tool.noseRadius);
-        number(static_cast<unsigned>(tool.cuttingSector)); optionalPoint(tool.centerToCommanded); optionalBox(tool.holderFromCenter);
-    }
-    return bytes;
+    return detail::arcEvidenceBytes(input, true);
 }
 
 OfflineArcQualification::OfflineArcQualification(q::Plan plan) : prepared(std::move(plan)) {}

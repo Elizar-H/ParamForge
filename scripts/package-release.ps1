@@ -48,7 +48,7 @@ try {
         if ($relativePath -match '^Модели/[^/]+\.step$') {
             [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $examples $entry.Name))
         }
-        if ($relativePath -match '(^|/)(build|app|\.vs|\.git)/|\.(aps|user|suo|pfpart)$|(^|/)CMakeUserPresets\.json$') {
+        if ($relativePath -match '(^|/)(build|app|\.vs|\.git)/|\.(aps|user|suo|pfpart|pfarc)$|(^|/)CMakeUserPresets\.json$') {
             throw ('Local build data was committed to the source archive: ' + $relativePath)
         }
     }

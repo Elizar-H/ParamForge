@@ -693,9 +693,12 @@ bool AnalyticStepView::showRadiusGeometry(const MeridianProfile& profile, double
     d->section->setModel(d->model);
     if (d->revolution)
         d->revolution->setModel(d->model, false);
+    const bool changed = d->shownRadius != radius;
     d->shownRadius = radius;
     d->radius->showValue(radius);
     showRadiusFeedback();
+    if (changed)
+        Q_EMIT geometryChanged();
     return true;
 }
 

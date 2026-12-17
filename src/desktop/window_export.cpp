@@ -157,10 +157,11 @@ QString enteredDirectory(QString address)
 
 void Window::exportDialog()
 {
-    if (!documentOpen)
+    if (!documentOpen && !analyticMachining)
         return;
     const auto explainFailure = [this] { QMessageBox::information(this, "Документы не выпущены", status->text()); };
-    commitFocusedInput();
+    if (!analyticMachining)
+        commitFocusedInput();
     if (!ensureReady())
     {
         explainFailure();
@@ -202,8 +203,9 @@ void Window::showExportResult()
     files->setObjectName("exportedFiles");
     files->setItemDelegate(new ItemDelegate(files));
     QStringList operations;
-    if (project)
-        for (const auto& program : project->programs)
+    const auto* issued = analyticMachining ? analyticMachiningProject() : (project ? &*project : nullptr);
+    if (issued)
+        for (const auto& program : issued->programs)
             operations << program.setupId;
     for (const auto& path : exportedFiles)
     {

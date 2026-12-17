@@ -213,7 +213,7 @@ void writeAnalyticDraftCopy(const QString& path, const AnalyticDraftFile& draft,
     const auto settings = Json{{"schema", schema}, {"sourceSha256", sourceHash(draft.sourceStep).toStdString()},
                                {"filletId", draft.filletId}, {"radiusMm", draft.radiusMm}}.dump();
     Writer writer;
-    constexpr mz_uint flags = MZ_DEFAULT_LEVEL | MZ_ZIP_FLAG_ASCII_FILENAME;
+    constexpr auto flags = mz_uint(MZ_DEFAULT_LEVEL) | mz_uint(MZ_ZIP_FLAG_ASCII_FILENAME);
     require(mz_zip_writer_init_heap(&writer.zip, 0, 0) &&
             mz_zip_writer_add_mem(&writer.zip, settingsName.data(), settings.data(), settings.size(), flags) &&
             mz_zip_writer_add_mem(&writer.zip, sourceName.data(), draft.sourceStep.constData(), size_t(draft.sourceStep.size()), flags),

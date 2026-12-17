@@ -9,8 +9,9 @@
 
 namespace pf::compute::qualified_job
 {
-// Offline engineering qualification only. Arc drafts and geometry previews
-// cannot create this type through any app release/Parameters API.
+// The bounded two-setup arc recipe is separate from the linear NC plan.
+// These are geometric intentions; only an independent replay of both NC texts
+// and clearance on that replay can support release of the complete pair.
 enum class MotionKind { Rapid, Line, CircularCw, CircularCcw };
 enum class Passage { Park, Air, Cut };
 struct Intent
@@ -47,11 +48,17 @@ struct Programs
     std::string revision;
     std::array<std::string, 2> text;
 };
+struct VerifiedFrame
+{
+    int physicalLine = 0, blockNumber = 0; // 1-based position in original text, and explicit N.
+    double signedSweepRadians = 0.; // Nonzero only for decoded circular motions.
+};
 struct Verification
 {
     std::array<std::vector<Intent>, 2> moves;
     std::array<double, 2> cuttingMinutes{};
     std::string diagnostic;
+    std::array<std::vector<VerifiedFrame>, 2> frames; // Same setup/move indices as moves.
     explicit operator bool() const { return diagnostic.empty(); }
 };
 } // namespace pf::compute::qualified_job

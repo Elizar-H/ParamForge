@@ -11,10 +11,14 @@
 #include <QJsonDocument>
 #include <QLockFile>
 #include <QSaveFile>
+#include <QTemporaryDir>
 #include <nlohmann/json.hpp>
 #include <set>
 #include <stdexcept>
 #include <vector>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace pf
 {
@@ -225,6 +229,8 @@ void saveProfileParameters(const Parameters& parameters, const QString& path)
 }
 QStringList exportProject(const Project& project, const QString& folder)
 {
+    if (project.analyticMachining)
+        fail("Для УП со скруглением нужны исходный STEP и параметры обоих установов.");
     const auto canonical = generate(project.parameters);
     // Compatibility JSON intentionally omits working data used by the cards,
     // such as transition allowances and individual strokes.
@@ -238,42 +244,70 @@ QStringList exportProject(const Project& project, const QString& folder)
             fail("УП не прошла статическую проверку.");
         outputs.append({p.fileName, p.text.toUtf8()});
     }
+    return detail::writeVerifiedKit(folder, outputs);
+}
+
+QStringList detail::writeVerifiedKit(const QString& folder, const QVector<QPair<QString, QByteArray>>& artifacts,
+                                     std::stop_token stop)
+{
+    const auto requireActive = [&] {
+        if (stop.stop_requested())
+            fail("Выпуск комплекта отменён.");
+    };
+    requireActive();
+    if (folder.trimmed().isEmpty() || artifacts.isEmpty())
+        fail("Не выбрана папка или комплект пуст.");
+    QSet<QString> names;
+    for (const auto& [name, bytes] : artifacts)
+    {
+        const auto key = name.toCaseFolded();
+        if (name.isEmpty() || name == "." || name == ".." || name.contains('/') || name.contains('\\') ||
+            name.contains(':') || bytes.isEmpty() || names.contains(key))
+            fail("Недопустимое имя или содержимое файла комплекта.");
+        names.insert(key);
+    }
     QDir destination(QFileInfo(folder).absoluteFilePath());
     if (!destination.exists() && !QDir().mkpath(destination.path()))
         fail("Не удалось создать папку комплекта.");
     QLockFile lock(destination.filePath(".paramforge-export.lock"));
     if (!lock.tryLock(0))
         fail("В эту папку уже выполняется выпуск.");
-    const auto parentFolder = destination;
     int index = 1;
     QString name;
     do
     {
         name = "Комплект " + QString::number(index++);
-    } while (parentFolder.exists(name));
-    if (!destination.mkdir(name) || !destination.cd(name))
+    } while (destination.exists(name) || QFileInfo(destination.filePath(name)).isSymLink());
+    QTemporaryDir staging(destination.filePath(".paramforge-kit-XXXXXX"));
+    if (!staging.isValid())
         fail("Не удалось создать папку комплекта.");
+
+    const auto finalPath = destination.filePath(name);
     QStringList created;
-    try
+    for (const auto& [fileName, bytes] : artifacts)
     {
-        for (const auto& output : outputs)
-        {
-            const auto path = destination.filePath(output.first);
-            QFile file(path);
-            if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly))
-                fail(file.errorString());
-            created.append(path);
-            if (file.write(output.second) != output.second.size() || !file.flush())
-                fail(file.errorString());
-        }
+        requireActive();
+        QFile file(QDir(staging.path()).filePath(fileName));
+        if (!file.open(QIODevice::WriteOnly | QIODevice::NewOnly) || file.write(bytes) != bytes.size() || !file.flush())
+            fail(file.errorString());
+        file.close();
+        if (file.error() != QFileDevice::NoError || !file.open(QIODevice::ReadOnly) || file.readAll() != bytes ||
+            file.error() != QFileDevice::NoError)
+            fail("Файл комплекта изменился при записи: " + fileName);
+        created.append(QDir(finalPath).filePath(fileName));
     }
-    catch (...)
-    {
-        for (const auto& path : created)
-            QFile::remove(path);
-        parentFolder.rmdir(destination.dirName());
-        throw;
-    }
+    requireActive();
+#ifdef Q_OS_WIN
+    // Both paths are siblings. No replacement and no copy across volumes.
+    const auto from = QDir::toNativeSeparators(staging.path()).toStdWString();
+    const auto to = QDir::toNativeSeparators(finalPath).toStdWString();
+    const bool renamed = ::MoveFileExW(from.c_str(), to.c_str(), MOVEFILE_WRITE_THROUGH) != 0;
+#else
+    const bool renamed = destination.rename(QFileInfo(staging.path()).fileName(), name);
+#endif
+    if (!renamed)
+        fail("Не удалось сохранить комплект без замены существующей папки.");
+    staging.setAutoRemove(false);
     return created;
 }
 } // namespace pf

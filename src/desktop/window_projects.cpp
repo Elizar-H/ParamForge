@@ -56,15 +56,26 @@ StepRead readStep(const QString& path, std::stop_token stop = {})
     {
         QByteArray source;
         auto parameters = importStep(path, &source, stop);
-        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}, {}, {}};
+        return {PartFile{std::move(parameters), std::move(source)}, {}, {}, {}, {}, {}, {}, {}};
     }
     catch (const StepGeometryError& e)
     {
-        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile, e.analyticSourceStep, {}};
+        std::shared_ptr<const AnalyticMachiningGeometry> machining;
+        if (e.analyticProfile && !e.analyticSourceStep.isEmpty() && !stop.stop_requested())
+            try
+            {
+                machining = std::make_shared<const AnalyticMachiningGeometry>(AnalyticMachiningGeometry::fromFullStep(e));
+            }
+            catch (const std::exception&)
+            {
+                // A CAD diagnostic can still be displayed without an ingress snapshot.
+            }
+        return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile, e.analyticSourceStep,
+                {}, std::move(machining)};
     }
     catch (const std::exception& e)
     {
-        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}, {}};
+        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}, {}, {}};
     }
 }
 StepRead readCadDraft(const QString& path, std::stop_token stop = {})
@@ -76,14 +87,17 @@ StepRead readCadDraft(const QString& path, std::stop_token stop = {})
         auto draft = readVerifiedAnalyticDraft(path, stop);
         if (stop.stop_requested())
             return {};
+        const auto machining = std::make_shared<const AnalyticMachiningGeometry>(
+            AnalyticMachiningGeometry::fromVerifiedDraft(draft));
         auto& source = draft.source;
         return {{}, QString::fromUtf8(source.what()), std::move(source.preview), std::move(source.analyticPreview),
                 std::move(source.analyticProfile), std::move(draft.file.sourceStep),
-                StepRead::DraftEdit{std::move(draft.edited), std::move(draft.file.filletId), draft.file.radiusMm}};
+                StepRead::DraftEdit{std::move(draft.edited), std::move(draft.file.filletId), draft.file.radiusMm},
+                machining};
     }
     catch (const std::exception& e)
     {
-        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}, {}};
+        return {{}, QString::fromUtf8(e.what()), {}, {}, {}, {}, {}, {}};
     }
 }
 
@@ -450,14 +464,22 @@ void Window::updateDocumentActions()
         rejectedAnalyticPath.clear();
     }
     const bool editable = documentOpen && rejectedStep.isEmpty();
-    sidebar->setDocumentState(documentOpen, editable);
+    const bool analytic = bool(analyticMachining);
+    sidebar->setDocumentState(documentOpen && !analytic, editable);
     saveAction->setEnabled(editable && hasUnsavedChanges());
     saveAsAction->setEnabled(editable || canSaveAnalyticDraft());
     stepExportAction->setEnabled(editable || canCopyAnalyticStep());
-    controller->setVisible(documentOpen);
-    controller->setEnabled(editable);
-    exportButton->setVisible(documentOpen);
-    exportButton->setEnabled(editable);
+    const bool analyticReady = analyticMachiningProject() && !stepProgress;
+    controller->setVisible(documentOpen || analytic);
+    controller->setEnabled(editable || analytic);
+    exportButton->setVisible(documentOpen || analytic);
+    exportButton->setEnabled(editable || analyticReady);
+    if (analyticSetupButton)
+        analyticSetupButton->setVisible(analytic);
+    if (analyticInspectionButton)
+        analyticInspectionButton->setVisible(analyticReady);
+    if (analyticBackButton)
+        analyticBackButton->setVisible(analyticReady && pages->currentWidget() == inspection);
 }
 void Window::setPartFile(const QString& path)
 {
@@ -470,6 +492,7 @@ void Window::setPartFile(const QString& path)
 void Window::showStartPage(const QString& message)
 {
     closeCardDimensions();
+    clearAnalyticMachining();
     documentOpen = false;
     undoHistory.clear();
     redoHistory.clear();
@@ -741,6 +764,8 @@ void Window::showFileProgress(const QString& name, const QString& title, const Q
     if (auto* message = stepProgress->findChild<QLabel*>())
         message->setTextFormat(Qt::PlainText);
     connect(stepProgress, &QProgressDialog::canceled, this, &Window::cancelStepImport);
+    if (analyticMachining)
+        updateDocumentActions();
 }
 
 void Window::startAnalyticCopy(const QString& title, const QString& path, const QString& success, bool remember,
@@ -787,6 +812,8 @@ void Window::cancelStepImport()
         stepProgress->hide();
         stepProgress->deleteLater();
         stepProgress = nullptr;
+        if (analyticMachining)
+            updateDocumentActions();
     }
 }
 void Window::startStepImport(const InitialPart& input, const QString& replacedRecent)
@@ -852,6 +879,7 @@ void Window::finishStepImport(const QString& path, StepRead result, const QStrin
 void Window::rejectStep(const QString& file, const StepRead& result)
 {
     closeCardDimensions();
+    clearAnalyticMachining();
     rejectedStep = result.error.trimmed().isEmpty() ? tr("Не удалось открыть модель STEP.") : result.error;
     ++revision;
     generationTimer.stop();
@@ -878,6 +906,7 @@ void Window::rejectStep(const QString& file, const StepRead& result)
         layout->addWidget(rejectedPictures);
         rejectedProfile = new AnalyticStepView(rejectedPage);
         layout->addWidget(rejectedProfile, 1, Qt::AlignHCenter);
+        connect(rejectedProfile, &AnalyticStepView::geometryChanged, this, &Window::analyticGeometryChanged);
         rejectedDiagnosticToggle = new QToolButton(rejectedPage);
         rejectedDiagnosticToggle->setObjectName("rejectedStepDiagnosticToggle");
         rejectedDiagnosticToggle->setCheckable(true);
@@ -893,6 +922,18 @@ void Window::rejectStep(const QString& file, const StepRead& result)
         rejectedMessage->setWordWrap(true);
         rejectedMessage->setAlignment(Qt::AlignCenter);
         layout->addWidget(rejectedMessage);
+        auto* machining = new QHBoxLayout;
+        machining->addStretch();
+        analyticSetupButton = new QPushButton(tr("Настроить обработку…"), rejectedPage);
+        analyticSetupButton->setObjectName("arcMachiningSetup");
+        analyticInspectionButton = new QPushButton(tr("Код и траектория"), rejectedPage);
+        analyticInspectionButton->setObjectName("arcMachiningInspection");
+        machining->addWidget(analyticSetupButton);
+        machining->addWidget(analyticInspectionButton);
+        machining->addStretch();
+        layout->addLayout(machining);
+        connect(analyticSetupButton, &QPushButton::clicked, this, &Window::openAnalyticSettings);
+        connect(analyticInspectionButton, &QPushButton::clicked, this, &Window::showAnalyticInspection);
         auto* back = new QPushButton("Назад", rejectedPage);
         layout->addWidget(back, 0, Qt::AlignCenter);
         layout->addStretch();
@@ -910,16 +951,20 @@ void Window::rejectStep(const QString& file, const StepRead& result)
     const bool full = result.analyticProfile && rejectedProfile->setProfile(*result.analyticProfile);
     rejectedAnalyticSource = full ? result.analyticSourceStep : QByteArray{};
     rejectedAnalyticPath = full ? QFileInfo(file).absoluteFilePath() : QString{};
+    beginAnalyticMachining(full ? result.machiningGeometry : nullptr);
     const bool diagnostics = hasDetail || !result.preview.isEmpty();
     rejectedProfile->setVisible(full);
     rejectedPictures->setVisible(!full && diagnostics);
     rejectedDiagnosticToggle->setChecked(false);
     rejectedDiagnosticToggle->setText(tr("Диагностика исходной модели"));
     rejectedDiagnosticToggle->setVisible(full && diagnostics);
-    rejectedMessage->setText(QFileInfo(file).fileName() + "\n" + rejectedStep);
+    rejectedMessage->setText(analyticMachining ? QFileInfo(file).fileName() : QFileInfo(file).fileName() + "\n" + rejectedStep);
     pages->setCurrentWidget(rejectedPage);
     updateDocumentActions();
-    setStatusMessage(rejectedStep, true);
+    if (analyticMachining)
+        setStatusMessage({});
+    else
+        setStatusMessage(rejectedStep, true);
 }
 
 void Window::dismissStepError()
@@ -931,6 +976,7 @@ void Window::dismissStepError()
         showStartPage();
         return;
     }
+    clearAnalyticMachining();
     rejectedStep.clear();
     rejectedAnalyticSource.clear();
     rejectedAnalyticPath.clear();

@@ -336,8 +336,8 @@ std::string_view arcFailure(aq::Error error)
     }
 }
 
-std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::string_view revision,
-                       std::string_view program, std::vector<Intent>& decoded, double& cutting,
+std::string checkSetup(std::size_t which, bool axioma, bool project, const Setup& setup, std::string_view revision,
+                       std::string_view program, std::vector<Intent>& decoded, std::vector<VerifiedFrame>& frames, double& cutting,
                        std::string_view& rawBody)
 {
     constexpr std::array ids{std::string_view{"010"}, std::string_view{"020"}};
@@ -345,6 +345,7 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
     if (setup.id != id || !transitionSpelling(id, setup.transition) || !boxValid(setup.travel) ||
         !metricPoint(setup.park) || !inside(setup.travel, setup.park) || setup.tool <= 0 ||
         setup.corrector <= 0 || setup.rpm <= 0 || setup.rpm > setup.maxRpm ||
+        (project && (setup.tool > 99 || setup.corrector > (axioma ? 4 : 99))) ||
         setup.moves.size() < 3 || setup.moves.size() > maximumMoves)
         return "qualified-arc-verify setup " + std::string(id) + ": invalid-independent-setup";
 
@@ -355,9 +356,11 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
         r.error(split.badPhysical, {}, "invalid-ASCII-or-CRLF");
         return r.failure;
     }
-    if (axioma && !r.text("% PF_QARC_" + std::string(revision) + "_" + std::string(id), "wrong-program-name"))
+    if (axioma && !r.text((project ? "% PF_" : "% PF_QARC_") + std::string(revision) + "_" + std::string(id),
+                         "wrong-program-name"))
         return r.failure;
-    if (!r.text(note("PF QARC V1 - NC REV " + std::string(revision) + " - SETUP " + std::string(id), axioma),
+    if (!r.text(note((project ? "PF ARC V1 - NC REV " : "PF QARC V1 - NC REV ") + std::string(revision) +
+                     " - SETUP " + std::string(id), axioma),
                 "wrong-setup-revision"))
         return r.failure;
     if (r.index >= split.lines.size())
@@ -366,7 +369,8 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
         return r.failure;
     }
     rawBody = program.substr(static_cast<std::size_t>(split.lines[r.index].data() - program.data()));
-    if (!r.text(note("OFFLINE QUALIFICATION ONLY - NOT VERIFIED ON A MACHINE", axioma), "missing-offline-label") ||
+    if (!r.text(note(project ? "NOT VERIFIED ON A MACHINE" : "OFFLINE QUALIFICATION ONLY - NOT VERIFIED ON A MACHINE",
+                     axioma), project ? "missing-project-status" : "missing-offline-label") ||
         !r.text(note("TR " + setup.transition, axioma), "wrong-transition") ||
         !r.command(axioma ? "G21 G18 G90 G97 G40 G49 G80 G54" : "G710 G18 G90 G97 G40 G54",
                    "wrong-preparation-unit-plane-datum") ||
@@ -417,7 +421,9 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
                                  e, {true,true,true,true,true,true,true,true,true},
                                  {b.minZ,b.maxZ,b.minR,b.maxR}, setup.maxRpm};
     decoded.reserve(setup.moves.size());
+    frames.reserve(setup.moves.size());
     decoded.push_back(anchor);
+    frames.push_back({static_cast<int>(first->physical), first->logical});
     auto previous = init->point;
     auto lastKnownLinear = *first;
     bool previousWasArc = false;
@@ -446,6 +452,7 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
 
         Intent actual{};
         double minutes = 0.;
+        double signedSweep = 0.;
         if (circular(wanted.kind))
         {
             if (which != 0 || ++arcCount != 1 || previousWasArc || wanted.passage != Passage::Cut ||
@@ -479,6 +486,7 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
                 return r.failure;
             }
             minutes = a.cutMinutes;
+            signedSweep = a.signedSweepRadians;
             previousWasArc = true;
         }
         else
@@ -528,6 +536,7 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
         }
         previous = actual.to;
         decoded.push_back(actual);
+        frames.push_back({static_cast<int>(raw->physical), raw->logical, signedSweep});
     }
 
     if (previous != setup.park || cuts == 0 || arcCount != (which == 0 ? 1u : 0u))
@@ -545,26 +554,37 @@ std::string checkSetup(std::size_t which, bool axioma, const Setup& setup, std::
     }
     return {};
 }
-} // namespace
-
-Verification verify(const Plan& plan, const Programs& programs)
+Verification verifyPair(const Plan& plan, const Programs& programs, bool project)
 {
     const bool axioma = plan.controller == XzArcContract::Axioma67014RelativeIK;
     if ((!axioma && plan.controller != XzArcContract::Siemens840Dsl491RelativeIK) ||
-        !hasQualificationIdentity(plan) || !revisionSpelling(programs.revision))
-        return {{}, {}, "qualified-arc-verify: invalid-controller-or-qualification-identity"};
+        (project ? !hasProjectIdentity(plan) : !hasQualificationIdentity(plan)) || !revisionSpelling(programs.revision))
+        return {{}, {}, project ? "qualified-arc-verify: invalid-controller-or-project-identity" :
+                                  "qualified-arc-verify: invalid-controller-or-qualification-identity", {}};
 
     Verification verified;
     std::array<std::string_view, 2> rawBodies;
     for (std::size_t i = 0; i < plan.setups.size(); ++i)
     {
-        const auto error = checkSetup(i, axioma, plan.setups[i], programs.revision, programs.text[i],
-                                      verified.moves[i], verified.cuttingMinutes[i], rawBodies[i]);
+        const auto error = checkSetup(i, axioma, project, plan.setups[i], programs.revision, programs.text[i],
+                                      verified.moves[i], verified.frames[i], verified.cuttingMinutes[i], rawBodies[i]);
         if (!error.empty())
-            return {{}, {}, error};
+            return {{}, {}, error, {}};
     }
-    if (revisionFor(plan, rawBodies) != programs.revision)
-        return {{}, {}, "qualified-arc-verify: revision-does-not-bind-both-bodies-and-plan"};
+    const auto revision = project ? projectRevisionFor(plan, rawBodies) : revisionFor(plan, rawBodies);
+    if (revision != programs.revision)
+        return {{}, {}, "qualified-arc-verify: revision-does-not-bind-both-bodies-and-plan", {}};
     return verified;
+}
+} // namespace
+
+Verification verify(const Plan& plan, const Programs& programs)
+{
+    return verifyPair(plan, programs, false);
+}
+
+Verification verifyProject(const Plan& plan, const Programs& programs)
+{
+    return verifyPair(plan, programs, true);
 }
 } // namespace pf::compute::qualified_job
