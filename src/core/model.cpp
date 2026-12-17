@@ -1,5 +1,6 @@
 #include "model.h"
 #include "compute/numerics.h"
+#include "compute/wire_number.h"
 #include "tolerances.h"
 #include <QFile>
 #include <QJsonDocument>
@@ -49,6 +50,10 @@ const QJsonObject& schema()
 }
 QString number(double value, int decimals)
 {
+    if (decimals >= 0 && decimals <= compute::MaxWireDecimals)
+        return QString::fromStdString(compute::number(value, decimals));
+
+    // Preserve the Qt adapter's uncommon explicit precisions, including shortest.
     if (value == 0)
         return "0";
     auto result = QString::number(value, 'f', decimals);

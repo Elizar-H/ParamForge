@@ -1,6 +1,9 @@
 #include "turning_profile.h"
 #include "card_additions.h"
 #include "tolerances.h"
+#include "compute/axial_metric.h"
+#include "compute/profile_setup.h"
+#include <QHash>
 #include <QSet>
 #include <algorithm>
 #include <iterator>
@@ -123,10 +126,11 @@ TurningProfile profileOf(const Parameters& p)
 }
 double TurningProfile::total(bool calculated) const
 {
-    double sum = 0;
-    for (const auto& l : outer)
-        sum += calculated ? l.length.aim() : l.length.nominal;
-    return roundTo(sum);
+    return compute::detail::sumAxialLengths(static_cast<std::size_t>(outer.size()), [&](std::size_t i)
+    {
+        const auto& length = outer.at(static_cast<qsizetype>(i)).length;
+        return calculated ? length.aim() : length.nominal;
+    });
 }
 const Land* TurningProfile::land(const QString& id) const
 {
@@ -183,14 +187,10 @@ QString TurningProfile::label(const QString& surface) const
 }
 qsizetype TurningProfile::derivedBoreIndex() const
 {
-    if (inner.isEmpty())
-        return -1;
-    if (!derivedBoreId.isEmpty())
-        for (qsizetype i = 0; i < inner.size(); ++i)
-            if (inner[i].id == derivedBoreId)
-                return i;
-    // Older projects specify depths from the physical right face of the drawing.
-    return firstEndLeft ? 0 : inner.size() - 1;
+    const auto index = compute::detail::findDerivedBoreIndex(
+        static_cast<std::size_t>(inner.size()), firstEndLeft, !derivedBoreId.isEmpty(),
+        [&](std::size_t i) { return inner.at(static_cast<qsizetype>(i)).id == derivedBoreId; });
+    return index ? static_cast<qsizetype>(*index) : -1;
 }
 bool TurningProfile::derivedBoreLength(const QString& id) const
 {
@@ -199,26 +199,28 @@ bool TurningProfile::derivedBoreLength(const QString& id) const
 }
 std::pair<double, double> TurningProfile::span(const QString& id) const
 {
-    for (const auto* chain : {&outer, &inner})
+    using compute::detail::ProfileChain;
+    const auto landAt = [&](ProfileChain chain, std::size_t i) -> const Land&
     {
-        double start = 0;
-        for (const auto& l : *chain)
+        return (chain == ProfileChain::outer ? outer : inner).at(static_cast<qsizetype>(i));
+    };
+    // Resolve once and only after the first inner land's own aim was checked.
+    const QString* closingId = nullptr;
+    return compute::detail::findAxialSpan(
+        static_cast<std::size_t>(outer.size()), static_cast<std::size_t>(inner.size()),
+        [&](ProfileChain chain, std::size_t i) { return landAt(chain, i).length.aim(); },
+        [&](ProfileChain chain, std::size_t i) { return landAt(chain, i).id == id; },
+        [&](std::size_t i)
         {
-            double length = l.length.aim();
-            if (chain == &inner && derivedBoreLength(l.id))
-            {
-                length = total(true);
-                for (const auto& other : inner)
-                    if (other.id != l.id)
-                        length -= other.length.aim();
-            }
-            const auto end = roundTo(start + length);
-            if (l.id == id)
-                return {start, end};
-            start = end;
-        }
-    }
-    return {};
+            // A nonempty inner chain always has an explicit or inferred closing land.
+            if (!closingId)
+                closingId = &inner.at(derivedBoreIndex()).id;
+            return *closingId == inner.at(static_cast<qsizetype>(i)).id;
+        },
+        [&](std::size_t a, std::size_t b)
+        {
+            return inner.at(static_cast<qsizetype>(a)).id == inner.at(static_cast<qsizetype>(b)).id;
+        });
 }
 TurningProfile::BorePassEnd TurningProfile::borePassEnd(const QString& surface, bool flipped, double noseRadius,
                                                         double trimAllowance) const
@@ -898,7 +900,8 @@ std::optional<Calculations> oppositeGrip(const TurningProfile& pr, const Paramet
     }
 }
 
-static constexpr double SecondGripFaceClearance = 5;
+static_assert(ProfileGripLength == compute::ProfileGripLength);
+using compute::SecondGripFaceClearance;
 
 QString profileGripProblem(const TurningProfile& pr, const Calculations& c, const std::optional<Calculations>& opposite,
                            const QString& second)
@@ -932,82 +935,84 @@ QString profileGripProblem(const TurningProfile& pr, const Calculations& c, cons
 }
 Calculations profileCalculations(const Parameters& p, const TurningProfile& pr)
 {
-    Calculations c;
-    c.targetLength = pr.total(true);
-    if (pr.outer.isEmpty())
-        return c;
-    c.targetBodyDiameter = pr.outer.last().diameter.aim();
-    c.targetFlangeDiameter = pr.outer.front().diameter.aim();
-    c.targetBoreDiameter = pr.inner.isEmpty() ? 0 : pr.inner.last().diameter.aim();
-    c.cutLength = roundTo(c.targetLength + p.n("trimAllowance"));
-    c.cutoffWidth = p.n("cutoffWidth");
-    c.partingFrontZ = -c.cutLength;
-    c.partingBackZ = roundTo(c.partingFrontZ - c.cutoffWidth);
-    const auto front = p.n("frontFacingAllowance");
-    c.boreEntryDiameter = p.n("stockBore");
-    auto overhang = front - c.partingBackZ + p.n("chuckClearance");
+    const auto targetLength = pr.total(true);
+    const auto size = [](const ProfileSize& spec) { return compute::SizeSpec{spec.nominal, spec.lower, spec.upper}; };
+    const auto chamfer = [](const Chamfer& edge) { return compute::ChamferSpec{edge.axial, edge.radial}; };
+
+    // Keep the first matching interior surface as in TurningProfile::externalGroove,
+    // without calculating the diameters of bands that the first-fit algorithm never reaches.
+    QHash<QString, std::size_t> grooveCenters;
+    for (qsizetype i = 1; i + 1 < pr.outer.size(); ++i)
+        if (!grooveCenters.contains(pr.outer[i].id))
+            grooveCenters.insert(pr.outer[i].id, static_cast<std::size_t>(i));
+    QSet<QString> firstSetupSurfaces;
+    for (const auto& cut : pr.cuts)
+        if (cut.setup == "010")
+            firstSetupSurfaces.insert(cut.surface);
+
+    std::vector<compute::ProfileGripLand> outer;
+    outer.reserve(static_cast<std::size_t>(pr.outer.size()));
+    for (const auto& land : pr.outer)
+    {
+        const auto [begin, end] = pr.span(land.id);
+        const auto center = grooveCenters.constFind(land.id);
+        outer.push_back({begin, end, size(land.diameter), chamfer(land.frontChamfer), chamfer(land.backChamfer),
+                         firstSetupSurfaces.contains(land.id), center == grooveCenters.cend()
+                             ? std::nullopt : std::optional<std::size_t>(*center)});
+    }
+
+    std::optional<compute::ProfileDrillPoint> drill;
     if (pr.needsDrilling(p))
     {
-        const auto* t = pr.tool(pr.drilling.tool);
-        if (t && t->drill && t->drill->angle >= .01 && t->drill->angle <= 179.99 &&
-            t->drill->diameter >= .001 && t->drill->diameter <= 10000)
-        {
-            // The full diameter must reach the parting plane. Round the tip extension outwards.
-            const auto tip = t->drill->diameter / (2 * std::tan(t->drill->angle * std::numbers::pi / 360.));
-            c.drillDepth = roundTo(c.cutLength + std::ceil(tip * 1000. - 1.e-8) / 1000.);
-            c.boreEntryDiameter = t->drill->diameter;
-            overhang = std::max(overhang, front + c.drillDepth + p.n("clearanceZ"));
-        }
+        if (const auto* tool = pr.tool(pr.drilling.tool); tool && tool->drill)
+            drill = compute::ProfileDrillPoint{tool->drill->diameter, tool->drill->angle};
     }
-    c.stockOverhang = p.b("autoBlankOverhang") ? roundTo(overhang) : p.n("blankOverhang");
-    c.rawStockLength = p.b("autoBlankLength") ? roundTo(c.stockOverhang + p.n("gripLength")) : p.n("blankLength");
-    c.stockLength = roundTo(c.rawStockLength - front);
-    c.gripLength = roundTo(c.rawStockLength - c.stockOverhang);
-    c.jawsFrontZ = roundTo(front - c.stockOverhang);
-    c.chuckClearance = roundTo(c.partingBackZ - c.jawsFrontZ);
-    c.clearOut = roundTo(p.n("stockDiameter") + 2 * p.n("clearanceX"));
-    c.clearIn = roundTo(c.boreEntryDiameter - 2 * p.n("clearanceX"));
-    const ProfileSize* previous = nullptr;
-    double seatBegin = 0;
-    qsizetype firstLand = 0;
-    for (qsizetype i = 0; i < pr.outer.size(); ++i)
-    {
-        const auto& l = pr.outer[i];
-        const auto [begin, end] = pr.span(l.id);
-        const bool turned = std::any_of(pr.cuts.begin(), pr.cuts.end(), [&](const SurfaceCut& cut)
-                                        { return cut.surface == l.id && cut.setup == "010"; });
-        if (!turned || pr.externalGroove(l.id))
-        {
-            previous = nullptr;
-            continue;
-        }
-        // Adjacent measured lengths can describe one cylinder. Independent diameter tolerances
-        // could leave a shoulder, so join only when both specifications fix the same diameter.
-        const auto& diameter = l.diameter;
-        if (!previous || l.frontChamfer.present() || previous->lower != previous->upper || diameter.lower != diameter.upper ||
-            std::abs((previous->nominal + previous->lower) - (diameter.nominal + diameter.lower)) > 1e-8)
-        {
-            seatBegin = roundTo(begin + l.frontChamfer.axial);
-            firstLand = i;
-        }
-        previous = l.backChamfer.present() ? nullptr : &diameter;
-        const double seatEnd = std::min(end - l.backChamfer.axial, c.targetLength - SecondGripFaceClearance);
-        const double usable = std::max(0., roundTo(seatEnd - seatBegin));
-        if (c.firstGripLand < 0 || usable > c.availableSecondGrip || firstLand == c.firstGripLand)
-        {
-            c.availableSecondGrip = usable;
-            c.firstGripLand = firstLand;
-            c.lastGripLand = i;
-        }
-        if (usable >= ProfileGripLength)
-        {
-            c.secondClampStart = seatBegin;
-            c.secondClampEnd = seatBegin + ProfileGripLength;
-            c.softJawPocketDiameter = l.diameter.aim();
-            c.softJawPocketDepth = c.secondClampEnd;
-            break;
-        }
-    }
-    return c;
+
+    const auto c = compute::calculateProfileSetup({
+        .targetLength = targetLength,
+        .outer = outer,
+        .lastBoreDiameter = pr.inner.isEmpty() ? std::nullopt : std::optional(size(pr.inner.last().diameter)),
+        .drill = drill,
+        .trimAllowance = p.n("trimAllowance"),
+        .cutoffWidth = p.n("cutoffWidth"),
+        .frontFacingAllowance = p.n("frontFacingAllowance"),
+        .stockDiameter = p.n("stockDiameter"),
+        .stockBore = p.n("stockBore"),
+        .clearanceX = p.n("clearanceX"),
+        .clearanceZ = p.n("clearanceZ"),
+        .chuckClearance = p.n("chuckClearance"),
+        .inputGripLength = p.n("gripLength"),
+        .blankOverhang = p.n("blankOverhang"),
+        .blankLength = p.n("blankLength"),
+        .autoBlankOverhang = p.b("autoBlankOverhang"),
+        .autoBlankLength = p.b("autoBlankLength"),
+    });
+    return {
+        .stockLength = c.stockLength,
+        .cutLength = c.cutLength,
+        .clearOut = c.clearOut,
+        .clearIn = c.clearIn,
+        .boreEntryDiameter = c.boreEntryDiameter,
+        .drillDepth = c.drillDepth,
+        .targetBoreDiameter = c.targetBoreDiameter,
+        .targetFlangeDiameter = c.targetFlangeDiameter,
+        .targetLength = c.targetLength,
+        .cutoffWidth = c.cutoffWidth,
+        .partingFrontZ = c.partingFrontZ,
+        .partingBackZ = c.partingBackZ,
+        .jawsFrontZ = c.jawsFrontZ,
+        .rawStockLength = c.rawStockLength,
+        .stockOverhang = c.stockOverhang,
+        .gripLength = c.gripLength,
+        .chuckClearance = c.chuckClearance,
+        .secondClampStart = c.secondClampStart,
+        .secondClampEnd = c.secondClampEnd,
+        .availableSecondGrip = c.availableSecondGrip,
+        .firstGripLand = static_cast<qsizetype>(c.firstGripLand),
+        .lastGripLand = static_cast<qsizetype>(c.lastGripLand),
+        .softJawPocketDiameter = c.softJawPocketDiameter,
+        .softJawPocketDepth = c.softJawPocketDepth,
+        .targetBodyDiameter = c.targetBodyDiameter,
+    };
 }
 } // namespace pf

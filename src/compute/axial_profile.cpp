@@ -1,25 +1,14 @@
 #include "axial_profile.h"
+#include "axial_metric.h"
 #include "numerics.h"
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
-#include <optional>
 
 namespace pf::compute
 {
 namespace
 {
-std::optional<std::size_t> derivedBoreIndex(const ProfileGeometry& profile)
-{
-    if (profile.inner.empty())
-        return std::nullopt;
-    if (!profile.derivedBoreId.empty())
-        for (std::size_t i = 0; i < profile.inner.size(); ++i)
-            if (profile.inner[i].id == profile.derivedBoreId)
-                return i;
-    // Older projects specify depths from the physical right face of the drawing.
-    return profile.firstEndLeft ? 0 : profile.inner.size() - 1;
-}
 bool sameRadius(double a, double b)
 {
     // Preserve Qt's double relative comparison, including its behavior at zero.
@@ -33,34 +22,28 @@ double SizeSpec::aim() const
 }
 double axialTotal(const ProfileGeometry& profile, bool calculated)
 {
-    double sum = 0;
-    for (const auto& l : profile.outer)
-        sum += calculated ? l.length.aim() : l.length.nominal;
-    return roundTo(sum);
+    return detail::sumAxialLengths(profile.outer.size(), [&](std::size_t i)
+    {
+        const auto& length = profile.outer[i].length;
+        return calculated ? length.aim() : length.nominal;
+    });
 }
 std::pair<double, double> axialSpan(const ProfileGeometry& profile, std::string_view surface)
 {
-    const auto derived = derivedBoreIndex(profile);
-    for (const auto* chain : {&profile.outer, &profile.inner})
+    using detail::ProfileChain;
+    const auto derived = detail::findDerivedBoreIndex(
+        profile.inner.size(), profile.firstEndLeft, !profile.derivedBoreId.empty(),
+        [&](std::size_t i) { return profile.inner[i].id == profile.derivedBoreId; });
+    const auto landAt = [&](ProfileChain chain, std::size_t i) -> const AxialLand&
     {
-        double start = 0;
-        for (const auto& l : *chain)
-        {
-            double length = l.length.aim();
-            if (chain == &profile.inner && derived && profile.inner[*derived].id == l.id)
-            {
-                length = axialTotal(profile, true);
-                for (const auto& other : profile.inner)
-                    if (other.id != l.id)
-                        length -= other.length.aim();
-            }
-            const auto end = roundTo(start + length);
-            if (l.id == surface)
-                return {start, end};
-            start = end;
-        }
-    }
-    return {};
+        return (chain == ProfileChain::outer ? profile.outer : profile.inner)[i];
+    };
+    return detail::findAxialSpan(
+        profile.outer.size(), profile.inner.size(),
+        [&](ProfileChain chain, std::size_t i) { return landAt(chain, i).length.aim(); },
+        [&](ProfileChain chain, std::size_t i) { return landAt(chain, i).id == surface; },
+        [&](std::size_t i) { return derived && profile.inner[*derived].id == profile.inner[i].id; },
+        [&](std::size_t a, std::size_t b) { return profile.inner[a].id == profile.inner[b].id; });
 }
 bool isSelectableSurface(bool face, double z0, double z1)
 {
