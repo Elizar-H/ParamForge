@@ -1,131 +1,69 @@
 #include "planning.h"
 #include "card_additions.h"
+#include "compute/profile_geometry_validation.h"
 #include "geometry.h"
 #include "turning_profile.h"
 #include <QSet>
 #include <cmath>
-#include <limits>
+#include <stdexcept>
 
 namespace pf
 {
 namespace
 {
-struct AxialBounds
-{
-    QVector<double> minimum{0.}, maximum{0.};
-    explicit AxialBounds(const QVector<Land>& chain)
-    {
-        for (const auto& land : chain)
-        {
-            minimum.append(minimum.last() + land.length.nominal + land.length.lower);
-            maximum.append(maximum.last() + land.length.nominal + land.length.upper);
-        }
-    }
-    double farMin(qsizetype i) const { return minimum.last() - minimum[i]; }
-    double farMax(qsizetype i) const { return maximum.last() - maximum[i]; }
-};
-// A face chamfer removes the most material at the nearest possible point of the
-// opposite land. Both legs are lengths; the radial leg is not a diameter.
-double chamferLoss(const Chamfer& c, double distance)
-{
-    if (!c.present() || distance >= c.axial)
-        return 0.;
-    return c.radial * (1. - std::max(0., distance) / c.axial);
-}
 QString edgeLocation(const TurningProfile& profile, const QString& surface, bool front)
 {
     return profile.label(surface) + (front ? QStringLiteral(", правая кромка") : QStringLiteral(", левая кромка"));
 }
+
+Error geometryError(const TurningProfile& profile, const compute::GeometryIssue& issue)
+{
+    using Reason = compute::GeometryIssueReason;
+    using Side = compute::GeometryEdge;
+    const auto surface = QString::fromStdString(issue.surfaceId);
+    const auto edge = [&] { return edgeLocation(profile, surface, issue.edge == Side::Front); };
+    switch (issue.reason)
+    {
+    case Reason::InvalidChamferLegs:
+        return {surface, edge() + ". В файле детали некорректны катеты фаски."};
+    case Reason::ChamferConsumesLand:
+    {
+        const auto where = issue.edge == Side::Both ? profile.label(surface) + ", фаски на обеих кромках" : edge();
+        return {surface, where + ". Осевые катеты занимают всю длину участка (" +
+                         localized(issue.length) + " мм). Уменьшите катет фаски или увеличьте длину участка."};
+    }
+    case Reason::ChamferLeavesNoFlat:
+        return {surface, edge() + ". Фаска должна снимать выпуклую кромку и оставлять площадку на торце или уступе."};
+    case Reason::ChamferIntersectsWall:
+    {
+        const auto where = issue.edge == Side::None ? profile.label(surface) : edge();
+        return {surface, where + ". После снятия фаски не остаётся стенки между отверстием и наружным контуром."};
+    }
+    case Reason::ClosingBoreConsumesLength:
+        return {surface, QString("Минимальная длина детали минус максимальная суммарная глубина расточки: "
+                                 "%1 − %2 = %3 мм. Остаточная длина ступени должна быть положительной.")
+                             .arg(localized(issue.minimumLength), localized(issue.maximumDepth), localized(issue.length))};
+    case Reason::TolerancedChamferConsumesLand:
+        return {surface, profile.label(surface) + ": при заданных допусках осевые катеты фасок занимают всю длину участка (" +
+                         localized(issue.length) + " мм)."};
+    case Reason::TolerancedChamferAtAxis:
+        return {surface, profile.label(surface) + ": при заданных допусках фаска достигает оси детали."};
+    case Reason::TolerancedBoreIntersectsOutside:
+        return {surface, QStringLiteral("Отверстие пересекает наружную поверхность в пределах заданных допусков.")};
+    case Reason::TolerancedShoulderWithoutWall:
+        return {surface, QStringLiteral("На общем уступе не остаётся стенки между отверстием и наружным контуром в пределах заданных допусков.")};
+    case Reason::TolerancedChamferIntersectsWall:
+        return {surface, edge() + ": с учётом допусков после снятия фаски не остаётся стенки между отверстием и наружным контуром."};
+    }
+    throw std::logic_error("Unknown profile geometry issue");
 }
+} // namespace
+
 QVector<Error> profileChamferProblems(const TurningProfile& pr, bool calculated)
 {
     QVector<Error> errors;
-    constexpr double eps = 1.e-8;
-    bool any = false;
-    const auto value = [=](const ProfileSize& size) { return calculated ? size.aim() : size.nominal; };
-    for (const auto* chain : {&pr.outer, &pr.inner})
-        for (qsizetype i = 0; i < chain->size(); ++i)
-        {
-            const auto& land = chain->at(i);
-            const auto valid = [](const Chamfer& c) {
-                return (c.axial == 0 && c.radial == 0) ||
-                       (std::isfinite(c.axial) && std::isfinite(c.radial) && c.present());
-            };
-            if (!valid(land.frontChamfer) || !valid(land.backChamfer))
-            {
-                errors.append({land.id, edgeLocation(pr, land.id, !valid(land.frontChamfer)) +
-                    ". В файле детали некорректны катеты фаски."});
-                continue;
-            }
-            if (!land.frontChamfer.present() && !land.backChamfer.present())
-                continue;
-            any = true;
-            const auto length = calculated ? pr.span(land.id).second - pr.span(land.id).first : land.length.nominal;
-            if (land.frontChamfer.axial + land.backChamfer.axial >= length - eps)
-            {
-                const auto where = land.frontChamfer.present() && land.backChamfer.present()
-                    ? pr.label(land.id) + ", фаски на обеих кромках"
-                    : edgeLocation(pr, land.id, land.frontChamfer.present());
-                errors.append({land.id, where + ". Осевые катеты занимают всю длину участка (" +
-                                      localized(length) + " мм). Уменьшите катет фаски или увеличьте длину участка."});
-                continue;
-            }
-            const bool inside = chain == &pr.inner;
-            for (const bool front : {true, false})
-            {
-                const auto& chamfer = front ? land.frontChamfer : land.backChamfer;
-                if (!chamfer.present())
-                    continue;
-                const auto neighbor = front ? i - 1 : i + 1;
-                const auto radius = value(land.diameter) / 2;
-                double available = inside ? std::numeric_limits<double>::infinity() : radius;
-                if (neighbor >= 0 && neighbor < chain->size())
-                {
-                    const double adjacent = value(chain->at(neighbor).diameter) / 2;
-                    available = inside ? adjacent - radius : radius - adjacent;
-                }
-                if (chamfer.radial >= available - eps)
-                    errors.append({land.id, edgeLocation(pr, land.id, front) + ". Фаска должна снимать выпуклую кромку и оставлять "
-                                                                "площадку на торце или уступе."});
-            }
-        }
-    if (!any || !errors.isEmpty() || pr.inner.isEmpty())
-        return errors;
-    // On the common axial interval the wall thickness is linear. Checking both
-    // endpoints also covers a chamfer which extends past an opposite shoulder.
-    const auto drawing = profileOutline(pr, calculated);
-    QVector<std::pair<QString, QLineF>> outer, inner;
-    QSet<QString> bores;
-    for (const auto& bore : pr.inner)
-        bores.insert(bore.id);
-    for (qsizetype i = 0; i < drawing.points.size(); ++i)
-    {
-        const QLineF line(drawing.points[i], drawing.points[(i + 1) % drawing.points.size()]);
-        if (std::abs(line.dx()) <= eps)
-            continue;
-        const auto& edge = drawing.surfaces[i];
-        (bores.contains(edge.section('/', 0, 0)) ? inner : outer).append({edge, line});
-    }
-    const auto radiusAt = [](const QLineF& line, double z) {
-        return line.y1() + (z - line.x1()) * line.dy() / line.dx();
-    };
-    for (const auto& [id, bore] : inner)
-        for (const auto& [outerId, outside] : outer)
-        {
-            const double lo = std::max(std::min(bore.x1(), bore.x2()), std::min(outside.x1(), outside.x2()));
-            const double hi = std::min(std::max(bore.x1(), bore.x2()), std::max(outside.x1(), outside.x2()));
-            if (hi < lo - eps)
-                continue;
-            if (radiusAt(outside, lo) <= radiusAt(bore, lo) + eps || radiusAt(outside, hi) <= radiusAt(bore, hi) + eps)
-            {
-                const QString where = id.contains('/') ? id : outerId.contains('/') ? outerId : id;
-                const auto surface = where.section('/', 0, 0);
-                const auto location = where.contains('/') ? edgeLocation(pr, surface, where.endsWith("/frontChamfer")) :
-                                                           pr.label(surface);
-                errors.append({surface, location + ". После снятия фаски не остаётся стенки между отверстием и наружным контуром."});
-                return errors;
-            }
-        }
+    compute::visitProfileChamferIssues(geometry_detail::axialProfile(pr), calculated,
+        [&](const compute::GeometryIssue& issue) { errors.append(geometryError(pr, issue)); });
     return errors;
 }
 QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
@@ -169,88 +107,8 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
         const auto total = pr.total(true);
         if (!in(total, .001, 9900))
             report("turning", "Суммарная длина находится вне диапазона расчёта.");
-        // Accumulated axial tolerances can expose an inner step beside either neighbouring outside land.
-        const auto& outer = pr.outer;
-        const auto& inner = pr.inner;
-        const auto closing = pr.derivedBoreIndex();
-        if (inner.size() > 1)
-        {
-            qint64 minimumLength = 0, maximumDepth = 0;
-            for (const auto& od : outer)
-                minimumLength += dimensionTicks(od.length.nominal) + dimensionTicks(od.length.lower);
-            for (const auto& bore : inner)
-                if (!pr.derivedBoreLength(bore.id))
-                    maximumDepth += dimensionTicks(bore.length.nominal) + dimensionTicks(bore.length.upper);
-            if (minimumLength <= maximumDepth)
-                report(inner[closing].id,
-                       QString("Минимальная длина детали минус максимальная суммарная глубина расточки: "
-                               "%1 − %2 = %3 мм. Остаточная длина ступени должна быть положительной.")
-                           .arg(localized(minimumLength / 10000.), localized(maximumDepth / 10000.),
-                                localized((minimumLength - maximumDepth) / 10000.)));
-        }
-        const AxialBounds outside(outer), bore(inner);
-        constexpr double eps = 1.e-8;
-        const bool checkChamfers = errors.isEmpty();
-        if (checkChamfers)
-            for (const auto* chain : {&outer, &inner})
-                for (const auto& land : *chain)
-                {
-                    if (!land.frontChamfer.present() && !land.backChamfer.present())
-                        continue;
-                    // The closing bore has no independent length tolerance of its own.
-                    const auto length = chain == &inner && pr.derivedBoreLength(land.id)
-                        ? outside.minimum.last() - bore.maximum[closing] - bore.farMax(closing + 1)
-                        : land.length.nominal + land.length.lower;
-                    if (land.frontChamfer.axial + land.backChamfer.axial >= length - eps)
-                        report(land.id, pr.label(land.id) + ": при заданных допусках осевые катеты фасок занимают "
-                                     "всю длину участка (" + localized(length) + " мм).");
-                    if (inner.isEmpty() && std::max(land.frontChamfer.radial, land.backChamfer.radial) >=
-                                             (land.diameter.nominal + land.diameter.lower) / 2 - eps)
-                        report(land.id, pr.label(land.id) + ": при заданных допусках фаска достигает оси детали.");
-                }
-        for (qsizetype i = 0; i < outer.size(); ++i)
-            for (qsizetype j = 0; j < inner.size(); ++j)
-            {
-                // Compare positions from the same measuring face. Beyond the closing
-                // section bore shoulders are fixed by the depths measured from the far face.
-                const double endMargin = j < closing ? bore.maximum[j + 1] - outside.minimum[i]
-                                                      : outside.farMax(i) - bore.farMin(j + 1);
-                const double startMargin = j <= closing ? outside.maximum[i + 1] - bore.minimum[j]
-                                                         : bore.farMax(j) - outside.farMin(i + 1);
-                if (endMargin < -eps || startMargin < -eps)
-                    continue;
-                const bool openOverlap = endMargin > eps && startMargin > eps;
-                const auto& id = inner[j];
-                const auto& od = outer[i];
-                // At a common shoulder, adjacent annuli need positive radial overlap.
-                // Compare exact decimal limits so a roundoff residue is not a wall.
-                const auto wallTicks = dimensionTicks(od.diameter.nominal) + dimensionTicks(od.diameter.lower) -
-                                       dimensionTicks(id.diameter.nominal) - dimensionTicks(id.diameter.upper);
-                const double wall = wallTicks / 20000.;
-                if (wallTicks <= 0)
-                    report(id.id, openOverlap
-                        ? QStringLiteral("Отверстие пересекает наружную поверхность в пределах заданных допусков.")
-                        : QStringLiteral("На общем уступе не остаётся стенки между отверстием и наружным контуром в пределах заданных допусков."));
-                else if (checkChamfers && openOverlap)
-                {
-                    // A long chamfer can extend beyond an opposite shoulder. On the far
-                    // side of the closing bore, measure the depths from the other face.
-                    const auto fromFront = j <= closing ? bore.minimum[j] : outside.minimum.last() - bore.farMax(j);
-                    const auto fromBack = j >= closing ? bore.farMin(j + 1) : outside.minimum.last() - bore.maximum[j + 1];
-                    const double front = chamferLoss(od.frontChamfer, fromFront) +
-                                         chamferLoss(id.frontChamfer, outside.minimum[i]);
-                    const double back = chamferLoss(od.backChamfer, fromBack) +
-                                        chamferLoss(id.backChamfer, outside.farMin(i + 1));
-                    const double loss = std::max(front, back);
-                    if (loss > 0. && loss >= wall - eps)
-                    {
-                        const bool first = front >= back;
-                        const auto& edge = (first ? id.frontChamfer : id.backChamfer).present() ? id : od;
-                        report(edge.id, edgeLocation(pr, edge.id, first) + ": с учётом допусков после снятия "
-                                        "фаски не остаётся стенки между отверстием и наружным контуром.");
-                    }
-                }
-            }
+        compute::visitProfileToleranceIssues(geometry_detail::axialProfile(pr), !errors.isEmpty(),
+            [&](const compute::GeometryIssue& issue) { errors.append(geometryError(pr, issue)); });
         if (p.s("controller") != "axioma" && p.s("controller") != "sinumerik840dsl")
             report("controller", "Неизвестная система ЧПУ.");
         for (const auto& f :

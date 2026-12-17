@@ -1,20 +1,191 @@
 #include "planning.h"
 #include "card_additions.h"
+#include "compute/legacy_planning.h"
 #include "compute/passes.h"
 #include "compute/stock_setup.h"
-#include "plan_builder.h"
 #include "tooling.h"
-#include <algorithm>
-#include <cmath>
-#include <numbers>
+#include <stdexcept>
+#include <utility>
 
 namespace pf
 {
 namespace
 {
+static_assert(SleeveNoseRadius == compute::LegacySleeveNoseRadius);
+
 compute::PassAxis computePassAxis(PassAxis axis)
 {
     return axis == PassAxis::Diameter ? compute::PassAxis::Diameter : compute::PassAxis::Z;
+}
+
+compute::SleeveStock nativeStock(const Calculations& c)
+{
+    return {.stockLength = c.stockLength,
+            .cutLength = c.cutLength,
+            .clearOut = c.clearOut,
+            .clearIn = c.clearIn,
+            .boreEntryDiameter = c.boreEntryDiameter,
+            .targetBoreDiameter = c.targetBoreDiameter,
+            .targetCounterboreDiameter = c.targetCounterboreDiameter,
+            .targetFlangeDiameter = c.targetFlangeDiameter,
+            .targetLength = c.targetLength,
+            .targetCounterboreDepth = c.targetCounterboreDepth,
+            .cutoffWidth = c.cutoffWidth,
+            .partingFrontZ = c.partingFrontZ,
+            .partingBackZ = c.partingBackZ,
+            .jawsFrontZ = c.jawsFrontZ,
+            .rawStockLength = c.rawStockLength,
+            .stockOverhang = c.stockOverhang,
+            .gripLength = c.gripLength,
+            .chuckClearance = c.chuckClearance,
+            .secondClampStart = c.secondClampStart,
+            .secondClampEnd = c.secondClampEnd,
+            .softJawPocketDiameter = c.softJawPocketDiameter,
+            .softJawPocketDepth = c.softJawPocketDepth,
+            .targetBodyDiameter = c.targetBodyDiameter,
+            .targetFlangeWidth = c.targetFlangeWidth};
+}
+
+compute::LegacySleeveInput passInput(const Parameters& p, const Calculations& c)
+{
+    // Validation of pass counts does not resolve the route, names or tooling.
+    return {.stock = nativeStock(c),
+            .stockDiameter = p.n("stockDiameter"),
+            .stockBore = p.n("stockBore"),
+            .trimAllowance = p.n("trimAllowance"),
+            .finishAllowance = p.n("finishAllowance"),
+            .depthOutside = p.n("depthOutside"),
+            .depthInside = p.n("depthInside")};
+}
+
+compute::LegacySleeveInput motionInput(const Parameters& p, const Calculations& c)
+{
+    auto input = passInput(p, c);
+    input.clearanceX = p.n("clearanceX");
+    input.clearanceZ = p.n("clearanceZ");
+    input.feedRough = p.n("feedRough");
+    input.feedFinish = p.n("feedFinish");
+    input.cuttingSpeed = p.n("cuttingSpeed");
+    input.rpmMax = p.n("rpmMax");
+    return input;
+}
+
+compute::NcSetup nativeSetup(const Setup& s)
+{
+    return {s.id.toStdString(), s.flipped, s.stockFrontZ, s.jawsFrontZ, s.gripLength, s.gripDiameter, s.rearZ};
+}
+
+compute::LegacySleeveTool nativeTool(const Parameters& p, const char* numberKey, const char* correctorKey)
+{
+    return {static_cast<int>(p.n(numberKey)), static_cast<int>(p.n(correctorKey))};
+}
+
+std::optional<std::string> surfaceAlias(const QJsonObject& names, const char* surface)
+{
+    const auto value = names.value(surface);
+    return value.isString() ? std::optional(value.toString().toStdString()) : std::nullopt;
+}
+
+QString fromNative(const std::string& s)
+{
+    return s.empty() ? QString() : QString::fromStdString(s);
+}
+
+InstructionKind desktopKind(compute::NcInstructionKind kind)
+{
+    using Native = compute::NcInstructionKind;
+    switch (kind)
+    {
+    case Native::Prepare: return InstructionKind::Prepare;
+    case Native::Diameter: return InstructionKind::Diameter;
+    case Native::CoolantOff: return InstructionKind::CoolantOff;
+    case Native::Stop: return InstructionKind::Stop;
+    case Native::Tool: return InstructionKind::Tool;
+    case Native::GeometryOffset: return InstructionKind::GeometryOffset;
+    case Native::ApproachFront: return InstructionKind::ApproachFront;
+    case Native::CoolantOn: return InstructionKind::CoolantOn;
+    case Native::Speed: return InstructionKind::Speed;
+    case Native::FeedPerRevolution: return InstructionKind::FeedPerRevolution;
+    case Native::FeedPerMinute: return InstructionKind::FeedPerMinute;
+    case Native::Comment: return InstructionKind::Comment;
+    case Native::Motion: return InstructionKind::Motion;
+    case Native::End: return InstructionKind::End;
+    }
+    throw std::invalid_argument("Неподдерживаемая команда в плане обработки.");
+}
+
+QString desktopMode(compute::MotionMode mode)
+{
+    switch (mode)
+    {
+    case compute::MotionMode::Rapid: return QStringLiteral("G0");
+    case compute::MotionMode::Linear: return QStringLiteral("G1");
+    }
+    throw std::invalid_argument("Неподдерживаемый режим движения в плане обработки.");
+}
+
+Transition desktopTransition(const compute::PlannedTransition& t)
+{
+    Transition result{
+        .id = fromNative(t.id),
+        .title = fromNative(t.title),
+        .tool = fromNative(t.tool),
+        .kind = fromNative(t.kind),
+        .diameter = t.diameter,
+        .startDiameter = t.startDiameter,
+        .rpm = t.rpm,
+        .feed = t.feed,
+        .depth = t.depth,
+        .referenceDiameter = t.referenceDiameter,
+        .zStart = t.zStart,
+        .zEnd = t.zEnd,
+        .cutMinutes = t.cutMinutes,
+        .passes = QVector<double>(t.passes.cbegin(), t.passes.cend()),
+        .surface = fromNative(t.surface),
+        .toolName = fromNative(t.toolName),
+        .templateRow = fromNative(t.templateRow),
+        .corrector = t.corrector,
+        .finishing = t.finishing,
+        .finishesShoulder = t.finishesShoulder,
+        .splitBore = t.splitBore,
+        .endChamfer = t.endChamfer,
+        .axialAllowance = t.axialAllowance,
+    };
+    result.strokes.reserve(static_cast<qsizetype>(t.strokes.size()));
+    for (const auto& stroke : t.strokes)
+        result.strokes.append({stroke.coordinate, stroke.moveCount, stroke.cutMinutes});
+    return result;
+}
+
+Plan desktopPlan(const compute::PlannedSetup& native)
+{
+    Plan result;
+    const auto& setup = native.nc.setup;
+    result.setup = {fromNative(setup.id), setup.flipped, setup.stockFrontZ, setup.jawsFrontZ,
+                    setup.gripLength, setup.gripDiameter, setup.rearZ};
+    if (native.nc.blank)
+    {
+        const auto& blank = *native.nc.blank;
+        result.blank = Plan::Blank{blank.frontZ, blank.rearZ, blank.jawsZ, blank.outerDiameter, blank.innerDiameter};
+    }
+    result.profileSummary = fromNative(native.nc.profileSummary);
+    result.transitions.reserve(static_cast<qsizetype>(native.transitions.size()));
+    for (const auto& transition : native.transitions)
+        result.transitions.append(desktopTransition(transition));
+
+    result.instructions.reserve(static_cast<qsizetype>(native.nc.instructions.size()));
+    for (const auto& instruction : native.nc.instructions)
+    {
+        Instruction i{desktopKind(instruction.kind), {}, instruction.tool, instruction.value,
+                      fromNative(instruction.text), instruction.corrector};
+        if (instruction.kind == compute::NcInstructionKind::Motion)
+        {
+            const auto& m = instruction.motion;
+            i.motion = {m.x, m.z, desktopMode(m.mode), fromNative(m.transition), 0, m.feed, m.rpm};
+        }
+        result.instructions.append(std::move(i));
+    }
+    return result;
 }
 } // namespace
 
@@ -37,220 +208,53 @@ Setup secondSetupFixture(const Parameters& p, const Calculations& c)
     const auto f = compute::secondSleeveFixture({p.n("trimAllowance"), c.targetLength, c.secondClampEnd, c.targetBodyDiameter});
     return {operationNumber(p, "020"), f.flipped, f.stockFrontZ, f.jawsFrontZ, f.gripLength, f.gripDiameter, f.rearZ};
 }
-struct SleeveStage
-{
-    QString templateRow, title, tag, kind;
-    int tool;
-    double start, target, zStart, zEnd, depth, reference;
-    bool finish;
-};
 double roughPocketDepth(const Parameters& p, const Calculations& c)
 {
-    return roundTo(c.targetCounterboreDepth - std::min(p.n("finishAllowance"), c.targetCounterboreDepth / 2));
+    return compute::roughSleevePocketDepth(nativeStock(c), p.n("finishAllowance"));
 }
 double roughFlangeWidth(const Parameters& p, const Calculations& c)
 {
-    return roundTo(c.targetFlangeWidth + std::min(p.n("finishAllowance"), (c.targetLength - c.targetFlangeWidth) / 2));
-}
-static QVector<SleeveStage> firstSetupStages(const Parameters& p, const Calculations& c)
-{
-    const auto allowance = p.n("finishAllowance");
-    const auto roughBore = roundTo(c.targetBoreDiameter - 2 * allowance);
-    const auto finishEnd = std::min(c.cutLength, roundTo(c.targetLength + SleeveNoseRadius));
-    const auto flangeEnd = std::min(c.cutLength, roundTo(c.targetFlangeWidth + SleeveNoseRadius));
-    // The original row keys are used by saved card text. Number the NC transitions
-    // separately so that the surface and its overrides stay together.
-    return {
-        {"010.01", "Буртик — черновое точение", "FLANGE ROUGH", "outer", 1, p.n("stockDiameter"),
-         c.targetFlangeDiameter + 2 * allowance, 0, flangeEnd, p.n("depthOutside"), p.n("stockDiameter"),
-         false},
-        {"010.03", "Тело — черновое точение", "BODY ROUGH", "body", 3, p.n("stockDiameter"),
-         c.targetBodyDiameter + 2 * allowance, c.cutLength, roughFlangeWidth(p, c), p.n("depthOutside"),
-         p.n("stockDiameter"), false},
-        {"010.04", "Тело — чистовое точение", "BODY FINISH", "body", 3, c.targetBodyDiameter + 2 * allowance,
-         c.targetBodyDiameter, finishEnd, c.targetFlangeWidth, allowance, c.targetBodyDiameter, true},
-        {"010.02", "Буртик — чистовое точение", "FLANGE FINISH", "outer", 1, c.targetFlangeDiameter + 2 * allowance,
-         c.targetFlangeDiameter, 0, flangeEnd, allowance, c.targetFlangeDiameter, true},
-        {"010.05", "Основное отверстие — черновое растачивание", "BORE ROUGH", "inner", 2, p.n("stockBore"),
-         roughBore, 0, c.cutLength, p.n("depthInside"), c.targetBoreDiameter, false},
-        {"010.07", "Внутренняя ступень — черновое растачивание", "STEP ROUGH", "inner", 2, roughBore,
-         c.targetCounterboreDiameter - 2 * allowance, 0, roughPocketDepth(p, c), p.n("depthInside"),
-         c.targetCounterboreDiameter, false},
-        {"010.08", "Внутренняя ступень — чистовое растачивание", "STEP FINISH", "inner", 2,
-         c.targetCounterboreDiameter - 2 * allowance, c.targetCounterboreDiameter, 0, c.targetCounterboreDepth,
-         allowance, c.targetCounterboreDiameter, true},
-        {"010.06", "Основное отверстие — чистовое растачивание", "BORE FINISH", "inner", 2, roughBore,
-         c.targetBoreDiameter, c.targetCounterboreDepth, finishEnd,
-         allowance, c.targetBoreDiameter, true}};
+    return compute::roughSleeveFlangeWidth(nativeStock(c), p.n("finishAllowance"));
 }
 qint64 sleevePassCount(const Parameters& p, const Calculations& c)
 {
-    // The second setup roughs to the finishing stock, then faces to Z0 in one pass.
-    qint64 count = 1 + passCount(p.n("trimAllowance"), p.n("finishAllowance"), p.n("depthOutside"), PassAxis::Z);
-    for (const auto& stage : firstSetupStages(p, c))
-        count += passCount(stage.start, stage.target, stage.depth, PassAxis::Diameter);
-    return count;
+    return compute::sleevePassCount(passInput(p, c));
 }
+
 Plan firstSetup(const Parameters& p, const Calculations& c)
 {
-    PlanBuilder b;
-    b.plan.setup = firstSetupFixture(p, c);
-    if (p.b("simulationBlank"))
-        b.plan.blank = Plan::Blank{0, -c.stockLength, c.jawsFrontZ, p.n("stockDiameter"), p.n("stockBore")};
-    b.prepare();
-    int activeTool = 0;
-    for (const auto& d : firstSetupStages(p, c))
+    auto input = motionInput(p, c);
+    input.first = nativeSetup(firstSetupFixture(p, c));
+    input.outer = nativeTool(p, "outerToolNumber", "outerCorrector");
+    input.boring = nativeTool(p, "boringToolNumber", "boringCorrector");
+    input.body = nativeTool(p, "bodyToolNumber", "bodyCorrector");
+    input.simulationBlank = p.b("simulationBlank");
+    const auto names = p.json().value("surfaceNames").toObject();
+    input.labels.flange = surfaceAlias(names, "flangeDiameter");
+    input.labels.body = surfaceAlias(names, "bodyDiameter");
+    input.labels.bore = surfaceAlias(names, "boreDiameter");
+    input.labels.counterbore = surfaceAlias(names, "counterboreDiameter");
+
+    auto& note = input.boringNote;
+    note.toolId = p.s("boringTool").toStdString();
+    note.overhang = p.n("boringOverhang");
+    note.clamp = p.n("boringClamp");
+    if (note.included())
     {
-        Transition t;
-        t.id = b.nextId();
-        t.templateRow = d.templateRow;
-        t.finishing = d.finish;
-        t.tool = "T" + number(p.n(d.tool == 2 ? "boringToolNumber" : d.tool == 3 ? "bodyToolNumber" : "outerToolNumber"));
-        t.kind = d.kind;
-        t.title = p.json().value("surfaceNames").toObject().value(t.sleeveSurface())
-                      .toString(d.title.section(" —", 0, 0)) + d.title.mid(d.title.indexOf(" —"));
-        t.diameter = roundTo(d.target);
-        t.startDiameter = roundTo(d.start);
-        t.rpm = std::min(p.n("rpmMax"), std::floor(1000 * p.n("cuttingSpeed") / (std::numbers::pi * d.reference)));
-        t.feed = p.n(d.finish ? "feedFinish" : "feedRough");
-        t.depth = d.depth;
-        t.referenceDiameter = d.reference;
-        t.passes = passes(d.start, d.target, d.depth);
-        t.zStart = -d.zStart;
-        t.zEnd = -d.zEnd;
-        const bool changed = d.tool != activeTool;
-        if (changed)
-        {
-            if (activeTool != 0)
-            {
-                b.emit(InstructionKind::FeedPerMinute);
-                b.emit(InstructionKind::CoolantOff);
-                b.emit(InstructionKind::Stop);
-            }
-            b.selectTool(p, d.tool);
-            if (d.tool == 2 &&
-                (p.s("boringTool") != "a32t" || p.n("boringOverhang") != 125 || p.n("boringClamp") != 128))
-            {
-                const auto tool = boringTool(p);
-                b.emit(InstructionKind::Comment, 0, 0,
-                       (tool.id == "custom" ? QString("CUSTOM BORING BAR") : tool.name) + " BD" +
-                           QString::number(tool.diameter, 'f', 3) + " DMIN" + QString::number(tool.minBore, 'f', 3) +
-                           " OH" + QString::number(p.n("boringOverhang"), 'f', 3) + " CLAMP" +
-                           QString::number(p.n("boringClamp"), 'f', 3));
-            }
-            b.emit(InstructionKind::GeometryOffset);
-            // A new offset changes the tip coordinates; clear the face before moving X.
-            b.emit(InstructionKind::ApproachFront, 0, p.n("clearanceZ"));
-            b.emit(InstructionKind::CoolantOn);
-            activeTool = d.tool;
-        }
-        b.emit(InstructionKind::Comment, 0, 0, "TR " + t.id + " " + d.tag);
-        b.emit(InstructionKind::Speed, 0, t.rpm);
-        b.emit(InstructionKind::FeedPerRevolution);
-        const bool pocket = t.sleeveSurface() == "counterboreDiameter";
-        const bool linked = d.kind == "inner" && d.finish && !pocket;
-        if (pocket)
-        {
-            t.finishesShoulder = d.finish;
-            t.axialAllowance = roundTo(c.targetCounterboreDepth - d.zEnd);
-        }
-        if (d.kind == "body")
-        {
-            t.finishesShoulder = d.finish;
-            t.axialAllowance = roundTo(d.zEnd - c.targetFlangeWidth);
-        }
-        const auto clear = d.kind == "inner" ? c.clearIn : c.clearOut;
-        const auto safeZ = p.n("clearanceZ");
-        if (changed)
-            b.move("G0", clear, safeZ, &t);
-        for (const auto diameter : t.passes)
-        {
-            const bool body = d.kind == "body"; // The left-hand tool cuts towards the front face.
-            if (body)
-            {
-                b.move("G0", clear, -d.zStart, &t);
-                if (d.finish && c.cutLength - d.zStart > SleeveNoseRadius)
-                    b.move("G0", std::min(clear, d.start + 2 * p.n("clearanceX")), -d.zStart, &t);
-                b.move("G1", diameter, -d.zStart, &t);
-            }
-            else if (!linked)
-                b.move("G0", diameter, safeZ, &t);
-            b.move("G1", diameter, -d.zEnd, &t);
-            if (t.finishesShoulder)
-            {
-                if (pocket)
-                {
-                    b.move("G1", c.targetBoreDiameter, -d.zEnd, &t);
-                    continue; // The same bar continues directly along the through bore.
-                }
-                b.move("G1", clear, -d.zEnd, &t);
-            }
-            else
-            {
-                // Step back along the cut before traversing radially at rapid speed.
-                const auto release = body ? std::max(-d.zStart, -d.zEnd - .2) : std::min(0., .2 - d.zEnd);
-                b.move("G1", diameter, release, &t);
-                b.move("G0", clear, release, &t);
-            }
-            b.move("G0", clear, safeZ, &t);
-        }
-        b.plan.transitions.append(t);
+        const auto tool = boringTool(p);
+        note.catalogName = tool.name.toStdString();
+        note.diameter = tool.diameter;
+        note.minBore = tool.minBore;
     }
-    b.move("G0", c.clearOut, p.n("clearanceZ"), nullptr);
-    b.end();
-    return b.plan;
+    return desktopPlan(compute::planFirstSleeveSetup(input));
 }
+
 Plan secondSetup(const Parameters& p, const Calculations& c)
 {
-    PlanBuilder b;
-    b.plan.setup = secondSetupFixture(p, c);
-    const auto safeX = roundTo(c.targetBodyDiameter + 2 * p.n("clearanceX"));
-    const auto insideX = roundTo(c.targetBoreDiameter - 2 * p.n("clearanceX"));
-    const auto safeZ = roundTo(p.n("trimAllowance") + p.n("clearanceZ"));
-    b.prepare();
-    b.selectTool(p, 1);
-    b.emit(InstructionKind::GeometryOffset);
-    b.emit(InstructionKind::ApproachFront, 0, safeZ);
-    b.emit(InstructionKind::CoolantOn);
-    const auto allowance = p.n("finishAllowance");
-    const auto roughPasses = passes(p.n("trimAllowance"), allowance, p.n("depthOutside"), PassAxis::Z);
-    for (int stage = 0; stage < 2; ++stage)
-    {
-        if (stage == 0 && roughPasses.isEmpty())
-            continue;
-        Transition t;
-        t.finishing = stage == 1;
-        t.templateRow = stage == 0 ? "020.01" : "020.02";
-        t.id = b.plan.setup.id + (stage == 0 ? ".01" : ".02");
-        t.title = p.json().value("surfaceNames").toObject().value("face.left").toString("Задний торец") +
-                  (stage == 0 ? " — черновое торцевание" : " — чистовое торцевание");
-        t.tool = "T" + number(p.n("outerToolNumber"));
-        t.kind = "face";
-        t.diameter = c.targetBodyDiameter;
-        t.startDiameter = c.targetBodyDiameter;
-        t.rpm =
-            std::min(p.n("rpmMax"), std::floor(1000 * p.n("cuttingSpeed") / (std::numbers::pi * c.targetBodyDiameter)));
-        t.feed = p.n(stage == 0 ? "feedRough" : "feedFinish");
-        t.depth = stage == 0 ? p.n("depthOutside") : allowance;
-        t.referenceDiameter = c.targetBodyDiameter;
-        t.zStart = stage == 0 ? p.n("trimAllowance") : allowance;
-        t.zEnd = stage == 0 ? allowance : 0;
-        t.passes = stage == 0 ? roughPasses : QVector<double>{0};
-        b.emit(InstructionKind::Comment, 0, 0, "TR " + t.id + (stage == 0 ? " BACK FACE ROUGH" : " BACK FACE FINISH"));
-        b.emit(InstructionKind::Speed, 0, t.rpm);
-        b.emit(InstructionKind::FeedPerRevolution);
-        b.move("G0", safeX, safeZ, &t);
-        for (const auto z : t.passes)
-        {
-            // The entire face cut proceeds at constant Z; retraction first enters the bore.
-            b.move("G0", safeX, z, &t);
-            b.move("G1", insideX, z, &t);
-            b.move("G0", insideX, safeZ, &t);
-            b.move("G0", safeX, safeZ, &t);
-        }
-        b.plan.transitions.append(t);
-    }
-    b.end();
-    return b.plan;
+    auto input = motionInput(p, c);
+    input.second = nativeSetup(secondSetupFixture(p, c));
+    input.outer = nativeTool(p, "outerToolNumber", "outerCorrector");
+    input.labels.backFace = surfaceAlias(p.json().value("surfaceNames").toObject(), "face.left");
+    return desktopPlan(compute::planSecondSleeveSetup(input));
 }
 } // namespace pf
