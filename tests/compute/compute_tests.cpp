@@ -9,6 +9,7 @@
 #include "compute/meridian_profile.h"
 #include "compute/legacy_planning.h"
 #include "compute/nc_post.h"
+#include "compute/nc_circular_candidate.h"
 #include "compute/nc_verify.h"
 #include "compute/nc_words.h"
 #include "compute/numerics.h"
@@ -368,6 +369,7 @@ void stockAgainstUnitCells()
 #include "nc_post_tests.inc"
 #include "nc_verify_tests.inc"
 #include "linear_rejects_arcs_tests.inc"
+#include "nc_circular_candidate_tests.inc"
 #include "nc_verify_context_tests.inc"
 #include "legacy_wire_e2e_tests.inc"
 #include "legacy_tooling_tests.inc"
@@ -417,6 +419,7 @@ int main()
     run("native NC wire and revision", ncPostWire);
     run("NC modal verification", ncVerifyModal);
     run("linear NC mode refuses arc words without cutting", linearReaderRejectsArcs);
+    run("isolated exact-lattice circular wire candidates", ncCircularCandidate);
     run("finite NC verification context", ncVerifyContextSanity);
     run("fixed sleeve native planning, posting and verification", legacyWireEndToEnd);
     run("profile geometry tolerance validation", profileGeometryValidation);

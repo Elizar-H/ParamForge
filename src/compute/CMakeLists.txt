@@ -58,6 +58,8 @@ endif()
 
 if(BUILD_TESTING)
     add_executable(ParamForge.Compute.Tests
+        # Experimental controller wire is test-only until its independent gate.
+        nc_circular_candidate.h nc_circular_candidate.cpp
         ../../tests/compute/compute_tests.cpp
         ../../tests/compute/geometry_tests.inc
         ../../tests/compute/meridian_curve_tests.inc
@@ -71,6 +73,7 @@ if(BUILD_TESTING)
         ../../tests/compute/nc_post_tests.inc
         ../../tests/compute/nc_verify_tests.inc
         ../../tests/compute/linear_rejects_arcs_tests.inc
+        ../../tests/compute/nc_circular_candidate_tests.inc
         ../../tests/compute/nc_verify_context_tests.inc
         ../../tests/compute/legacy_wire_e2e_tests.inc
         ../../tests/compute/legacy_tooling_tests.inc
