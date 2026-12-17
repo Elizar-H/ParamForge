@@ -11,6 +11,7 @@
 #include "files/part_file.h"
 #include "files/projects.h"
 #include "files/step_import.h"
+#include <QCryptographicHash>
 #include <QFile>
 #include <QJsonDocument>
 #include <QTemporaryDir>
@@ -18,8 +19,10 @@
 #include <QtTest>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include "test_word_xml.h"
 #include <random>
+#include <stdexcept>
 
 class CoreTests final : public QObject
 {
@@ -71,6 +74,85 @@ class CoreTests final : public QObject
         }
     }
   private Q_SLOTS:
+    void verifierRejectsUnsafeVariants()
+    {
+        for (const auto* controller : {"axioma", "sinumerik840dsl"})
+            for (const bool profile : {false, true})
+            {
+                pf::Parameters input;
+                input.set("controller", controller);
+                input.set("cardAdditions", pf::encodeCardAdditions({
+                    {"qa-manual", "mk/005", {}, "Контроль заготовки", {}, {"Проверить заготовку."}}}));
+                if (profile)
+                {
+                    input.set("autoStock", true);
+                    input.set("turning", doubleCounterbore(input).json());
+                }
+                const auto generated = pf::generate(input);
+                QVERIFY2(generated.ok(), generated.errors.isEmpty() ? "No result" :
+                    qPrintable(generated.errors.first().message));
+                const auto& job = *generated.project;
+                QCOMPARE(job.programs.first().setupId, "015");
+                QCOMPARE(job.programs.last().setupId, "025");
+                for (const auto& program : job.programs)
+                {
+                    const auto verified = pf::verify(program.text, job.parameters, program.setup);
+                    QVERIFY2(verified.ok, qPrintable(verified.errors.join("\n")));
+                    auto rows = program.text.split("\r\n");
+                    for (auto& row : rows)
+                        if (row.startsWith('N'))
+                        {
+                            const auto end = row.indexOf(' ');
+                            QVERIFY(end > 1);
+                            row.replace(1, end - 1, QString::number(row.mid(1, end - 1).toInt() + 1000));
+                        }
+                    QVERIFY(pf::verify(rows.join("\r\n"), job.parameters, program.setup).ok);
+                    auto changed = job.parameters;
+                    changed.set("controller", "unknown-controller");
+                    QVERIFY(!pf::verify(program.text, changed, program.setup).ok);
+                    changed = job.parameters;
+                    changed.set("turning", QJsonObject{});
+                    const auto malformed = pf::verify(program.text, changed, program.setup);
+                    QVERIFY(!malformed.ok && !malformed.errors.isEmpty());
+                    auto setup = program.setup;
+                    setup.id = "999";
+                    QVERIFY(!pf::verify(program.text, job.parameters, setup).ok);
+                    setup = program.setup;
+                    setup.rearZ = std::numeric_limits<double>::quiet_NaN();
+                    QVERIFY(!pf::verify(program.text, job.parameters, setup).ok);
+                    setup = program.setup;
+                    setup.gripLength += 1;
+                    QVERIFY(!pf::verify(program.text, job.parameters, setup).ok);
+                    if (QString(controller) == "axioma")
+                    {
+                        auto changedToolMode = program.text;
+                        changedToolMode.replace(" M66\r\n", " M6\r\n");
+                        QVERIFY(changedToolMode != program.text);
+                        QVERIFY(!pf::verify(changedToolMode, job.parameters, program.setup).ok);
+                    }
+                    const auto cut = std::find_if(verified.moves.cbegin(), verified.moves.cend(), [](const auto& m)
+                    {
+                        return m.mode == "G1";
+                    });
+                    QVERIFY(cut != verified.moves.end());
+                    QVERIFY(cut->feed);
+                    rows = program.text.split("\r\n");
+                    auto& block = rows[cut->physicalLine - 1];
+                    const auto feed = block.indexOf(" F");
+                    QVERIFY(feed >= 0);
+                    block.truncate(feed);
+                    block += " F" + pf::number(*cut->feed + .01);
+                    QVERIFY(!pf::verify(rows.join("\r\n"), job.parameters, program.setup).ok);
+                    if (!profile)
+                    {
+                        const auto plan = program.setup.flipped ? pf::secondSetup(job.parameters, job.calculations) :
+                                                                 pf::firstSetup(job.parameters, job.calculations);
+                        QVERIFY(!pf::verifyGenerated(rows.join("\r\n"), job.parameters, plan).ok);
+                    }
+                }
+            }
+    }
+
     void separateEdgeAndSplitTools()
     {
         pf::Parameters p;
@@ -1146,7 +1228,7 @@ class CoreTests final : public QObject
         base.inner = {{"front-pocket", {60.}, {10.}}, {"through", {32.}, {75.}}, {"rear-pocket", {62.}, {15.}}};
         base.derivedBoreId = "through";
         pf::proposeRoute(base, p);
-        for (const double extraDepth : {5., 5.001})
+        for (const double extraDepth : {4.999, 5., 5.001})
             for (const bool flip : {false, true})
             {
                 auto profile = base;
@@ -1160,7 +1242,67 @@ class CoreTests final : public QObject
                     return error.field == "rear-pocket" && error.message.contains("пересекает наружную поверхность");
                 });
                 QCOMPARE(cutsThroughWaist, extraDepth > 5.);
+                const auto disconnectedJoint = std::any_of(errors.cbegin(), errors.cend(), [](const auto& error)
+                {
+                    return error.field == "rear-pocket" && error.message.contains("На общем уступе");
+                });
+                QCOMPARE(disconnectedJoint, extraDepth == 5.);
             }
+    }
+
+    void steppedProfileWallRequiresMaterialJoint_data()
+    {
+        QTest::addColumn<bool>("alignedSteps");
+        QTest::addColumn<double>("bore");
+        QTest::addColumn<bool>("valid");
+        QTest::newRow("step-positive-wall") << true << 59.999 << true;
+        QTest::newRow("step-edge-only") << true << 60. << false;
+        QTest::newRow("step-disconnected-rings") << true << 62. << false;
+        QTest::newRow("range-positive-wall") << false << 59.979 << true;
+        QTest::newRow("range-exact-contact") << false << 59.980 << false;
+        QTest::newRow("range-overlap") << false << 59.981 << false;
+    }
+
+    void steppedProfileWallRequiresMaterialJoint()
+    {
+        QFETCH(bool, alignedSteps);
+        QFETCH(double, bore);
+        QFETCH(bool, valid);
+        for (const bool flip : {false, true})
+        {
+            pf::Parameters p;
+            p.set("autoStockDiameter", true);
+            p.set("autoStockBore", true);
+            p.set("partName", "Wall validation audit");
+            pf::TurningProfile profile;
+            if (alignedSteps)
+            {
+                profile.outer = {{"outer1", {60.}, {40.}}, {"outer2", {80.}, {60.}}};
+                profile.inner = {{"bore1", {50.}, {40.}}, {"bore2", {bore}, {60.}}};
+            }
+            else
+            {
+                profile.outer = {{"outer1", {60., -.019, .019}, {65.}}};
+                profile.inner = {{"bore1", {bore, -.001, .001}, {65.}}};
+            }
+            profile.derivedBoreId = "bore1";
+            pf::proposeRoute(profile, p);
+            if (flip)
+                profile.changeFirstEnd(p);
+            p.set("turning", profile.json());
+
+            const QString expectedField = alignedSteps ? "bore2" : "bore1";
+            const QString diagnosis = alignedSteps ? "На общем уступе" : "пересекает наружную поверхность";
+            const auto diagnosed = [&](const QVector<pf::Error>& errors)
+            {
+                return std::any_of(errors.cbegin(), errors.cend(), [&](const auto& issue)
+                { return issue.field == expectedField && issue.message.contains(diagnosis); });
+            };
+            QCOMPARE(diagnosed(pf::validateProfile(p)), !valid);
+            const auto generated = pf::generate(p);
+            QCOMPARE(generated.ok(), valid);
+            QCOMPARE(diagnosed(generated.errors), !valid);
+        }
     }
 
     void derivedBoreAtToleranceLimits()
@@ -3518,6 +3660,73 @@ class CoreTests final : public QObject
         const auto passZ = g.project->programs[1].transitions[0].passes;
         QCOMPARE(passZ, QVector<double>({1.6, .9, .2}));
     }
+    void postedPassDepthLimits()
+    {
+        // Standard three-decimal inputs must keep their existing posted levels.
+        QCOMPARE(pf::passes(2.3, .2, .7, pf::PassAxis::Z), QVector<double>({1.6, .9, .2}));
+        QCOMPARE(pf::passes(60., 59.4, .1, pf::PassAxis::Diameter), QVector<double>({59.8, 59.6, 59.4}));
+
+        // 0.001-mm coordinate grid: an axial maximum of 0.0015 permits
+        // only one grid step on a pass, not an occasionally thicker layer.
+        QCOMPARE(pf::passCount(0., .399, .0015, pf::PassAxis::Z), qint64(399));
+        QCOMPARE(pf::passes(0., .4, .0015, pf::PassAxis::Z).size(), qsizetype(400));
+        QCOMPARE(pf::passCount(0., .401, .0015, pf::PassAxis::Z), qint64(401));
+        QVERIFY_THROWS_EXCEPTION(std::invalid_argument, pf::passes(0., .401, .0015, pf::PassAxis::Z));
+
+        for (const bool increasing : {false, true})
+        {
+            const double initial = increasing ? 100.0004 : 100.4014;
+            const double target = increasing ? 100.401 : 100.;
+            constexpr double maximumRadial = .1003;
+            const auto passes = pf::passes(initial, target, maximumRadial, pf::PassAxis::Diameter);
+            QCOMPARE(passes.size(), qsizetype(3));
+            QCOMPARE(passes.last(), target);
+            double previous = initial;
+            for (double diameter : passes)
+            {
+                QVERIFY(std::abs(diameter - previous) / 2 <= maximumRadial + 1.e-9);
+                previous = diameter;
+            }
+        }
+
+        // The UI uses three decimal places, but archived parameters can store this
+        // higher-precision value. Verify the parsed controller motions, not a display.
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        for (const auto& controller : {"axioma", "sinumerik840dsl"})
+        {
+            QByteArray step;
+            auto p = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"), &step);
+            p.set("controller", controller);
+            p.set("frontFacingAllowance", .403);
+            p.set("finishAllowance", .2);
+            auto profile = pf::profileOf(p);
+            auto cut = std::find_if(profile.cuts.begin(), profile.cuts.end(), [](const auto& row) { return row.surface == "front"; });
+            QVERIFY(cut != profile.cuts.end());
+            cut->depth = .1015;
+            p.set("turning", profile.json());
+            QTemporaryDir dir;
+            QVERIFY(dir.isValid());
+            const auto path = dir.filePath("depth.pfpart");
+            pf::writePartFile(path, {p, step});
+            const auto read = pf::readPartFile(path);
+            QCOMPARE(read.sourceStep, step);
+            const auto g = pf::generate(read.parameters);
+            QVERIFY2(g.ok(), g.errors.isEmpty() ? "No project" : qPrintable(g.errors.first().message));
+            const auto& first = g.project->programs.first();
+            const auto rough = std::find_if(first.transitions.cbegin(), first.transitions.cend(), [](const auto& t) {
+                return t.kind == "face" && t.surface == "front" && !t.finishing;
+            });
+            QVERIFY(rough != first.transitions.cend());
+            QCOMPARE(rough->depth, .1015);
+            QCOMPARE(rough->passes, QVector<double>({.335, .268, .2}));
+            QVector<double> recovered;
+            for (const auto& move : first.verification.moves)
+                if (move.mode == "G1" && rough->blocks.contains(move.line))
+                    recovered.append(move.z);
+            QCOMPARE(recovered, rough->passes);
+            QVERIFY(rough->actualMaximumDepth() <= .1015 + 1.e-9);
+        }
+    }
     void secondSetup()
     {
         const auto g = pf::generate(pf::Parameters());
@@ -3634,6 +3843,54 @@ class CoreTests final : public QObject
             else
                 QVERIFY(std::any_of(result.errors.cbegin(), result.errors.cend(),
                                     [](const auto& e) { return e.message.contains("400"); }));
+        }
+    }
+    void invalidPostprocessorInput()
+    {
+        for (const auto* controller : {"axioma", "sinumerik840dsl"})
+        {
+            pf::Parameters p;
+            p.set("controller", controller);
+            const auto g = pf::generate(p);
+            QVERIFY(g.ok());
+            const auto& job = *g.project;
+            const QVector<pf::Plan> plans{pf::firstSetup(job.parameters, job.calculations),
+                                          pf::secondSetup(job.parameters, job.calculations)};
+            const auto& tail = plans.last();
+            QVERIFY(tail.transitions.size() >= 2);
+            const auto it = std::find_if(tail.instructions.cbegin(), tail.instructions.cend(), [](const auto& i) {
+                return i.kind == pf::InstructionKind::Motion && i.motion.mode == "G1";
+            });
+            QVERIFY(it != tail.instructions.cend());
+            const auto index = it - tail.instructions.cbegin();
+            const auto rejected = [&](const QVector<pf::Plan>& input, pf::Project output)
+            {
+                QVERIFY_THROWS_EXCEPTION(std::invalid_argument, pf::postprocess(input, output));
+                // No partial result when a problem is found in the second setup.
+                QCOMPARE(output.ncRevision, job.ncRevision);
+                QCOMPARE(output.programs.size(), job.programs.size());
+                for (qsizetype i = 0; i < job.programs.size(); ++i)
+                {
+                    QCOMPARE(output.programs[i].text, job.programs[i].text);
+                    QVERIFY(output.programs[i].verification.ok);
+                }
+            };
+            auto unsupported = job;
+            unsupported.parameters.set("controller", "unknown");
+            rejected(plans, unsupported);
+            rejected({}, job);
+            auto changed = plans;
+            changed.last().setup.id = plans.first().setup.id;
+            rejected(changed, job);
+            changed = plans;
+            changed.last().instructions[index].motion.mode = "BAD";
+            rejected(changed, job);
+            changed = plans;
+            changed.last().instructions[index].motion.transition = "unmapped";
+            rejected(changed, job);
+            changed = plans;
+            changed.last().transitions.last().id = tail.transitions.first().id;
+            rejected(changed, job);
         }
     }
     void ncRevisionIncludesBothProgramBodies()
@@ -3800,6 +4057,59 @@ class CoreTests final : public QObject
         }
         qInfo() << "Migration comparison:" << cases.size() << "cases," << valid << "valid projects";
     }
+    void linearNcGolden()
+    {
+        // Semantics of the pre-migration programs. Ignore revision headers, N numbers and comments.
+        struct Sample
+        {
+            qsizetype count;
+            double minutes;
+            const char* sha256;
+        };
+        constexpr Sample reference[2][2] = {
+            {{149, 34.657108433580, "c8358841117cd172ea22f3bde72363aa97c1ef0d32ed08127d092dfe07a87a6c"},
+             {10, 1.777559055118, "3a0bbe817659a81f896a4808f589a4458d119d7b42a577b5599a3ee976de376d"}},
+            {{101, 10.183008773728, "10dc5b021d74835f884065b7f8091e896ef50750ee69cae37f754e80ac597e53"},
+             {97, 8.962130570911, "1f3f34fbe889ce33445f3549000e0cb1a00c6aa418cbaca371565a96282356a4"}}};
+        for (const auto* controller : {"axioma", "sinumerik840dsl"})
+            for (int profile = 0; profile < 2; ++profile)
+            {
+                pf::Parameters p;
+                p.set("controller", controller);
+                if (profile)
+                {
+                    p.set("autoStock", true);
+                    p.set("turning", doubleCounterbore(p).json());
+                }
+                const auto g = pf::generate(p);
+                QVERIFY2(g.ok(), g.errors.isEmpty() ? "No result" : qPrintable(g.errors.first().message));
+                QCOMPARE(g.project->programs.size(), 2);
+                for (int setup = 0; setup < 2; ++setup)
+                {
+                    const auto& expected = reference[profile][setup];
+                    const auto& program = g.project->programs[setup];
+                    QCOMPARE(program.setupId, setup == 0 ? QString("010") : QString("020"));
+                    const auto& v = program.verification;
+                    QVERIFY(v.ok);
+                    QCOMPARE(v.moves.size(), expected.count);
+                    QVERIFY(std::abs(v.cutMinutes - expected.minutes) < 1.e-9);
+                    QByteArray log;
+                    for (const auto& m : v.moves)
+                    {
+                        log += m.mode.toLatin1() + ' ' + QByteArray::number(m.tool) + ' ' +
+                               QByteArray::number(m.x, 'f', 3) + ' ' + QByteArray::number(m.z, 'f', 3);
+                        if (m.mode == "G1")
+                        {
+                            QVERIFY(m.feed && m.rpm);
+                            log += ' ' + QByteArray::number(*m.feed, 'f', 4) + ' ' + QByteArray::number(*m.rpm, 'f', 0);
+                        }
+                        log += '\n';
+                    }
+                    QCOMPARE(QCryptographicHash::hash(log, QCryptographicHash::Sha256).toHex(),
+                             QByteArray(expected.sha256));
+                }
+            }
+    }
     void sweepBothControllers()
     {
         std::mt19937 random(6120);
@@ -3814,11 +4124,17 @@ class CoreTests final : public QObject
             p.set("counterboreDiameter", 65 + int(random() % 20));
             p.set("flangeWidth", 8 + int(random() % 9));
             p.set("counterboreDepth", 18 + int(random() % 18));
+            p.set("controller", "axioma");
             const auto a = pf::generate(p);
             QVERIFY2(a.ok(), a.errors.isEmpty() ? "No result" : qPrintable(a.errors.first().message));
             p.set("controller", "sinumerik840dsl");
             const auto b = pf::generate(p);
-            QVERIFY(b.ok());
+            QVERIFY2(b.ok(), b.errors.isEmpty() ? "No result" : qPrintable(b.errors.first().message));
+            QCOMPARE(a.project->parameters.s("controller"), QString("axioma"));
+            QCOMPARE(b.project->parameters.s("controller"), QString("sinumerik840dsl"));
+            QCOMPARE(a.project->programs.size(), 2);
+            QCOMPARE(b.project->programs.size(), 2);
+            QVERIFY(a.project->ncRevision != b.project->ncRevision);
             QCOMPARE(a.project->calculations.json(), b.project->calculations.json());
             QCOMPARE(a.project->operations.size(), b.project->operations.size());
             for (qsizetype operation = 0; operation < a.project->operations.size(); ++operation)
@@ -3828,14 +4144,29 @@ class CoreTests final : public QObject
             }
             for (int setup = 0; setup < 2; ++setup)
             {
-                const auto& am = a.project->programs[setup].verification.moves;
-                const auto& bm = b.project->programs[setup].verification.moves;
+                const auto& ax = a.project->programs[setup];
+                const auto& si = b.project->programs[setup];
+                QCOMPARE(ax.setupId, si.setupId);
+                QVERIFY(ax.fileName.endsWith(".nc") && ax.text.startsWith("% " + ax.name + "\r\n"));
+                QVERIFY(si.fileName.endsWith(".MPF") && si.text.startsWith("; PARAMFORGE "));
+                QVERIFY(ax.text.contains(" G21 G18 ") && ax.text.contains(" G10 X1\r\n") &&
+                        ax.text.contains(" M66\r\n") && ax.text.contains(" G43\r\n") && !ax.text.contains("DIAMON"));
+                QVERIFY(si.text.contains(" G710 G18 ") && si.text.contains(" DIAMON\r\n") &&
+                        !si.text.contains(" M66\r\n") && !si.text.contains(" G43\r\n"));
+                QVERIFY(ax.verification.ok && si.verification.ok);
+                QCOMPARE(ax.verification.cutMinutes, si.verification.cutMinutes);
+                const auto& am = ax.verification.moves;
+                const auto& bm = si.verification.moves;
+                QVERIFY(!am.isEmpty());
                 QCOMPARE(am.size(), bm.size());
                 for (qsizetype m = 0; m < am.size(); ++m)
                 {
                     QCOMPARE(am[m].x, bm[m].x);
                     QCOMPARE(am[m].z, bm[m].z);
                     QCOMPARE(am[m].mode, bm[m].mode);
+                    QCOMPARE(am[m].tool, bm[m].tool);
+                    QVERIFY(am[m].feed == bm[m].feed);
+                    QVERIFY(am[m].rpm == bm[m].rpm);
                 }
             }
         }
@@ -4006,6 +4337,42 @@ class CoreTests final : public QObject
         QVERIFY_THROWS_EXCEPTION(std::exception, pf::exportProject(*job.project, tmp.path()));
         QVERIFY(QDir(tmp.path()).isEmpty());
     }
+    void staleWorkingTransitionIsNotExported()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto input = pf::importStep(root.filePath("Модели/Втулка с расточкой 28 мм.step"));
+        for (const auto* controller : {"axioma", "sinumerik840dsl"})
+        {
+            auto p = input;
+            p.set("controller", controller);
+            const auto checked = pf::generate(p);
+            QVERIFY2(checked.ok(), checked.errors.isEmpty() ? "No result" : qPrintable(checked.errors.first().message));
+            auto stale = *checked.project;
+            auto& transitions = stale.programs.first().transitions;
+            auto transition = std::find_if(transitions.begin(), transitions.end(), [](const auto& t) {
+                return t.kind == "outer" && t.axialAllowance > 0;
+            });
+            QVERIFY(transition != transitions.end());
+            transition->axialAllowance += .125;
+            QCOMPARE(stale.ncRevision, checked.project->ncRevision);
+            QCOMPARE(stale.programs.first().text, checked.project->programs.first().text);
+            QVERIFY(pf::technologyCard(stale) != pf::technologyCard(*checked.project));
+            QTemporaryDir output;
+            QVERIFY(output.isValid());
+            QString error;
+            try
+            {
+                (void)pf::exportProject(stale, output.path());
+            }
+            catch (const std::runtime_error& failure)
+            {
+                error = QString::fromUtf8(failure.what());
+            }
+            QVERIFY2(error.contains("Результаты устарели"), qPrintable(error));
+            QVERIFY(QDir(output.path()).entryList(QDir::AllEntries | QDir::Hidden | QDir::NoDotAndDotDot).isEmpty());
+        }
+    }
+
     void manualRouteAndInstructions()
     {
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
@@ -4337,10 +4704,12 @@ class CoreTests final : public QObject
     void documentForms()
     {
         QVector<std::pair<QString, pf::Parameters>> variants;
-        variants.append({"default", pf::Parameters()});
         auto p = pf::Parameters();
+        QCOMPARE(p.s("controller"), QString("sinumerik840dsl"));
+        variants.append({"default", p});
+        p.set("controller", "axioma");
+        variants.append({"axioma", p});
         p.set("controller", "sinumerik840dsl");
-        variants.append({"sinumerik", p});
         p.set("autoBlankLength", false);
         p.set("autoBlankOverhang", false);
         p.set("blankLength", 180);

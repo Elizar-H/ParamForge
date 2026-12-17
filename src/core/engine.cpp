@@ -285,7 +285,15 @@ Generation generate(const Parameters& input)
                        .toUpper());
     if (!hasProfile(input))
         plans = {firstSetup(project.parameters, project.calculations), secondSetup(project.parameters, project.calculations)};
-    postprocess(plans, project);
+    try
+    {
+        postprocess(plans, project);
+    }
+    catch (const std::invalid_argument& error)
+    {
+        result.errors.append({"nc", QString::fromUtf8(error.what())});
+        return result;
+    }
     for (qsizetype i = 0; i < project.programs.size(); ++i)
     {
         auto& program = project.programs[i];

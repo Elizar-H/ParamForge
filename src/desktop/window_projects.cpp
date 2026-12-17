@@ -695,7 +695,21 @@ QString Window::choosePartPath(bool variant)
 }
 void Window::saveDialog(bool saveAs)
 {
-    if (!documentOpen || (!hasUnsavedChanges() && !saveAs) || !rejectedStep.isEmpty())
+    if (!documentOpen || !rejectedStep.isEmpty())
+        return;
+    if (saveAs)
+    {
+        // The size-based name must use the same edit that will go into the
+        // file, even when the shortcut fires before focus leaves the field.
+        commitFocusedInput();
+        documentation->commitEdit();
+        if (!invalidDraft.isEmpty())
+        {
+            showErrors(currentErrors());
+            return;
+        }
+    }
+    else if (!hasUnsavedChanges())
         return;
     const auto currentPath = windowFilePath();
     const bool variant = saveAs && !currentPath.isEmpty() && differentSizes(working, savedBase);

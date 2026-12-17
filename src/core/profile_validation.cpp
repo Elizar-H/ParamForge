@@ -213,19 +213,25 @@ QVector<Error> validateProfile(const Parameters& input, QVector<Plan>* plans)
             {
                 // Compare positions from the same measuring face. Beyond the closing
                 // section bore shoulders are fixed by the depths measured from the far face.
-                const bool extendsPastStart = j < closing ? bore.maximum[j + 1] > outside.minimum[i] + 1.e-8 :
-                                                            bore.farMin(j + 1) < outside.farMax(i) - 1.e-8;
-                const bool startsBeforeEnd = j <= closing ? bore.minimum[j] < outside.maximum[i + 1] - 1.e-8 :
-                                                            bore.farMax(j) > outside.farMin(i + 1) + 1.e-8;
+                const double endMargin = j < closing ? bore.maximum[j + 1] - outside.minimum[i]
+                                                      : outside.farMax(i) - bore.farMin(j + 1);
+                const double startMargin = j <= closing ? outside.maximum[i + 1] - bore.minimum[j]
+                                                         : bore.farMax(j) - outside.farMin(i + 1);
+                if (endMargin < -eps || startMargin < -eps)
+                    continue;
+                const bool openOverlap = endMargin > eps && startMargin > eps;
                 const auto& id = inner[j];
                 const auto& od = outer[i];
-                if (!extendsPastStart || !startsBeforeEnd)
-                    continue;
-                const auto wall = ((od.diameter.nominal + od.diameter.lower) -
-                                   (id.diameter.nominal + id.diameter.upper)) / 2;
-                if (wall <= 0.)
-                    report(id.id, "Отверстие пересекает наружную поверхность в пределах заданных допусков.");
-                else if (checkChamfers)
+                // At a common shoulder, adjacent annuli need positive radial overlap.
+                // Compare exact decimal limits so a roundoff residue is not a wall.
+                const auto wallTicks = dimensionTicks(od.diameter.nominal) + dimensionTicks(od.diameter.lower) -
+                                       dimensionTicks(id.diameter.nominal) - dimensionTicks(id.diameter.upper);
+                const double wall = wallTicks / 20000.;
+                if (wallTicks <= 0)
+                    report(id.id, openOverlap
+                        ? QStringLiteral("Отверстие пересекает наружную поверхность в пределах заданных допусков.")
+                        : QStringLiteral("На общем уступе не остаётся стенки между отверстием и наружным контуром в пределах заданных допусков."));
+                else if (checkChamfers && openOverlap)
                 {
                     // A long chamfer can extend beyond an opposite shoulder. On the far
                     // side of the closing bore, measure the depths from the other face.

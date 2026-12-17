@@ -1,5 +1,8 @@
 #include "postprocessor.h"
 #include <QCryptographicHash>
+#include <algorithm>
+#include <stdexcept>
+#include <unordered_map>
 
 namespace pf
 {
@@ -28,8 +31,15 @@ static Program programBody(const Plan& plan, const Calculations& c, bool siemens
                 number(c.targetCounterboreDiameter) + " L " + number(c.targetLength) + " h " +
                 number(c.targetCounterboreDepth));
     p.transitions = plan.transitions;
-    for (auto& t : p.transitions)
-        t.blocks.clear();
+    std::unordered_map<QString, qsizetype> transitionIndex;
+    transitionIndex.reserve(static_cast<std::size_t>(p.transitions.size()));
+    for (qsizetype i = 0; i < p.transitions.size(); ++i)
+    {
+        auto& step = p.transitions[i];
+        if (step.id.isEmpty() || !transitionIndex.emplace(step.id, i).second)
+            throw std::invalid_argument("Переход УП без номера или с повторяющимся номером.");
+        step.blocks.clear();
+    }
     int n = 0;
     for (const auto& i : plan.instructions)
     {
@@ -78,6 +88,8 @@ static Program programBody(const Plan& plan, const Calculations& c, bool siemens
             code = "M30";
             break;
         case InstructionKind::Motion:
+            if (i.motion.mode != "G0" && i.motion.mode != "G1")
+                throw std::invalid_argument("Неподдерживаемый режим движения в плане обработки.");
             code = i.motion.mode + " X" + number(i.motion.x) + " Z" + number(i.motion.z) +
                    (i.motion.feed ? " F" + number(*i.motion.feed) : "");
             break;
@@ -98,12 +110,13 @@ static Program programBody(const Plan& plan, const Calculations& c, bool siemens
             auto m = i.motion;
             m.line = n;
             p.moves.append(m);
-            for (auto& t : p.transitions)
-                if (t.id == m.transition)
-                {
-                    t.blocks.append(n);
-                    break;
-                }
+            // The approach and final parking rapids can be outside a transition.
+            if (m.transition.isEmpty() && m.mode == "G0")
+                continue;
+            const auto step = transitionIndex.find(m.transition);
+            if (step == transitionIndex.cend())
+                throw std::invalid_argument("Перемещение УП ссылается на отсутствующий переход.");
+            p.transitions[step->second].blocks.append(n);
         }
     }
     p.text = lines.join("\r\n") + "\r\n";
@@ -114,6 +127,8 @@ void postprocess(const QVector<Plan>& plans, Project& project)
 {
     const auto controller = project.parameters.s("controller");
     const bool siemens = controller == "sinumerik840dsl";
+    if (!siemens && controller != "axioma")
+        throw std::invalid_argument("Неизвестный профиль ЧПУ.");
     const QString heading = "PARAMFORGE " + QString(Version) + " - " + project.id;
     QCryptographicHash hash(QCryptographicHash::Sha256);
     const auto addField = [&](const QString& field)
@@ -124,22 +139,30 @@ void postprocess(const QVector<Plan>& plans, Project& project)
     };
     addField(controller);
     addField(heading);
-    project.programs.clear();
+    if (plans.isEmpty())
+        throw std::invalid_argument("В плане нет установов для выпуска УП.");
+    QVector<Program> programs;
+    programs.reserve(plans.size());
     for (const auto& plan : plans)
     {
+        if (plan.setup.id.isEmpty() ||
+            std::ranges::find(programs, plan.setup.id, &Program::setupId) != programs.end())
+            throw std::invalid_argument("Установ УП без номера или с повторяющимся номером.");
         auto program = programBody(plan, project.calculations, siemens);
         addField(program.setupId);
         addField(program.text);
-        project.programs.append(std::move(program));
+        programs.append(std::move(program));
     }
     // Both setups share one revision. The revision-bearing headers are added after hashing.
-    project.ncRevision = QString::fromLatin1(hash.result().toHex().left(16).toUpper());
-    const QString label = heading + " - NC REV " + project.ncRevision;
-    for (auto& program : project.programs)
+    const QString revision = QString::fromLatin1(hash.result().toHex().left(16).toUpper());
+    const QString label = heading + " - NC REV " + revision;
+    for (auto& program : programs)
     {
-        program.name = "PF_" + project.ncRevision + "_" + program.setupId;
+        program.name = "PF_" + revision + "_" + program.setupId;
         program.fileName = siemens ? program.name + ".MPF" : "УП_" + program.setupId + ".nc";
         program.text.prepend(siemens ? "; " + label + "\r\n" : "% " + program.name + "\r\n(" + label + ")\r\n");
     }
+    project.ncRevision = revision;
+    project.programs = std::move(programs);
 }
 } // namespace pf

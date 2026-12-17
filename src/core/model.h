@@ -76,6 +76,7 @@ struct Calculations
     double softJawPocketDiameter = 0, softJawPocketDepth = 0;
     double targetBodyDiameter = 0, targetFlangeWidth = 0;
     QJsonObject json() const;
+    bool operator==(const Calculations&) const = default;
 };
 struct Move
 {
@@ -84,6 +85,7 @@ struct Move
     int line = 0;
     std::optional<double> feed;
     double rpm = 0;
+    bool operator==(const Move&) const = default;
 };
 struct ParsedMove
 {
@@ -91,6 +93,7 @@ struct ParsedMove
     QString mode;
     int line = 0, physicalLine = 0, tool = 0;
     std::optional<double> feed, rpm;
+    bool operator==(const ParsedMove&) const = default;
 };
 struct Transition
 {
@@ -113,11 +116,13 @@ struct Transition
         double coordinate;
         int moveCount = 0;
         double cutMinutes = 0;
+        bool operator==(const Stroke&) const = default;
     };
     QVector<Stroke> strokes;
     int passCount() const { return int(strokes.isEmpty() ? passes.size() : strokes.size()); }
     QString sleeveSurface() const;
     double actualMaximumDepth() const;
+    bool operator==(const Transition&) const = default;
 };
 struct Operation
 {
@@ -132,6 +137,7 @@ struct Setup
     bool flipped = false;
     double stockFrontZ = 0, jawsFrontZ = 0, gripLength = 0;
     double gripDiameter = 0, rearZ = 0;
+    bool operator==(const Setup&) const = default;
 };
 enum class InstructionKind
 {
@@ -177,6 +183,7 @@ struct Verification
     QStringList errors;
     QVector<ParsedMove> moves;
     double cutMinutes = 0;
+    bool operator==(const Verification&) const = default;
 };
 struct Program
 {
@@ -185,6 +192,7 @@ struct Program
     QVector<Move> moves;
     QVector<Transition> transitions;
     Verification verification;
+    bool operator==(const Program&) const = default;
 };
 struct Project
 {
@@ -193,6 +201,8 @@ struct Project
     Calculations calculations;
     QVector<Operation> operations;
     QVector<Program> programs;
+    // Compare the working state, not its deliberately lossy compatibility JSON.
+    bool operator==(const Project&) const = default;
 };
 struct Generation
 {

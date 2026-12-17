@@ -1,17 +1,33 @@
 #include "verifier.h"
+#include "card_additions.h"
 #include "engine.h"
+#include "planning.h"
 #include "tooling.h"
 #include "turning_profile.h"
 #include <QMap>
 #include <QRegularExpression>
 #include <QSet>
 #include <cmath>
-#include <limits>
+#include <exception>
 
 namespace pf
 {
-static Verification verifyProgram(const QString& text, const Parameters& p, const Setup& setup,
-                                  const Plan* validatedPlan)
+static bool sameSetup(const Setup& a, const Setup& b)
+{
+    const auto near = [](double x, double y) { return std::abs(x - y) <= 1.e-8; };
+    return a.id == b.id && a.flipped == b.flipped && near(a.stockFrontZ, b.stockFrontZ)
+           && near(a.jawsFrontZ, b.jawsFrontZ) && near(a.gripLength, b.gripLength)
+           && near(a.gripDiameter, b.gripDiameter) && near(a.rearZ, b.rearZ);
+}
+
+static bool finiteSetup(const Setup& setup)
+{
+    return std::isfinite(setup.stockFrontZ) && std::isfinite(setup.jawsFrontZ) &&
+           std::isfinite(setup.gripLength) && std::isfinite(setup.gripDiameter) && std::isfinite(setup.rearZ);
+}
+
+static Verification verifyProgramImpl(const QString& text, const Parameters& p, const Setup& setup,
+                                      const Plan* validatedPlan)
 {
     Verification result;
     auto fail = [&](const QString& message)
@@ -24,21 +40,7 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
         result.ok = result.errors.isEmpty();
         return result;
     };
-    const auto profile = hasProfile(p) ? std::optional<TurningProfile>(profileOf(p)) : std::nullopt;
-    QVector<Plan> profilePlans;
-    if (!validatedPlan)
-    {
-        const auto toolErrors = profile ? validateProfile(p, &profilePlans) : validateToolSetup(p);
-        if (!toolErrors.isEmpty())
-        {
-            fail(toolErrors.first().message);
-            return finish();
-        }
-        for (const auto& plan : std::as_const(profilePlans))
-            if (plan.setup.id == setup.id)
-                validatedPlan = &plan;
-    }
-    if (text.trimmed().isEmpty() || text.size() > 1000000)
+    if (text.size() > 1000000 || text.trimmed().isEmpty())
     {
         fail("Пустая или слишком большая УП.");
         return finish();
@@ -49,7 +51,40 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
             fail("Для проверки нужны конечные параметры в рабочем диапазоне.");
             return finish();
         }
-    const bool siemens = p.s("controller") == "sinumerik840dsl";
+    const auto controller = p.s("controller");
+    const bool siemens = controller == "sinumerik840dsl";
+    if (!siemens && controller != "axioma")
+    {
+        fail("Неизвестный профиль ЧПУ.");
+        return finish();
+    }
+    if (!finiteSetup(setup) || setup.id != operationNumber(p, setup.flipped ? "020" : "010"))
+    {
+        fail("Некорректный установ УП.");
+        return finish();
+    }
+    const auto profile = hasProfile(p) ? std::optional<TurningProfile>(profileOf(p)) : std::nullopt;
+    QVector<Plan> profilePlans;
+    if (!validatedPlan)
+    {
+        const auto toolErrors = profile ? validateProfile(p, &profilePlans) : validateToolSetup(p);
+        if (!toolErrors.isEmpty())
+        {
+            fail(toolErrors.first().message);
+            return finish();
+        }
+        if (profile)
+        {
+            for (const auto& plan : std::as_const(profilePlans))
+                if (plan.setup.id == setup.id)
+                    validatedPlan = &plan;
+            if (!validatedPlan)
+            {
+                fail("В расчётном маршруте нет заданного установа УП.");
+                return finish();
+            }
+        }
+    }
     const auto c = calculate(p);
     if (!profile && !setup.flipped && c.cutLength > p.n("boringOverhang") - 5 + 1e-8)
     {
@@ -59,6 +94,19 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
     if (!profile && !setup.flipped && (p.n("stockBore") < boringTool(p).minBore || c.clearIn < boringTool(p).minBore))
     {
         fail("Отверстие с учётом отвода меньше допустимого для выбранной оправки.");
+        return finish();
+    }
+    std::optional<Plan> sleevePlan;
+    if (!validatedPlan)
+    {
+        // Verify the exact planned motion independently of the block numbers and
+        // comments. Do not call generate(): it invokes this verifier itself.
+        sleevePlan = setup.flipped ? secondSetup(p, c) : firstSetup(p, c);
+        validatedPlan = &*sleevePlan;
+    }
+    if (!sameSetup(setup, validatedPlan->setup))
+    {
+        fail("Параметры установа УП отличаются от расчётного плана.");
         return finish();
     }
     const auto configuredTool = [&](double t, double d)
@@ -85,11 +133,17 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
     const QSet<int> required = siemens ? QSet<int>{710, 18, 90, 97, 40, 54} : QSet<int>{21, 18, 90, 97, 40, 49, 80, 54};
     const QSet<int> allowedG = siemens ? QSet<int>{710, 18, 90, 94, 95, 97, 40, 54, 0, 1}
                                        : QSet<int>{21, 18, 10, 90, 94, 95, 97, 40, 43, 49, 80, 54, 0, 1};
-    const QSet<int> allowedM = siemens ? QSet<int>{3, 5, 8, 9, 30} : QSet<int>{3, 5, 6, 8, 9, 30, 66};
+    // The AxiOMA post uses a manual change. M6 is a machine-builder cycle,
+    // not an equivalent substitute for this generated program.
+    const QSet<int> allowedM = siemens ? QSet<int>{3, 5, 8, 9, 30} : QSet<int>{3, 5, 8, 9, 30, 66};
     QSet<int> preparation;
     QVector<int> cuttingTools;
     int lastN = -1, tool = 0, corrector = 0, feedMode = 0;
     std::optional<double> rpm, feed, xState, zState;
+    const auto parked = [&]
+    {
+        return xState && zState && std::abs(*xState - maxX) <= .000501 && std::abs(*zState - maxZ) <= .000501;
+    };
     bool spindle = false, coolant = false, coolantOff = false, stopped = false, ended = false, header = false,
          diameter = false, compensation = false, afterTool = false, blankDefined = false;
     static const QRegularExpression tokenPattern("([A-Z])([+-]?(?:\\d+(?:\\.\\d*)?|\\.\\d+))");
@@ -248,8 +302,7 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
         else
             lastN = static_cast<int>(n);
         const bool motion = gs.contains(0) || gs.contains(1);
-        const bool toolChange =
-            siemens ? (words.contains('T') || words.contains('D')) : (ms.contains(6) || ms.contains(66));
+        const bool toolChange = siemens ? (words.contains('T') || words.contains('D')) : ms.contains(66);
         const int spindleFeedGroup = int(gs.contains(94)) + int(gs.contains(95)) + int(gs.contains(97));
         if ((siemens && spindleFeedGroup > 1) || (gs.contains(0) && gs.contains(1)) || (gs.contains(80) && motion) ||
             (gs.contains(94) && gs.contains(95)) || (gs.contains(43) && gs.contains(49)) || ms.size() > 1)
@@ -326,6 +379,8 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
         {
             if (spindle || !stopped || feedMode != 94 || coolant || !coolantOff)
                 fail(label + "Смена инструмента требует G94, M9 и M5.");
+            if (tool != 0 && !parked())
+                fail(label + "Перед сменой инструмента нужен расчётный отвод по X и Z.");
             if (!configuredTool(words.value('T', 0), words.value('D', 0)))
             {
                 fail(label + "T/D не соответствуют инструментам в технологии.");
@@ -406,6 +461,8 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
         {
             if (spindle || !stopped || feedMode != 94 || coolant || !coolantOff)
                 fail(label + "Перед M30 требуются G94, M9 и M5.");
+            if (!parked())
+                fail(label + "Перед M30 нужен расчётный отвод по X и Z.");
             ended = true;
         }
     }
@@ -429,32 +486,35 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
     }
     else if (!setup.flipped)
         expectedTools.append({int(p.n("bodyToolNumber")), int(p.n("outerToolNumber")), int(p.n("boringToolNumber"))});
-    if (validatedPlan && profile)
+    if (validatedPlan)
     {
-        QMap<QString, const Transition*> checkedSteps;
-        for (const auto& t : validatedPlan->transitions)
-            if (t.endChamfer || t.kind == "drill" || t.kind == "outer" || t.kind == "groove")
-                checkedSteps.insert(t.id, &t);
         qsizetype i = 0;
+        int expectedTool = 0;
         bool mismatch = false;
         for (const auto& instruction : validatedPlan->instructions)
         {
+            if (instruction.kind == InstructionKind::Tool)
+                expectedTool = instruction.tool;
             if (instruction.kind != InstructionKind::Motion)
                 continue;
             const auto& expected = instruction.motion;
-            const auto* step = checkedSteps.value(expected.transition);
-            if (step && i < result.moves.size())
+            if (i < result.moves.size())
             {
                 const auto& actual = result.moves.at(i);
-                if (actual.tool != step->tool.mid(1).toInt() || actual.mode != expected.mode ||
-                    std::abs(actual.x - expected.x) > .000501 || std::abs(actual.z - expected.z) > .000501 ||
-                    (expected.feed && (actual.feed != expected.feed || actual.rpm != expected.rpm)))
+                const bool sameCut = expected.mode != "G1" ||
+                    (actual.feed && actual.rpm && expected.feed && std::abs(*actual.feed - *expected.feed) <= 1.e-9 &&
+                     std::abs(*actual.rpm - expected.rpm) <= 1.e-9);
+                // PlanBuilder has already rounded coordinates for posting;
+                // keep only floating-point comparison slack, not a second
+                // geometric tolerance on the posted motion itself.
+                if (actual.tool != expectedTool || actual.mode != expected.mode ||
+                    std::abs(actual.x - expected.x) > 1.e-9 || std::abs(actual.z - expected.z) > 1.e-9 ||
+                    !sameCut)
                 {
-                    const auto action = step->endChamfer ? "снятия фаски" :
-                                        step->kind == "drill" ? "сверления" :
-                                        step->kind == "groove" ? "точения канавки" : "наружного точения";
-                    fail(QString("Строка %1. Движение или режим %2 в переходе %3 отличается от расчёта.")
-                             .arg(actual.physicalLine).arg(action, expected.transition));
+                    const auto location = expected.transition.isEmpty() ? QString("подходе или отводе") :
+                                                                          QString("переходе %1").arg(expected.transition);
+                    fail(QString("Строка %1. Движение или режим в %2 отличается от расчёта.")
+                             .arg(actual.physicalLine).arg(location));
                     mismatch = true;
                     break;
                 }
@@ -474,6 +534,19 @@ static Verification verifyProgram(const QString& text, const Parameters& p, cons
     if (!std::isfinite(result.cutMinutes))
         fail("Неконечное время G1.");
     return finish();
+}
+
+static Verification verifyProgram(const QString& text, const Parameters& p, const Setup& setup,
+                                  const Plan* validatedPlan)
+{
+    try
+    {
+        return verifyProgramImpl(text, p, setup, validatedPlan);
+    }
+    catch (const std::exception& error)
+    {
+        return {false, {"Не удалось проверить УП: " + QString::fromUtf8(error.what())}};
+    }
 }
 
 Verification verify(const QString& text, const Parameters& p, const Setup& setup)

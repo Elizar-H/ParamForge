@@ -7673,6 +7673,68 @@ class UiTests final : public QObject
         }
     }
 
+    void saveAsUsesPendingSurfaceDimension()
+    {
+        QTemporaryDir tmp;
+        QVERIFY(tmp.isValid());
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const auto base = tmp.filePath("Base.pfpart");
+        const auto copy = tmp.filePath("Copy.pfpart");
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        QTRY_VERIFY(w.isReady());
+        QVERIFY(w.saveProject(base));
+        const auto before = pf::profileOf(w.parameters());
+        const auto id = before.inner.first().id;
+        QCOMPARE(before.land(id)->diameter.nominal, 47.3);
+
+        w.selectMachiningSection(2);
+        auto* tech = w.findChild<pf::ui::ProfileView*>("profileTechnology");
+        QVERIFY(tech);
+        auto* tools = tech->findChild<QTableWidget*>("profileToolLibrary");
+        auto* uses = tech->findChild<QTableWidget*>("toolSurfaces");
+        auto* saveAs = w.findChild<QAction*>("saveProjectAs");
+        auto* save = w.findChild<QAction*>("saveProject");
+        QVERIFY(tools && uses && saveAs && save && saveAs->isEnabled() && !save->isEnabled());
+        tools->setCurrentCell(toolRow(tools, "boring"), 0);
+        QTRY_COMPARE(uses->rowCount(), 2);
+        const int row = toolRow(uses, id);
+        QVERIFY(row >= 0);
+        auto* item = uses->item(row, 2);
+        QVERIFY(item);
+        uses->scrollToItem(item);
+        const auto center = uses->visualItemRect(item).center();
+        QTest::mouseClick(uses->viewport(), Qt::LeftButton, Qt::NoModifier, center);
+        QTest::mouseDClick(uses->viewport(), Qt::LeftButton, Qt::NoModifier, center);
+        auto* field = qobject_cast<QLineEdit*>(QApplication::focusWidget());
+        QVERIFY(field && field->objectName() == "toolSurfaceEdit");
+        QTest::keyClicks(field, "48,5");
+        QCOMPARE(field->text(), QString("48,5"));
+        QCOMPARE(pf::profileOf(w.parameters()).land(id)->diameter.nominal, 47.3);
+
+        const bool previous = QApplication::testAttribute(Qt::AA_DontUseNativeDialogs);
+        QApplication::setAttribute(Qt::AA_DontUseNativeDialogs);
+        const auto restore = qScopeGuard([&] { QApplication::setAttribute(Qt::AA_DontUseNativeDialogs, previous); });
+        QString title, selectedFile;
+        QTimer::singleShot(0, &w, [&]
+        {
+            if (auto* dialog = qobject_cast<QFileDialog*>(QApplication::activeModalWidget()))
+            {
+                title = dialog->windowTitle();
+                selectedFile = QFileInfo(dialog->selectedFiles().value(0)).fileName();
+                dialog->selectFile(copy);
+                QMetaObject::invokeMethod(dialog, "accept", Qt::QueuedConnection);
+            }
+        });
+        QTest::keyClick(field, Qt::Key_S, Qt::ControlModifier | Qt::ShiftModifier);
+        QVERIFY2(QFile::exists(copy), qPrintable("Save As did not write the copy; dialog title: " + title));
+        QCOMPARE(pf::profileOf(pf::readPartFile(copy).parameters).land(id)->diameter.nominal, 48.5);
+        QCOMPARE(pf::profileOf(pf::readPartFile(base).parameters).land(id)->diameter.nominal, 47.3);
+        QCOMPARE(title, QString("Сохранить исполнение"));
+        QVERIFY2(selectedFile.endsWith(" 116 мм.pfpart"), qPrintable(selectedFile));
+    }
+
     void toolSurfaceEditing()
     {
         QTemporaryDir tmp;
@@ -9208,6 +9270,50 @@ class UiTests final : public QObject
             }
         }
     }
+    void editedEqualDiametersKeepQuarterSectionCap()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QVERIFY(w.openProject(root.filePath("Модели/Втулка с расточкой 28 мм.step")));
+        const auto original = pf::profileOf(w.parameters());
+        QCOMPARE(original.outer.size(), 2);
+        QCOMPARE(original.outer.first().diameter.nominal, 100.);
+        QCOMPARE(original.outer.last().diameter.nominal, 120.);
+        const auto flange = original.outer.last().id;
+        auto* input = profileEditor(w, flange + "/diameter");
+        QVERIFY(input);
+        input->nominal->setFocus();
+        input->nominal->selectAll();
+        QTest::keyClicks(input->nominal, "100");
+        QTest::keyClick(input->nominal, Qt::Key_Return);
+        const auto edited = pf::profileOf(w.parameters());
+        QCOMPARE(edited.outer.size(), 2);
+        QCOMPARE(edited.outer.last().id, flange);
+        QCOMPARE(edited.outer.last().diameter.nominal, 100.);
+        QCOMPARE(edited.total(), 116.);
+
+        auto* part = w.findChild<pf::ui::ProfileView*>("profilePart");
+        QVERIFY(part);
+        auto* switch3D = part->findChild<QToolButton*>("profileview3D");
+        auto* section = part->findChild<QAction*>("profilemodelSection");
+        auto* model = part->findChild<pf::ui::Part3D*>();
+        QVERIFY(switch3D && section && model);
+        QTest::mouseClick(switch3D, Qt::LeftButton);
+        QTRY_VERIFY(model->isVisible() && model->isValid());
+        model->resetView();
+        model->setSurfacePicking(true);
+        section->setChecked(true);
+        QVERIFY(!model->grabFramebuffer().isNull());
+
+        // The visible cut face must occlude the cylinder behind it. The two
+        // equal-diameter lands must nevertheless retain distinct pick IDs.
+        const auto proj = model->setupProjection();
+        QCOMPARE(model->surfaceAt(proj.map(QPointF(-56, -43))), original.outer.first().id);
+        QCOMPARE(model->surfaceAt(proj.map(QPointF(-110, -43))), flange);
+        QCOMPARE(model->surfaceAt(proj.map(QPointF(-56, 43))), QString());
+    }
+
     void themeAnd3D()
     {
         pf::ui::Window w;

@@ -538,9 +538,20 @@ void Part3D::rebuild()
             vertices.append({b, normal});
             vertices.append({c, normal});
         };
+        // Keep equal-diameter lands distinct in the revolved surface mesh.
+        // Their shared station is duplicated in the outline, but an identical
+        // candidate vertex would block an ear of the section cap.
+        const auto samePoint = [&](int lhs, int rhs)
+        {
+            return profile[lhs].x() == profile[rhs].x() && profile[lhs].y() == profile[rhs].y();
+        };
         QVector<int> indices;
+        indices.reserve(profile.size());
         for (int i = 0; i < profile.size(); ++i)
-            indices.append(i);
+            if (indices.isEmpty() || !samePoint(indices.last(), i))
+                indices.append(i);
+        if (indices.size() > 1 && samePoint(indices.first(), indices.last()))
+            indices.removeLast();
         const auto cross = [](const QPointF& a, const QPointF& b, const QPointF& c)
         { return (b.x() - a.x()) * (c.y() - a.y()) - (b.y() - a.y()) * (c.x() - a.x()); };
         double area = 0;
