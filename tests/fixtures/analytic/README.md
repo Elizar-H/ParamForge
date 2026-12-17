@@ -5,3 +5,17 @@
 - Pinned SHA-256: `0b97b2d51fed0a10a7b0c0ec6487d67c9ff2fb6349c462c3964815e238742146`.
 - Expected read-only local meridian detail (Z, R), in mm: start (0, 22), end (−2, 20), center (−2, 22), signed sweep −π/2. The plane Z=0 is local to the detail, not the machining datum.
 - A correctly recognized detail remains a rejected STEP **for calculation, project conversion and program export**. This fixture is intentionally outside of the production linear model catalog.
+
+The separate shaft-r15-qualification.step is a generated, non-production
+L70 shaft: R18 at the narrow end, a concave quarter R1.5 shoulder, and
+R27 over its last 36 mm. Directed fillet (Z,R), in CAD-end coordinates:
+(-32.5,18) to (-34,19.5), center (-32.5,19.5), sweep -pi/2.
+The OCCT 8.0.1 full revolution has one exact STEP torus, coaxial
+cylinders and transverse planes. Independent volume:
+pi*(37346.625 - 21.9375*pi) = 117111.36828982402 mm³.
+
+- Pinned SHA-256: dba3817a6cfa19bd510143e3d4093c6651008c993e31ce31bb53104bafb6d1d4.
+- This is not a measured stock, workholding or tooling installation.
+  Synthetic premises for the two setups are explicit in the offline
+  qualification test. The desktop still admits only CAD view/edit,
+  draft and rebuild here, not production generation or publication.

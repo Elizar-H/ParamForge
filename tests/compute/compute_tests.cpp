@@ -26,6 +26,11 @@
 #include "compute/profile_setup.h"
 #include "compute/profile_preparation.h"
 #include "compute/profile_prepare.h"
+#include "compute/qualified_arc_clearance.h"
+#include "compute/qualified_arc_identity.h"
+#include "compute/qualified_arc_plan.h"
+#include "compute/qualified_arc_post.h"
+#include "compute/qualified_arc_verify.h"
 #include "compute/sha256.h"
 #include "compute/stock_setup.h"
 #include "compute/sleeve_readiness.h"
@@ -376,6 +381,10 @@ void stockAgainstUnitCells()
 #include "linear_rejects_arcs_tests.inc"
 #include "nc_circular_candidate_tests.inc"
 #include "nc_circular_verification_tests.inc"
+#include "qualified_arc_post_tests.inc"
+#include "qualified_arc_verify_tests.inc"
+#include "qualified_arc_plan_tests.inc"
+#include "qualified_arc_clearance_tests.inc"
 #include "nc_verify_context_tests.inc"
 #include "legacy_wire_e2e_tests.inc"
 #include "legacy_tooling_tests.inc"
@@ -427,6 +436,10 @@ int main()
     run("linear NC mode refuses arc words without cutting", linearReaderRejectsArcs);
     run("isolated exact-lattice circular wire candidates", ncCircularCandidate);
     run("independent circular wire verification", ncCircularVerification);
+    run("two whole offline arc programs and revision", qualifiedArcPost);
+    run("independent whole offline arc program replay", qualifiedArcVerify);
+    run("isolated physical arc job planning", qualifiedArcPlanning);
+    run("continuous offline nose, holder and jaw clearance", qualifiedArcClearance);
     run("finite NC verification context", ncVerifyContextSanity);
     run("fixed sleeve native planning, posting and verification", legacyWireEndToEnd);
     run("profile geometry tolerance validation", profileGeometryValidation);

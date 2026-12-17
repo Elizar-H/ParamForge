@@ -17184,6 +17184,9 @@ class UiTests final : public QObject
             }
         }
     }
+  private Q_SLOTS:
+    void finalBaselineTabsCapture();
 };
+#include "final_tabs_capture.inc"
 QTEST_MAIN(UiTests)
 #include "ui_tests.moc"

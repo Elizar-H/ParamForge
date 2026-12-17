@@ -58,11 +58,22 @@ if(MSVC)
 endif()
 
 if(BUILD_TESTING)
-    add_executable(ParamForge.Compute.Tests
-        # Experimental controller wire is test-only until its independent gate.
+    # An explicitly isolated engineering qualification, not the desktop
+    # release engine, schema, or an authorization to run a machine.
+    add_library(ParamForge.OfflineQualification STATIC
         nc_circular_candidate.h nc_circular_candidate.cpp
         nc_circular_verification.h nc_circular_verification.cpp
         meridian_finish_trial.h meridian_finish_trial.cpp
+        qualified_arc_job.h
+        qualified_arc_identity.h qualified_arc_identity.cpp
+        qualified_arc_post.h qualified_arc_post.cpp
+        qualified_arc_verify.h qualified_arc_verify.cpp
+        qualified_arc_plan.h qualified_arc_plan.cpp
+        qualified_arc_clearance.h qualified_arc_clearance.cpp)
+    target_link_libraries(ParamForge.OfflineQualification PUBLIC ParamForge.Compute)
+    set_target_properties(ParamForge.OfflineQualification PROPERTIES FOLDER "Tests"
+        AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)
+    add_executable(ParamForge.Compute.Tests
         ../../tests/compute/compute_tests.cpp
         ../../tests/compute/geometry_tests.inc
         ../../tests/compute/meridian_curve_tests.inc
@@ -80,6 +91,10 @@ if(BUILD_TESTING)
         ../../tests/compute/linear_rejects_arcs_tests.inc
         ../../tests/compute/nc_circular_candidate_tests.inc
         ../../tests/compute/nc_circular_verification_tests.inc
+        ../../tests/compute/qualified_arc_post_tests.inc
+        ../../tests/compute/qualified_arc_verify_tests.inc
+        ../../tests/compute/qualified_arc_plan_tests.inc
+        ../../tests/compute/qualified_arc_clearance_tests.inc
         ../../tests/compute/nc_verify_context_tests.inc
         ../../tests/compute/legacy_wire_e2e_tests.inc
         ../../tests/compute/legacy_tooling_tests.inc
@@ -99,10 +114,11 @@ if(BUILD_TESTING)
         ../../tests/compute/prepared_timing_guards_tests.inc
         ../../tests/compute/fixtures/profile_step_fixtures.h
         ../../tests/compute/fixtures/profile_plan_oracle.h)
-    target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.Compute)
+    target_link_libraries(ParamForge.Compute.Tests PRIVATE ParamForge.OfflineQualification)
     set_target_properties(ParamForge.Compute.Tests PROPERTIES FOLDER "Tests"
         AUTOMOC OFF AUTOUIC OFF AUTORCC OFF CXX_EXTENSIONS OFF)
     if(MSVC)
+        target_compile_options(ParamForge.OfflineQualification PRIVATE /utf-8 /W4 /permissive-)
         target_compile_options(ParamForge.Compute.Tests PRIVATE /utf-8 /W4 /permissive-)
     endif()
     add_test(NAME compute COMMAND ParamForge.Compute.Tests)

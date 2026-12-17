@@ -2,6 +2,11 @@
 #include "core/tooling.h"
 #include "core/turning_profile.h"
 #include "projects.h"
+#include "qualified_arc_cards.h"
+#ifdef PARAMFORGE_OFFLINE_QUALIFICATION_TESTS
+#include <QByteArrayView>
+#include <QCryptographicHash>
+#endif
 #include <QMap>
 #include <QSet>
 #include <QXmlStreamWriter>
@@ -355,7 +360,8 @@ void table(QXmlStreamWriter& w, const Table& t)
     }
     w.writeEndElement();
 }
-QByteArray package(const Project& project, const QString& title, const QVector<Page>& pages)
+QByteArray package(const QString& documentId, const QString& revision, const QString& title,
+                   const QVector<Page>& pages, bool omitEmptyTop = false)
 {
     QByteArray document;
     QXmlStreamWriter w(&document);
@@ -366,9 +372,10 @@ QByteArray package(const Project& project, const QString& title, const QVector<P
     for (qsizetype i = 0; i < pages.size(); ++i)
     {
         const auto& p = pages[i];
-        paragraph(w, p.standard + "     Форма " + p.form + " САПР     Ревизия УП " + project.ncRevision, 14, false,
+        paragraph(w, p.standard + "     Форма " + p.form + " САПР     Ревизия УП " + revision, 14, false,
                   i > 0, 100, true, mm(4.25));
-        table(w, p.top);
+        if (!omitEmptyTop || !p.top.rows.isEmpty())
+            table(w, p.top);
         table(w, p.card);
     }
     paragraph(w, "", 2);
@@ -404,7 +411,7 @@ QByteArray package(const Project& project, const QString& title, const QVector<P
     prop.writeNamespace("http://purl.org/dc/elements/1.1/", "dc");
     prop.writeTextElement("dc:title", title);
     prop.writeTextElement("dc:creator", "ParamForge");
-    prop.writeTextElement("dc:description", "Вариант " + project.id + ". Ревизия УП " + project.ncRevision);
+    prop.writeTextElement("dc:description", "Вариант " + documentId + ". Ревизия УП " + revision);
     prop.writeEndElement();
     prop.writeEndDocument();
     mz_zip_archive zip{};
@@ -620,7 +627,7 @@ QByteArray routeCard(const Project& project)
         bottom(card, "МК", "Маршрутная карта", index);
         pages.append(std::move(pageData));
     }
-    return package(project, "Маршрутная карта", pages);
+    return package(project.id, project.ncRevision, "Маршрутная карта", pages);
 }
 QByteArray technologyCard(const Project& project)
 {
@@ -762,7 +769,182 @@ QByteArray technologyCard(const Project& project)
             pages.append(std::move(data));
         }
     }
-    return package(project, "Операционные карты " + project.programs.first().setupId + " и " +
+    return package(project.id, project.ncRevision, "Операционные карты " + project.programs.first().setupId + " и " +
                                 project.programs.last().setupId, pages);
 }
+
+#ifdef PARAMFORGE_OFFLINE_QUALIFICATION_TESTS
+namespace
+{
+namespace qarc = compute::qualified_job;
+
+QString qualificationDecimal(double value, int digits)
+{
+    return QString::number(value, 'f', digits).replace('.', ',');
+}
+QString qualificationPoint(compute::XzTickPoint value)
+{
+    constexpr auto rate = static_cast<double>(compute::ArcPhysicalTicksPerMillimetre);
+    return qualificationDecimal(static_cast<double>(value.z) / rate, 5) + " / " +
+           qualificationDecimal(static_cast<double>(value.r) / rate, 5);
+}
+QString qualificationHash(const std::string& bytes)
+{
+    const auto digest = QCryptographicHash::hash(QByteArrayView(bytes.data(), qsizetype(bytes.size())),
+                                                  QCryptographicHash::Sha256);
+    return QString::fromLatin1(digest.toHex());
+}
+
+QString qualificationController(compute::XzArcContract controller)
+{
+    switch (controller)
+    {
+    case compute::XzArcContract::Axioma67014RelativeIK: return QStringLiteral("AxiOMA Control 6.7.014");
+    case compute::XzArcContract::Siemens840Dsl491RelativeIK: return QStringLiteral("SINUMERIK 840D sl 4.91");
+    default: throw std::runtime_error("Недопустимый диалект квалификационного комплекта.");
+    }
+}
+
+QString qualificationMotion(qarc::MotionKind kind, bool anchor)
+{
+    switch (kind)
+    {
+    case qarc::MotionKind::Rapid: return anchor ? QStringLiteral("Опора G0") : QStringLiteral("G0");
+    case qarc::MotionKind::Line: return QStringLiteral("G1");
+    case qarc::MotionKind::CircularCw: return QStringLiteral("G2");
+    case qarc::MotionKind::CircularCcw: return QStringLiteral("G3");
+    }
+    throw std::runtime_error("Неизвестный вид проверенного движения.");
+}
+QString qualificationPassage(qarc::Passage kind)
+{
+    switch (kind)
+    {
+    case qarc::Passage::Park: return QStringLiteral("Парковка");
+    case qarc::Passage::Air: return QStringLiteral("Подвод/отвод");
+    case qarc::Passage::Cut: return QStringLiteral("Резание");
+    }
+    throw std::runtime_error("Неизвестная роль проверенного движения.");
+}
+
+void qualificationLine(Table& table, const QString& text, int font = 18)
+{
+    row(table, 8.5, {{286, text, false, font, {}, false, false, true}});
+}
+
+Page qualificationPage(const QString& form, const QString& name, const qarc::Plan& plan)
+{
+    Page data;
+    data.standard = QStringLiteral("ОФЛАЙН-КВАЛИФИКАЦИЯ. НЕ ДЛЯ СТАНКА.");
+    data.form = form;
+    data.top.visible = false;
+    qualificationLine(data.card, name, 25);
+    qualificationLine(data.card, QStringLiteral("Заявленный испытательный образец (предварительно обточенная заготовка): ") +
+                                 QString::fromStdString(plan.qualificationId));
+    qualificationLine(data.card, QStringLiteral("Объём проверки: статическое сопоставление обеих УП с заданными движениями. Станок и оснастка не проверены."), 16);
+    return data;
+}
+
+QString qualificationTool(const qarc::Setup& setup)
+{
+    return QString("T%1 / D%2").arg(setup.tool).arg(setup.corrector);
+}
+
+bool qualificationArc(qarc::MotionKind kind)
+{
+    return kind == qarc::MotionKind::CircularCw || kind == qarc::MotionKind::CircularCcw;
+}
+} // namespace
+
+std::array<QByteArray, 2> qualificationCards(const qarc::Plan& plan, const qarc::Programs& programs,
+                                             const qarc::Verification& supplied)
+{
+    // The test-only atomic publisher independently verifies both exact raw
+    // program bodies and their revision before calling this storage adapter.
+    // Do not link the verifier into the legacy Word/PartFile object.
+    const auto digestSpelling = [](const std::string& value, std::size_t width, bool upper = false) {
+        return value.size() == width && std::ranges::all_of(value, [upper](unsigned char ch) {
+            return (ch >= '0' && ch <= '9') || (upper ? ch >= 'A' && ch <= 'F' : ch >= 'a' && ch <= 'f');
+        });
+    };
+    if (!supplied || !digestSpelling(programs.revision, 16, true) || !digestSpelling(plan.sourceSha256, 64) ||
+        !digestSpelling(plan.evidenceSha256, 64) || plan.qualificationId.empty() || plan.qualificationId.size() > 64 ||
+        !std::ranges::all_of(plan.qualificationId, [](unsigned char ch) {
+            return (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'z') || ch == '-' || ch == '.';
+        }))
+        throw std::runtime_error("Для квалификационных карт отсутствует проверенный комплект или его идентификатор.");
+    const auto& verified = supplied;
+    for (std::size_t i = 0; i < plan.setups.size(); ++i)
+        if (programs.text[i].empty() || plan.setups[i].id != (i == 0 ? "010" : "020") ||
+            verified.moves[i].empty() || verified.moves[i] != plan.setups[i].moves ||
+            !std::isfinite(verified.cuttingMinutes[i]) || verified.cuttingMinutes[i] <= 0.)
+            throw std::runtime_error("Для квалификационной карты не подтверждены движения и время резания.");
+
+    const auto id = QString::fromStdString(plan.qualificationId);
+    const auto revision = QString::fromStdString(programs.revision);
+    const auto controller = qualificationController(plan.controller);
+    const QStringList programDigests{qualificationHash(programs.text[0]), qualificationHash(programs.text[1])};
+    auto route = qualificationPage(QStringLiteral("МК-КВ"), QStringLiteral("Маршрутная карта испытательного образца"), plan);
+    qualificationLine(route.card, QStringLiteral("SHA-256 исходного STEP: ") + QString::fromStdString(plan.sourceSha256));
+    qualificationLine(route.card, QStringLiteral("SHA-256 квалификационного свидетельства: ") + QString::fromStdString(plan.evidenceSha256));
+    const QVector<double> routeWidths{22,33,64,43,30,31,31,32};
+    columns(route.card, routeWidths,
+            {"Установ", "Переход", "Диалект УП", "Инструмент", "n, об/мин", "Рез. ходов", "Дуг", "t рез., мин"}, 8.5);
+    for (std::size_t i = 0; i < plan.setups.size(); ++i)
+    {
+        const auto& setup = plan.setups[i];
+        const auto& moves = verified.moves[i];
+        const auto cuts = std::ranges::count_if(moves, [](const qarc::Intent& m) { return m.passage == qarc::Passage::Cut; });
+        const auto arcs = std::ranges::count_if(moves, [](const qarc::Intent& m) { return qualificationArc(m.kind); });
+        columns(route.card, routeWidths,
+                {QString::fromStdString(setup.id), QString::fromStdString(setup.transition), controller, qualificationTool(setup),
+                 QString::number(setup.rpm), QString::number(qlonglong(cuts)), QString::number(qlonglong(arcs)),
+                 qualificationDecimal(verified.cuttingMinutes[i], 6)}, 8.5, false, 18);
+    }
+    for (std::size_t i = 0; i < plan.setups.size(); ++i)
+        qualificationLine(route.card, QStringLiteral("УП %1, SHA-256: %2")
+            .arg(QString::fromStdString(plan.setups[i].id), programDigests[qsizetype(i)]));
+    qualificationLine(route.card, QStringLiteral("Время резания рассчитано только по проверенным участкам, не является нормой времени."), 16);
+    bottom(route.card, QStringLiteral("МК"), QStringLiteral("Маршрутная карта. Только для испытания"), 1);
+
+    constexpr std::size_t perPage = 11;
+    const QVector<double> moveWidths{13,31,26,56,56,50,24,30};
+    QVector<Page> operations;
+    for (std::size_t i = 0; i < plan.setups.size(); ++i)
+    {
+        const auto& setup = plan.setups[i];
+        const auto& moves = verified.moves[i];
+        const auto setupName = QString::fromStdString(setup.id);
+        for (std::size_t begin = 0; begin < moves.size(); begin += perPage)
+        {
+            auto data = qualificationPage(QStringLiteral("ОК-КВ"), QStringLiteral("Операционная карта. Установ ") + setupName, plan);
+            qualificationLine(data.card, QStringLiteral("Переход %1 | %2 | %3 | %4 об/мин | время резания %5 мин")
+                .arg(QString::fromStdString(setup.transition), controller, qualificationTool(setup), QString::number(setup.rpm),
+                     qualificationDecimal(verified.cuttingMinutes[i], 6)));
+            qualificationLine(data.card, QStringLiteral("УП %1, SHA-256: %2").arg(setupName, programDigests[qsizetype(i)]), 16);
+            qualificationLine(data.card, QStringLiteral("SHA-256 исходного STEP: ") + QString::fromStdString(plan.sourceSha256), 16);
+            qualificationLine(data.card, QStringLiteral("SHA-256 квалификационного свидетельства: ") +
+                              QString::fromStdString(plan.evidenceSha256), 16);
+            qualificationLine(data.card, QStringLiteral("Z и R показаны в мм для точки инструмента. R обозначает радиус, а не X в тексте УП."), 16);
+            columns(data.card, moveWidths,
+                    {"№", "Движение", "Участок", "Из (Z / R), мм", "В (Z / R), мм", "Центр (Z / R), мм", "S, мм/об", "n, об/мин"}, 8.5);
+            for (std::size_t j = begin; j < std::min(begin + perPage, moves.size()); ++j)
+            {
+                const auto& m = moves[j];
+                columns(data.card, moveWidths,
+                        {QString::number(qulonglong(j + 1)), qualificationMotion(m.kind, j == 0), qualificationPassage(m.passage),
+                         qualificationPoint(m.from), qualificationPoint(m.to), qualificationArc(m.kind) ? qualificationPoint(m.center) : QString(),
+                         m.feedQTicks > 0 ? qualificationDecimal(static_cast<double>(m.feedQTicks) /
+                                                                 static_cast<double>(compute::ArcWireTicksPerMillimetre), 4) : QString(),
+                         m.passage == qarc::Passage::Cut ? QString::number(setup.rpm) : QString()}, 8.5, false, 18);
+            }
+            bottom(data.card, QStringLiteral("ОК"), QStringLiteral("Операционная карта. Установ ") + setupName,
+                   static_cast<int>(operations.size() + 1));
+            operations.append(std::move(data));
+        }
+    }
+    return {package(id, revision, QStringLiteral("Маршрутная карта. Офлайн-квалификация"), {route}, true),
+            package(id, revision, QStringLiteral("Операционная карта. Офлайн-квалификация"), operations, true)};
+}
+#endif
 } // namespace pf

@@ -77,6 +77,9 @@ class CoreTests final : public QObject
     void analyticStepPreviewCannotRelease();
     void fullAnalyticStepCannotRelease();
     void analyticStepCopyPreservesExactCurve();
+#ifdef PARAMFORGE_OFFLINE_QUALIFICATION_TESTS
+    void offlineArcQualificationPublishesWholeVerifiedKit();
+#endif
     void analyticDraftRetainsSourceAndEdit();
     void verifierRejectsUnsafeVariants()
     {
@@ -4850,5 +4853,8 @@ class CoreTests final : public QObject
 #include "step_analytic_profile_ingress_tests.inc"
 #include "step_analytic_copy_tests.inc"
 #include "step_analytic_draft_tests.inc"
+#ifdef PARAMFORGE_OFFLINE_QUALIFICATION_TESTS
+#include "offline_arc_qualification_tests.inc"
+#endif
 QTEST_GUILESS_MAIN(CoreTests)
 #include "core_tests.moc"
