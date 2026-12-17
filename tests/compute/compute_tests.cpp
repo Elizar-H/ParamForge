@@ -7,9 +7,12 @@
 #include "compute/legacy_prepare.h"
 #include "compute/meridian_curve.h"
 #include "compute/meridian_profile.h"
+#include "compute/meridian_fillet_edit.h"
+#include "compute/meridian_finish_trial.h"
 #include "compute/legacy_planning.h"
 #include "compute/nc_post.h"
 #include "compute/nc_circular_candidate.h"
+#include "compute/nc_circular_verification.h"
 #include "compute/nc_verify.h"
 #include "compute/nc_words.h"
 #include "compute/numerics.h"
@@ -361,6 +364,8 @@ void stockAgainstUnitCells()
 #include "geometry_tests.inc"
 #include "meridian_curve_tests.inc"
 #include "meridian_profile_tests.inc"
+#include "meridian_fillet_edit_tests.inc"
+#include "meridian_finish_trial_tests.inc"
 #include "stock_setup_tests.inc"
 #include "sleeve_readiness_tests.inc"
 #include "tolerance_math_tests.inc"
@@ -370,6 +375,7 @@ void stockAgainstUnitCells()
 #include "nc_verify_tests.inc"
 #include "linear_rejects_arcs_tests.inc"
 #include "nc_circular_candidate_tests.inc"
+#include "nc_circular_verification_tests.inc"
 #include "nc_verify_context_tests.inc"
 #include "legacy_wire_e2e_tests.inc"
 #include "legacy_tooling_tests.inc"
@@ -420,6 +426,7 @@ int main()
     run("NC modal verification", ncVerifyModal);
     run("linear NC mode refuses arc words without cutting", linearReaderRejectsArcs);
     run("isolated exact-lattice circular wire candidates", ncCircularCandidate);
+    run("independent circular wire verification", ncCircularVerification);
     run("finite NC verification context", ncVerifyContextSanity);
     run("fixed sleeve native planning, posting and verification", legacyWireEndToEnd);
     run("profile geometry tolerance validation", profileGeometryValidation);
@@ -427,6 +434,8 @@ int main()
     run("profile shape checks and ordered editor diagnostics", profileShapeReadiness);
     run("exact analytic meridian lines, circular arcs and reflections", meridianCurves);
     run("closed analytic meridians and continuous wall proof", meridianProfiles);
+    run("transactional native analytic fillet radius", meridianFilletEdit);
+    run("isolated analytic tool-center finish trace", meridianFinishTrial);
     run("profile setup access and stable cut order", profileRoute);
     run("default route, first-end reversal, and initial drill", profileRouteDefaults);
     run("shared bore-end and virtual tip reach", borePassMath);

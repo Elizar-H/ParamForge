@@ -4766,6 +4766,253 @@ class UiTests final : public QObject
         QTRY_VERIFY(w.isReady());
         QCOMPARE(w.parameters().json(), previous);
     }
+    void stepRadiusTrialIsLocalAndTransactional()
+    {
+        const auto input = QFINDTESTDATA("fixtures/analytic/shaft-r2.step");
+        QVERIFY(!input.isEmpty());
+        const auto sourceBytes = [&]
+        {
+            QFile f(input);
+            return f.open(QIODevice::ReadOnly) ? f.readAll() : QByteArray{};
+        };
+        const auto originalBytes = sourceBytes();
+        QVERIFY(!originalBytes.isEmpty());
+
+        QTemporaryDir directory;
+        QVERIFY(directory.isValid());
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        const auto partPath = directory.filePath("Исходная деталь.pfpart");
+        QVERIFY(w.saveProject(partPath));
+        w.selectMachiningSection(0);
+        QTRY_VERIFY(w.isReady());
+        const auto previous = w.parameters().json();
+        const auto priorProgram = w.inspection->code->toPlainText();
+        const auto files = QDir(directory.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot);
+
+        QVERIFY(!w.openProject(input));
+        auto* section = w.findChild<QWidget*>("analyticStepSectionCanvas");
+        auto* field = w.findChild<QDoubleSpinBox*>("analyticStepTrialRadius");
+        auto* apply = w.findChild<QPushButton*>("analyticStepApplyRadius");
+        auto* reset = w.findChild<QPushButton*>("analyticStepResetRadius");
+        auto* feedback = w.findChild<QLabel*>("analyticStepRadiusFeedback");
+        auto* to2D = w.findChild<QToolButton*>("analyticStepShow2D");
+        auto* to3D = w.findChild<QToolButton*>("analyticStepShow3D");
+        auto* diagnostic = w.findChild<QToolButton*>("rejectedStepDiagnosticToggle");
+        auto* back = w.findChild<QPushButton*>("backFromStepError");
+        QVERIFY(section && field && apply && reset && feedback && to2D && to3D && diagnostic && back);
+        auto* editor = field->findChild<QLineEdit*>();
+        QVERIFY(editor && field->isVisible());
+        QCOMPARE(field->value(), 2.);
+        QVERIFY(feedback->text().contains("исходный R2"));
+        const auto paintedValue = [&]
+        {
+            // Merely reading the spin box value misses a real Qt stylesheet
+            // regression: the frameless edit field can lay out at zero width.
+            const auto view = field->grab().toImage();
+            const auto dpr = view.devicePixelRatio();
+            const auto inner = QRectF(editor->geometry()).adjusted(2, 4, -5, -4);
+            const auto inkArea = QRectF(inner.topLeft() * dpr, inner.size() * dpr).toAlignedRect().intersected(view.rect());
+            const auto expected = editor->palette().color(QPalette::Text);
+            int pixels = 0;
+            for (int y = inkArea.top(); y <= inkArea.bottom(); ++y)
+                for (int x = inkArea.left(); x <= inkArea.right(); ++x)
+                {
+                    const auto pixel = view.pixelColor(x, y);
+                    pixels += pixel.alpha() > 200 && std::abs(pixel.red() - expected.red()) +
+                              std::abs(pixel.green() - expected.green()) + std::abs(pixel.blue() - expected.blue()) < 72;
+                }
+            return pixels;
+        };
+        QVERIFY(editor->width() > field->width() / 2 && paintedValue() > 2);
+
+        const auto typeRadius = [&](const QString& text)
+        {
+            QTest::mouseClick(editor, Qt::LeftButton);
+            editor->selectAll();
+            QTest::keyClicks(editor, text);
+        };
+        const auto redWidth = [&](const QImage& image)
+        {
+            const QRgb red = pf::ui::rapidColor().rgb();
+            int left = image.width(), right = -1;
+            for (int y = 0; y < image.height(); ++y)
+                for (int x = 0; x < image.width(); ++x)
+                    if (image.pixel(x, y) == red)
+                    {
+                        left = std::min(left, x);
+                        right = std::max(right, x);
+                    }
+            return std::max(0, right - left + 1);
+        };
+        const auto frame = [&] { return section->grab().toImage().convertToFormat(QImage::Format_RGB32); };
+        const auto old2D = frame();
+        QVERIFY(redWidth(old2D) > 5);
+        typeRadius("3.0");
+        QVERIFY(feedback->text().contains("исходный R2"));
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY(feedback->text().contains("пробный R3 мм"));
+        QCOMPARE(editor->text(), QStringLiteral("3"));
+        QVERIFY(paintedValue() > 2);
+        const auto edited2D = frame();
+        QVERIFY(redWidth(edited2D) > 1.24 * redWidth(old2D));
+        QCOMPARE(w.parameters().json(), previous);
+        screenshot(w, "step-full-r3-trial");
+
+        typeRadius("4");
+        QTest::keyClick(editor, Qt::Key_Escape);
+        QTRY_VERIFY(editor->text().startsWith("3") && feedback->text().contains("пробный R3 мм"));
+        QCOMPARE(frame(), edited2D);
+
+        QTest::mouseClick(to3D, Qt::LeftButton);
+        auto* solid = w.findChild<QOpenGLWidget*>("analyticStepRevolvedCanvas");
+        QTRY_VERIFY(solid && solid->isValid() && solid->isVisible());
+        const auto r3 = solid->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(!r3.isNull());
+        typeRadius("3,5");
+        QTest::keyClick(editor, Qt::Key_Return);
+        QTRY_VERIFY(feedback->text().contains("пробный R3,5 мм"));
+        QVERIFY(solid->isVisible() && to3D->isChecked());
+        const auto r35 = solid->grabFramebuffer().convertToFormat(QImage::Format_RGB32);
+        QVERIFY(r35 != r3);
+        if (!output.isEmpty())
+            QVERIFY(r35.save(QDir(output).filePath("step-full-r35-trial-mesh.png")));
+
+        typeRadius("10");
+        QTest::mouseClick(apply, Qt::LeftButton);
+        QTRY_VERIFY(feedback->text().contains("На экране R3,5 мм") && feedback->text().contains("меньше 10 мм"));
+        QVERIFY(solid->isVisible());
+        QCOMPARE(solid->grabFramebuffer().convertToFormat(QImage::Format_RGB32), r35);
+        QVERIFY(!w.isReady() && !w.currentProject().has_value() && !w.exportButton->isEnabled());
+        QVERIFY(!w.saveProject(directory.filePath("Пробный профиль.pfpart")));
+        QVERIFY(!w.exportTo(directory.path()));
+        QCOMPARE(QDir(directory.path()).entryList(QDir::AllEntries | QDir::NoDotAndDotDot), files);
+
+        QTest::mouseClick(reset, Qt::LeftButton);
+        QCOMPARE(field->value(), 2.);
+        QVERIFY(feedback->text().contains("исходный R2") && solid->isVisible());
+        QVERIFY(solid->grabFramebuffer().convertToFormat(QImage::Format_RGB32) != r35);
+        QTest::mouseClick(to2D, Qt::LeftButton);
+        QCOMPARE(frame(), old2D);
+        QTest::mouseClick(diagnostic, Qt::LeftButton);
+        QVERIFY(w.findChild<QWidget*>("rejectedStepAnalyticPreview")->accessibleName().contains("радиус 2 мм"));
+        QCOMPARE(sourceBytes(), originalBytes);
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.parameters().json(), previous);
+        QCOMPARE(w.inspection->code->toPlainText(), priorProgram);
+        QCOMPARE(w.windowFilePath(), partPath);
+    }
+    void stepArcTrialAppearsInCodeAndTrajectory()
+    {
+        const auto input = QFINDTESTDATA("fixtures/analytic/shaft-r2.step");
+        QVERIFY(!input.isEmpty());
+        std::optional<pf::ui::AnalyticNcTrial> verified;
+        try
+        {
+            pf::importStep(input);
+        }
+        catch (const pf::StepGeometryError& e)
+        {
+            QVERIFY(e.analyticProfile);
+            verified = pf::ui::makeAnalyticNcTrial(*e.analyticProfile);
+        }
+        QVERIFY(verified);
+
+        pf::ui::Window w;
+        QVERIFY(showActive(w));
+        QTRY_VERIFY(w.isReady());
+        w.selectMachiningSection(0);
+        const auto prior = w.inspection->code->toPlainText();
+        const auto parameters = w.parameters().json();
+        QVERIFY(!prior.isEmpty());
+        QVERIFY(!w.openProject(input));
+        QVERIFY(!w.inspection->isVisible() && !w.isReady() && !w.exportButton->isEnabled());
+        QVERIFY(!w.findChild<QPushButton*>("openCircularTrial"));
+
+        // The rejected model has no product navigation into a partial program.
+        // This hidden QA runs the verified data through the original inspector
+        // without making the source STEP admissible to the ordinary workflow.
+        auto* pages = qobject_cast<QStackedWidget*>(w.inspection->parentWidget());
+        auto* overview = pages ? pages->currentWidget() : nullptr;
+        QVERIFY(pages && overview && overview != w.inspection);
+        const auto originalController = w.controller->currentIndex();
+        {
+            const QSignalBlocker guard(w.controller);
+            w.controller->setCurrentIndex(w.controller->findData("axioma"));
+        }
+        w.inspection->setCircularTrial(*verified);
+        pages->setCurrentWidget(w.inspection);
+        auto* code = w.inspection->code;
+        auto* path = w.inspection->trajectory;
+        QVERIFY(code->isVisible() && code->isReadOnly() && path->isVisible() && path->isEnabled());
+        QCOMPARE(code->toPlainText(), QStringLiteral("N90 G1 X40.8 Z-23 F0.2\nN140 G191 G02 X44 Z-24.6 I1.6 K0 F0.2"));
+        QVERIFY(code->extraSelections().isEmpty());
+        QCOMPARE(w.parameters().json(), parameters);
+        QVERIFY(!w.currentProject().has_value() && !w.isReady() && !w.exportButton->isEnabled());
+
+        const auto image = [&] { return path->grab().toImage().convertToFormat(QImage::Format_RGB32); };
+        const auto idle = image();
+        const QTextCursor arcLine(code->document()->findBlockByNumber(1));
+        QTest::mouseClick(code->viewport(), Qt::LeftButton, Qt::NoModifier, code->cursorRect(arcLine).center() + QPoint(8, 0));
+        QTRY_COMPARE(code->extraSelections().size(), 1);
+        QCOMPARE(code->extraSelections().front().cursor.blockNumber(), 1);
+        const auto active = image();
+        QVERIFY(active != idle);
+        const auto arcPoint = [&](double t)
+        {
+            const auto part = pf::compute::pointAt(verified->decodedArc, t);
+            return path->projectPoint(part.z, part.r);
+        };
+        const auto cutting = pf::ui::stageColor(pf::ui::PathStage::Finish).rgb();
+        for (const double t : {.22, .45, .78})
+        {
+            const auto pixel = arcPoint(t) * active.devicePixelRatio();
+            const auto box = QRect(pixel.toPoint() - QPoint(5, 5), QSize(11, 11)).intersected(active.rect());
+            int coloured = 0;
+            for (int y = box.top(); y <= box.bottom(); ++y)
+                for (int x = box.left(); x <= box.right(); ++x)
+                    coloured += active.pixel(x, y) == cutting;
+            QVERIFY(coloured > 0);
+        }
+
+        QTest::mouseClick(code->viewport(), Qt::LeftButton, Qt::NoModifier,
+                          code->cursorRect(QTextCursor(code->document()->firstBlock())).center() + QPoint(8, 0));
+        QTRY_VERIFY(code->extraSelections().isEmpty());
+        QTest::mouseClick(path, Qt::LeftButton, Qt::NoModifier, arcPoint(.42).toPoint());
+        QTRY_COMPARE(code->extraSelections().size(), 1);
+        QCOMPARE(code->textCursor().blockNumber(), 1);
+
+        const QPointF pivot(path->rect().center()), offset(34, -17);
+        const auto oldPoint = arcPoint(.45);
+        QMouseEvent press(QEvent::MouseButtonPress, pivot, path->mapToGlobal(pivot),
+                          Qt::MiddleButton, Qt::MiddleButton, Qt::NoModifier);
+        QMouseEvent move(QEvent::MouseMove, pivot + offset, path->mapToGlobal(pivot + offset),
+                         Qt::NoButton, Qt::MiddleButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, pivot + offset, path->mapToGlobal(pivot + offset),
+                            Qt::MiddleButton, Qt::NoButton, Qt::NoModifier);
+        QApplication::sendEvent(path, &press);
+        QApplication::sendEvent(path, &move);
+        QApplication::sendEvent(path, &release);
+        QVERIFY(QLineF(arcPoint(.45) - oldPoint, offset).length() < 1.);
+        const auto span = QLineF(arcPoint(0), arcPoint(1)).length();
+        QWheelEvent wheel(pivot, path->mapToGlobal(pivot), QPoint(), QPoint(0, -120),
+                          Qt::NoButton, Qt::NoModifier, Qt::ScrollUpdate, false);
+        QApplication::sendEvent(path, &wheel);
+        QVERIFY(QLineF(arcPoint(0), arcPoint(1)).length() < .94 * span);
+
+        pages->setCurrentWidget(overview);
+        {
+            const QSignalBlocker guard(w.controller);
+            w.controller->setCurrentIndex(originalController);
+        }
+        auto* back = w.findChild<QPushButton*>("backFromStepError");
+        QVERIFY(back && back->isVisible());
+        back->click();
+        QTRY_VERIFY(w.isReady());
+        QCOMPARE(w.parameters().json(), parameters);
+        QCOMPARE(w.inspection->code->toPlainText(), prior);
+    }
     void dropStepFromExplorer()
     {
         QTemporaryDir dir;

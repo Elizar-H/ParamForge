@@ -1,11 +1,15 @@
 #include "analytic_step_view.h"
-#include "compute/meridian_profile.h"
+#include "compute/meridian_fillet_edit.h"
 #include "core/model.h"
 #include "drawing.h"
 #include "theme.h"
 #include <QButtonGroup>
+#include <QDoubleSpinBox>
 #include <QHBoxLayout>
+#include <QKeyEvent>
 #include <QLabel>
+#include <QLineEdit>
+#include <QLocale>
 #include <QMatrix4x4>
 #include <QMouseEvent>
 #include <QOpenGLBuffer>
@@ -15,6 +19,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QQuaternion>
+#include <QPushButton>
 #include <QStackedWidget>
 #include <QTimer>
 #include <QToolButton>
@@ -22,6 +27,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
+#include <functional>
 #include <numbers>
 
 namespace pf::ui
@@ -303,11 +309,14 @@ class RevolutionCanvas final : public QOpenGLWidget, protected QOpenGLFunctions
         }
     }
 
-    void setModel(const std::shared_ptr<const DisplayModel>& value)
+    void setModel(const std::shared_ptr<const DisplayModel>& value, bool reset = true)
     {
         mesh = value ? revolve(*value) : std::vector<MeshVertex>{};
         needsUpload = true;
-        resetView();
+        if (reset)
+            resetView();
+        else
+            update();
     }
     bool usable() const { return isValid() && available && !mesh.empty(); }
 
@@ -425,6 +434,83 @@ class RevolutionCanvas final : public QOpenGLWidget, protected QOpenGLFunctions
     QPointF press;
     QQuaternion rotation, initialRotation;
 };
+
+// Keep spin-box validation and the normal Qt text caret, but use an explicit
+// commit. Losing focus, changing tabs and entering a draft never alter a part.
+class TrialRadiusInput final : public QDoubleSpinBox
+{
+  public:
+    explicit TrialRadiusInput(QWidget* parent) : QDoubleSpinBox(parent)
+    {
+        setObjectName("analyticStepTrialRadius");
+        setAccessibleName(tr("Пробный радиус скругления в миллиметрах"));
+        setButtonSymbols(QAbstractSpinBox::NoButtons);
+        setDecimals(6);
+        setRange(-1.e6, 1.e6);
+        auto language = QLocale(QLocale::Russian, QLocale::Russia);
+        language.setNumberOptions(QLocale::OmitGroupSeparator | QLocale::RejectGroupSeparator);
+        setLocale(language);
+        setKeyboardTracking(false);
+        setFixedWidth(86);
+    }
+
+    std::function<void()> apply, cancel;
+
+    void showValue(double radius)
+    {
+        setValue(radius);
+        lineEdit()->setText(textFromValue(value()));
+    }
+
+    std::optional<double> draft() const
+    {
+        bool ok = false;
+        const auto radius = locale().toDouble(normalize(cleanText()), &ok);
+        return ok && std::isfinite(radius) ? std::optional<double>(radius) : std::nullopt;
+    }
+
+  protected:
+    bool event(QEvent* event) override
+    {
+        const auto handled = QDoubleSpinBox::event(event);
+        // Same Qt-stylesheet workaround as DecimalEdit's buttonless editor.
+        if (event->type() == QEvent::Resize || event->type() == QEvent::Show ||
+            event->type() == QEvent::StyleChange || event->type() == QEvent::FontChange)
+            lineEdit()->setGeometry(rect().adjusted(6, 0, -1, 0));
+        return handled;
+    }
+    QValidator::State validate(QString& input, int& caret) const override
+    {
+        auto russian = normalize(input);
+        return QDoubleSpinBox::validate(russian, caret);
+    }
+    QString textFromValue(double value) const override { return localized(value, 6); }
+    double valueFromText(const QString& text) const override
+    {
+        return QDoubleSpinBox::valueFromText(normalize(text));
+    }
+    void keyPressEvent(QKeyEvent* event) override
+    {
+        if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter)
+        {
+            if (apply)
+                apply();
+            event->accept();
+            return;
+        }
+        if (event->key() == Qt::Key_Escape)
+        {
+            if (cancel)
+                cancel();
+            event->accept();
+            return;
+        }
+        QDoubleSpinBox::keyPressEvent(event);
+    }
+
+  private:
+    static QString normalize(QString text) { return text.replace('.', ','); }
+};
 } // namespace
 
 struct AnalyticStepView::State
@@ -434,7 +520,12 @@ struct AnalyticStepView::State
     SectionCanvas* section = nullptr;
     RevolutionCanvas* revolution = nullptr;
     QToolButton *view2D = nullptr, *view3D = nullptr;
-    QLabel *location = nullptr, *notice = nullptr;
+    QLabel *location = nullptr, *notice = nullptr, *trialFeedback = nullptr;
+    QWidget* trialControls = nullptr;
+    TrialRadiusInput* radius = nullptr;
+    std::optional<MeridianProfile> source;
+    std::string trialEdge;
+    double sourceRadius = 0, shownRadius = 0, maximumExclusiveRadius = 0;
 };
 
 AnalyticStepView::AnalyticStepView(QWidget* parent) : QWidget(parent), d(std::make_unique<State>())
@@ -469,6 +560,39 @@ AnalyticStepView::AnalyticStepView(QWidget* parent) : QWidget(parent), d(std::ma
     d->section = new SectionCanvas(d->stack);
     d->stack->addWidget(d->section);
     layout->addWidget(d->stack, 1);
+    d->trialControls = new QWidget(this);
+    auto* radiusPanel = new QVBoxLayout(d->trialControls);
+    radiusPanel->setContentsMargins(0, 0, 0, 0);
+    radiusPanel->setSpacing(3);
+    auto* row = new QHBoxLayout;
+    auto* trialLabel = new QLabel(tr("Пробный радиус, мм"), d->trialControls);
+    d->radius = new TrialRadiusInput(d->trialControls);
+    trialLabel->setBuddy(d->radius);
+    auto* apply = new QPushButton(tr("Показать"), d->trialControls);
+    apply->setObjectName("analyticStepApplyRadius");
+    auto* reset = new QPushButton(tr("Сбросить"), d->trialControls);
+    reset->setObjectName("analyticStepResetRadius");
+    row->addWidget(trialLabel);
+    row->addWidget(d->radius);
+    row->addWidget(apply);
+    row->addWidget(reset);
+    row->addStretch();
+    radiusPanel->addLayout(row);
+    d->trialFeedback = new QLabel(d->trialControls);
+    d->trialFeedback->setObjectName("analyticStepRadiusFeedback");
+    d->trialFeedback->setTextFormat(Qt::PlainText);
+    d->trialFeedback->setWordWrap(true);
+    radiusPanel->addWidget(d->trialFeedback);
+    layout->addWidget(d->trialControls);
+    connect(apply, &QPushButton::clicked, this, &AnalyticStepView::applyRadius);
+    connect(reset, &QPushButton::clicked, this, &AnalyticStepView::restoreRadius);
+    d->radius->apply = [this] { applyRadius(); };
+    d->radius->cancel = [this]
+    {
+        d->radius->showValue(d->shownRadius);
+        showRadiusFeedback();
+    };
+
     d->location = new QLabel(this);
     d->location->setTextFormat(Qt::PlainText);
     d->location->setWordWrap(true);
@@ -491,23 +615,113 @@ QSize AnalyticStepView::sizeHint() const
 
 bool AnalyticStepView::setProfile(const MeridianProfile& profile)
 {
+    clear();
     d->model = displayModel(profile);
+    if (!d->model)
+        return false;
     d->section->setModel(d->model);
-    d->view3D->setEnabled(bool(d->model));
-    if (d->revolution)
-        d->revolution->setModel({});
-    showRevolution(false);
-    return bool(d->model);
+    d->view3D->setEnabled(true);
+
+    const compute::MeridianEdge* candidate = nullptr;
+    for (const auto& edge : profile.outer())
+        if (std::holds_alternative<MeridianArc>(edge.curve))
+        {
+            if (candidate)
+                return true; // One source edge, one isolated operation.
+            candidate = &edge;
+        }
+    if (!candidate)
+        return true;
+    const auto radius = arcRadius(std::get<MeridianArc>(candidate->curve));
+    const auto original = compute::trialMeridianFilletRadius(profile, candidate->id, radius);
+    if (original.profile && radius <= d->radius->maximum())
+    {
+        d->source = profile;
+        d->trialEdge = candidate->id;
+        d->sourceRadius = d->shownRadius = radius;
+        d->maximumExclusiveRadius = original.maximumExclusiveRadius;
+        d->radius->showValue(radius);
+        d->radius->setToolTip(tr("Исходный радиус: %1 мм. Пробный радиус меньше %2 мм.")
+                                 .arg(localized(radius, 6), localized(d->maximumExclusiveRadius, 6)));
+        showRadiusFeedback();
+        d->trialControls->show();
+    }
+    return true;
 }
 
 void AnalyticStepView::clear()
 {
     d->model.reset();
+    d->source.reset();
+    d->trialEdge.clear();
+    d->sourceRadius = d->shownRadius = d->maximumExclusiveRadius = 0;
+    d->trialControls->hide();
+    d->trialFeedback->clear();
     d->section->setModel({});
     if (d->revolution)
         d->revolution->setModel({});
     d->view3D->setEnabled(false);
     showRevolution(false);
+}
+
+bool AnalyticStepView::showRadiusGeometry(const MeridianProfile& profile, double radius)
+{
+    auto shown = displayModel(profile);
+    if (!shown)
+        return false;
+    d->model = std::move(shown);
+    d->section->setModel(d->model);
+    if (d->revolution)
+        d->revolution->setModel(d->model, false);
+    d->shownRadius = radius;
+    d->radius->showValue(radius);
+    showRadiusFeedback();
+    return true;
+}
+
+void AnalyticStepView::applyRadius()
+{
+    if (!d->source)
+        return;
+    const auto radius = d->radius->draft();
+    if (!radius || !(*radius > 0))
+    {
+        showRadiusFeedback(tr("Введите положительный радиус."));
+        return;
+    }
+    if (*radius == d->shownRadius)
+    {
+        d->radius->showValue(d->shownRadius);
+        showRadiusFeedback();
+        return;
+    }
+    const auto result = compute::trialMeridianFilletRadius(*d->source, d->trialEdge, *radius);
+    if (result.profile && showRadiusGeometry(*result.profile, *radius))
+        return;
+
+    if (result.issue == compute::MeridianFilletEditIssueCode::ConsumesStraight)
+        showRadiusFeedback(tr("Радиус должен быть меньше %1 мм: иначе исчезнет соседний участок.")
+                               .arg(localized(result.maximumExclusiveRadius, 6)));
+    else
+        showRadiusFeedback(tr("При этом радиусе скругление не проходит проверку. Чертёж не изменён."));
+}
+
+void AnalyticStepView::restoreRadius()
+{
+    if (d->source)
+        showRadiusGeometry(*d->source, d->sourceRadius);
+}
+
+void AnalyticStepView::showRadiusFeedback(const QString& issue)
+{
+    const auto shown = localized(d->shownRadius, 6);
+    if (!issue.isEmpty())
+        d->trialFeedback->setText(tr("На экране R%1 мм. %2").arg(shown, issue));
+    else if (d->shownRadius == d->sourceRadius)
+        d->trialFeedback->setText(tr("На экране исходный R%1 мм.").arg(shown));
+    else
+        d->trialFeedback->setText(tr("На экране пробный R%1 мм. Исходный R%2 мм не изменён.")
+                                      .arg(shown, localized(d->sourceRadius, 6)));
 }
 
 void AnalyticStepView::showRevolution(bool enabled)

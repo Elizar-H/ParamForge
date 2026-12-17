@@ -29,5 +29,9 @@ class AnalyticStepView final : public QWidget
     std::unique_ptr<State> d;
     void showRevolution(bool);
     void checkRevolution();
+    void applyRadius();
+    void restoreRadius();
+    bool showRadiusGeometry(const compute::MeridianProfile&, double radius);
+    void showRadiusFeedback(const QString& issue = {});
 };
 } // namespace pf::ui

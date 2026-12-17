@@ -1,4 +1,5 @@
 #pragma once
+#include "analytic_nc_trial.h"
 #include "core/model.h"
 #include "core/turning_profile.h"
 #include "controls.h"
@@ -63,6 +64,7 @@ class TrajectoryCanvas final : public QWidget
   public:
     explicit TrajectoryCanvas(QWidget* parent = nullptr);
     void setProgram(const Parameters&, const Program&);
+    void setCircularTrial(const AnalyticNcTrial&, int line);
     void selectBlocks(const QSet<int>&, int activeFrame = 0, bool singlePass = false);
     bool hasChamferPath() const;
     QString toolMarkerHint(int line) const;
@@ -110,6 +112,10 @@ class TrajectoryCanvas final : public QWidget
     };
     Parameters parameters;
     std::optional<Program> program;
+    std::optional<AnalyticNcTrial> circularTrial;
+    int circularTrialLine = 0;
+    QRectF circularTrialArea(bool includeLeads) const;
+    void drawCircularTrial(QPainter&, const QTransform&);
     QSet<int> selected;
     QVector<QPair<QString, QLineF>> selectableEdges;
     QHash<int, PathStage> blockStages;
@@ -148,6 +154,7 @@ class InspectionView final : public QWidget
   public:
     explicit InspectionView(QWidget* parent = nullptr);
     void setProject(const Project&);
+    void setCircularTrial(const AnalyticNcTrial&);
     void setPending(const QString& problem = {});
     void resetDocument();
     int setupIndex() const { return loadedSetup; }
@@ -176,6 +183,8 @@ class InspectionView final : public QWidget
     std::optional<Project> project;
     QSet<QString> selected;
     QLabel* programNotice;
+    int circularTrialLine = 0;
+    void selectCircularTrial(bool);
     QString blockingProblem;
     InspectionBar* navigation;
     QAction* editCut;

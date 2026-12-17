@@ -1,6 +1,7 @@
 add_executable(ParamForge.Step src/files/step_reader.cpp src/files/step_writer.cpp
     src/files/step_analytic_preview.h src/files/step_analytic_preview.cpp
-    src/files/step_analytic_profile.h src/files/step_analytic_profile.cpp)
+    src/files/step_analytic_profile.h src/files/step_analytic_profile.cpp
+    src/files/step_analytic_writer.h src/files/step_analytic_writer.cpp)
 set_target_properties(ParamForge.Step PROPERTIES AUTOMOC OFF AUTORCC OFF
     RUNTIME_OUTPUT_DIRECTORY "${CMAKE_RUNTIME_OUTPUT_DIRECTORY}/cad" FOLDER "Dependencies")
 target_link_libraries(ParamForge.Step PRIVATE nlohmann_json::nlohmann_json)

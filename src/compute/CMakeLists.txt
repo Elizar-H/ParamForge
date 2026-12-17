@@ -18,6 +18,7 @@ add_library(ParamForge.Compute STATIC
     axial_profile.h axial_profile.cpp axial_metric.h
     meridian_curve.h meridian_curve.cpp
     meridian_profile.h meridian_profile.cpp
+    meridian_fillet_edit.h meridian_fillet_edit.cpp
     profile_dimensions.h profile_dimensions.cpp
     profile_geometry_validation.h profile_geometry_validation.cpp
     profile_shape_readiness.h profile_shape_readiness.cpp
@@ -60,10 +61,14 @@ if(BUILD_TESTING)
     add_executable(ParamForge.Compute.Tests
         # Experimental controller wire is test-only until its independent gate.
         nc_circular_candidate.h nc_circular_candidate.cpp
+        nc_circular_verification.h nc_circular_verification.cpp
+        meridian_finish_trial.h meridian_finish_trial.cpp
         ../../tests/compute/compute_tests.cpp
         ../../tests/compute/geometry_tests.inc
         ../../tests/compute/meridian_curve_tests.inc
         ../../tests/compute/meridian_profile_tests.inc
+        ../../tests/compute/meridian_fillet_edit_tests.inc
+        ../../tests/compute/meridian_finish_trial_tests.inc
         ../../tests/compute/profile_dimensions_tests.inc
         ../../tests/compute/stock_setup_tests.inc
         ../../tests/compute/sleeve_readiness_tests.inc
@@ -74,6 +79,7 @@ if(BUILD_TESTING)
         ../../tests/compute/nc_verify_tests.inc
         ../../tests/compute/linear_rejects_arcs_tests.inc
         ../../tests/compute/nc_circular_candidate_tests.inc
+        ../../tests/compute/nc_circular_verification_tests.inc
         ../../tests/compute/nc_verify_context_tests.inc
         ../../tests/compute/legacy_wire_e2e_tests.inc
         ../../tests/compute/legacy_tooling_tests.inc

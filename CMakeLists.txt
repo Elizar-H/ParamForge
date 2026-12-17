@@ -63,7 +63,10 @@ add_library(ParamForge.Files STATIC src/files/projects.h src/files/projects.cpp 
     src/files/kit_location.h src/files/kit_location.cpp
     src/files/step_import.cpp src/files/step_import.h src/files/part_file.cpp src/files/part_file.h
     src/files/step_preview_protocol.cpp src/files/step_preview_protocol.h
-    src/files/step_full_profile_protocol.cpp src/files/step_full_profile_protocol.h)
+    src/files/step_full_profile_protocol.cpp src/files/step_full_profile_protocol.h
+    src/files/analytic_step_copy_io.cpp src/files/analytic_step_copy_io.h
+    src/files/analytic_draft_file.cpp src/files/analytic_draft_file.h
+    src/files/analytic_draft_session.cpp src/files/analytic_draft_session.h)
 add_dependencies(ParamForge.Files ParamForge.Step)
 target_link_libraries(ParamForge.Files PUBLIC ParamForge.Core PRIVATE ParamForge.Compute miniz nlohmann_json::nlohmann_json)
 if(WIN32)
@@ -71,6 +74,12 @@ if(WIN32)
 endif()
 if(PARAMFORGE_BUILD_DESKTOP)
     add_library(ParamForge.Desktop STATIC
+        # These candidate codecs are reachable only through the read-only
+        # inspection fixture, not the validated release engine/Files library.
+        src/desktop/analytic_nc_trial.h src/desktop/analytic_nc_trial.cpp
+        src/compute/meridian_finish_trial.h src/compute/meridian_finish_trial.cpp
+        src/compute/nc_circular_candidate.h src/compute/nc_circular_candidate.cpp
+        src/compute/nc_circular_verification.h src/compute/nc_circular_verification.cpp
         src/desktop/analytic_step_view.cpp src/desktop/analytic_step_view.h
         src/desktop/documentation_view.h src/desktop/documentation_view.cpp src/desktop/documentation_steps.cpp
         src/desktop/profile_length_editor.cpp src/desktop/profile_length_editor.h

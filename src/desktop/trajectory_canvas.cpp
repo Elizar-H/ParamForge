@@ -9,11 +9,13 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
+#include <QPainterPathStroker>
 #include <QResizeEvent>
 #include <QWheelEvent>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <numbers>
 
 namespace pf::ui
 {
@@ -200,6 +202,8 @@ QRectF TrajectoryCanvas::zoomArea() const
 {
     // Match the visible selection. An active block takes priority over its
     // transition. For a group, long positioning moves must not set the scale.
+    if (circularTrial)
+        return circularTrialArea(!activeFrame);
     if (!program || (!all && !activeFrame && selected.isEmpty()))
         return {};
     QRectF cuts, positioning;
@@ -259,6 +263,12 @@ void TrajectoryCanvas::fitSelection()
 
 void TrajectoryCanvas::setProgram(const Parameters& p, const Program& value)
 {
+    if (circularTrial)
+    {
+        circularTrial.reset();
+        circularTrialLine = 0;
+        resetView();
+    }
     const auto profile = hasProfile(p) ? profileOf(p) : TurningProfile{};
     if (hasProfile(p) != hasProfile(parameters) ||
         (hasProfile(p) && profile.firstEndLeft != profileOf(parameters).firstEndLeft))
@@ -335,6 +345,8 @@ void TrajectoryCanvas::clear()
     if (model)
         model->hide();
     program.reset();
+    circularTrial.reset();
+    circularTrialLine = 0;
     chamferPoints.clear();
     grooveTools.clear();
     selected.clear();
@@ -346,6 +358,15 @@ void TrajectoryCanvas::clear()
 }
 SetupMapping TrajectoryCanvas::fittedViewport() const
 {
+    if (circularTrial)
+    {
+        auto fit = SetupMapping{};
+        const auto box = QRectF(rect()).adjusted(20, SetupTopMargin, -20, -SetupBottomMargin);
+        const auto area = circularTrialArea(true);
+        fit.scale = std::clamp(std::min(box.width() / area.width(), box.height() / area.height()), .0001, 100.);
+        fit.origin = box.center() - QPointF(area.center().x(), -area.center().y()) * fit.scale;
+        return fit;
+    }
     return fitSetup(rect().adjusted(10, 5, -10, -5), parameters, program->setup, SetupView::FullPath, true);
 }
 SetupMapping& TrajectoryCanvas::viewport()
@@ -356,7 +377,7 @@ SetupMapping& TrajectoryCanvas::viewport()
 }
 QPointF TrajectoryCanvas::projectPoint(double z, double radius) const
 {
-    if (!program)
+    if (!program && !circularTrial)
         return {};
     if (solid)
         return model->setupProjection().map(QPointF(z, radius));
@@ -532,11 +553,97 @@ bool TrajectoryCanvas::partInView() const
     return false;
 }
 
+void TrajectoryCanvas::setCircularTrial(const AnalyticNcTrial& value, int line)
+{
+    showModel(false);
+    clear();
+    circularTrial = value;
+    circularTrialLine = line;
+    resetView();
+}
+
+QRectF TrajectoryCanvas::circularTrialArea(bool includeLeads) const
+{
+    const auto& trial = *circularTrial;
+    auto b = compute::meridianBounds(trial.decodedArc);
+    if (includeLeads)
+        for (const auto& line : {trial.leadIn, trial.leadOut})
+            for (const auto& p : {line.from, line.to})
+            {
+                b.minZ = std::min(b.minZ, p.z);
+                b.maxZ = std::max(b.maxZ, p.z);
+                b.minR = std::min(b.minR, p.r);
+                b.maxR = std::max(b.maxR, p.r);
+            }
+    return QRectF(QPointF(b.minZ, b.minR), QPointF(b.maxZ, b.maxR)).adjusted(-.35, -.35, .35, .35);
+}
+
+namespace
+{
+QPainterPath projectedCircularArc(const compute::MeridianArc& arc, const QTransform& projection)
+{
+    const auto radius = std::hypot(arc.from.z - arc.center.z, arc.from.r - arc.center.r);
+    const QRectF disc(arc.center.z - radius, -arc.center.r - radius, 2 * radius, 2 * radius);
+    constexpr double degrees = 180. / std::numbers::pi;
+    const auto angle = std::atan2(arc.from.r - arc.center.r, arc.from.z - arc.center.z) * degrees;
+    QPainterPath motion;
+    motion.arcMoveTo(disc, angle);
+    motion.arcTo(disc, angle, arc.signedSweepRadians * degrees);
+    return projection.map(QTransform::fromScale(1, -1).map(motion));
+}
+} // namespace
+
+void TrajectoryCanvas::drawCircularTrial(QPainter& painter, const QTransform& projection)
+{
+    const auto& trial = *circularTrial;
+    const auto& arc = trial.decodedArc;
+    const auto project = [&](compute::Point point) { return projection.map(QPointF(point.z, point.r)); };
+    const bool active = activeFrame == circularTrialLine;
+    painter.save();
+    painter.setRenderHint(QPainter::Antialiasing);
+    painter.setBrush(Qt::NoBrush);
+    const auto cutting = stageColor(PathStage::Finish);
+    const auto background = paper();
+    const float fade = !active ? 0.f : dark() ? .64f : .19f;
+    const auto tangentInk = QColor::fromRgbF(std::lerp(cutting.redF(), background.redF(), fade),
+                                            std::lerp(cutting.greenF(), background.greenF(), fade),
+                                            std::lerp(cutting.blueF(), background.blueF(), fade));
+    painter.setPen(QPen(tangentInk, 1.8, Qt::SolidLine, Qt::RoundCap));
+    for (const auto& line : {trial.leadIn, trial.leadOut})
+        painter.drawLine(project(line.from), project(line.to));
+
+    painter.setPen(QPen(cutting, active ? 2.3 : 1.8, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+    painter.drawPath(projectedCircularArc(arc, projection));
+
+    const auto tip = project(compute::pointAt(arc, .57));
+    const auto delta = tip - project(compute::pointAt(arc, .49));
+    const auto travel = std::hypot(delta.x(), delta.y());
+    if (travel > 1)
+    {
+        const auto tangent = delta / travel;
+        const QPointF wing(-tangent.y() * 3.2, tangent.x() * 3.2);
+        painter.setPen(QPen(cutting, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter.drawPolyline(QPolygonF{tip - tangent * 8 + wing, tip, tip - tangent * 8 - wing});
+    }
+    painter.restore();
+}
+
 void TrajectoryCanvas::paintEvent(QPaintEvent*)
 {
     QPainter p(this);
     p.fillRect(rect(), paper());
     p.setRenderHint(QPainter::Antialiasing);
+    if (circularTrial)
+    {
+        const auto& mapping = viewport();
+        QTransform projection;
+        projection.translate(mapping.origin.x(), mapping.origin.y());
+        projection.scale(mapping.scale * mapping.zDirection, -mapping.scale);
+        drawMoves(p, projection);
+        drawCoordinateAxes(p, size(), mapping.zDirection);
+        drawScale(p, size(), mapping);
+        return;
+    }
     if (!program || solid)
         return;
     // Wait for the real pane size, including a splitter resized while hidden.
@@ -564,6 +671,11 @@ void TrajectoryCanvas::paintEvent(QPaintEvent*)
 void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
 {
     segments.clear();
+    if (circularTrial)
+    {
+        drawCircularTrial(p, projection);
+        return;
+    }
     if (!program)
         return;
     p.save();
@@ -697,7 +809,7 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
 }
 void TrajectoryCanvas::mousePressEvent(QMouseEvent* e)
 {
-    if (!program || (e->button() != Qt::LeftButton && e->button() != Qt::MiddleButton))
+    if ((!program && !circularTrial) || (e->button() != Qt::LeftButton && e->button() != Qt::MiddleButton))
         return;
     setFocus(Qt::MouseFocusReason);
     pressed = e->button();
@@ -719,6 +831,23 @@ void TrajectoryCanvas::mouseReleaseEvent(QMouseEvent* e)
 }
 void TrajectoryCanvas::selectAt(QPointF position, Qt::KeyboardModifiers modifiers)
 {
+    if (circularTrial)
+    {
+        // A code selection or a zoom clears the previous paint's hit map
+        // immediately. Test the current exact curve even before the next paint.
+        const auto zero = projectPoint(0, 0);
+        const auto z = projectPoint(1, 0) - zero, r = projectPoint(0, 1) - zero;
+        const QTransform projection(z.x(), z.y(), r.x(), r.y(), zero.x(), zero.y());
+        QPainterPathStroker clickArea;
+        clickArea.setCapStyle(Qt::RoundCap);
+        clickArea.setJoinStyle(Qt::RoundJoin);
+        clickArea.setWidth(16.);
+        if (clickArea.createStroke(projectedCircularArc(circularTrial->decodedArc, projection)).contains(position))
+            Q_EMIT blockClicked(circularTrialLine, modifiers);
+        else
+            Q_EMIT clearSelectionRequested();
+        return;
+    }
     const auto distanceTo = [position](QPointF a, QPointF b)
     {
         const auto d = b - a;
@@ -772,7 +901,7 @@ void TrajectoryCanvas::selectAt(QPointF position, Qt::KeyboardModifiers modifier
 }
 void TrajectoryCanvas::mouseMoveEvent(QMouseEvent* e)
 {
-    if (pressed == Qt::NoButton || !program)
+    if (pressed == Qt::NoButton || (!program && !circularTrial))
         return;
     if (!panning && (e->position() - pressPoint).manhattanLength() < 3)
         return;
@@ -804,7 +933,7 @@ bool TrajectoryCanvas::event(QEvent* event)
 }
 void TrajectoryCanvas::wheelEvent(QWheelEvent* e)
 {
-    if (!program || pressed != Qt::NoButton)
+    if ((!program && !circularTrial) || pressed != Qt::NoButton)
         return;
     auto& mapping = viewport();
     const auto next = std::clamp(mapping.scale * std::pow(1.15, e->angleDelta().y() / 120.), .0001, 100.);

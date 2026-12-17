@@ -61,6 +61,89 @@ static QJsonObject runStepModule(const QStringList& arguments, const QByteArray&
     return reply.linear;
 }
 
+StepGeometryError inspectAnalyticStepSource(const QByteArray& bytes, std::stop_token stop)
+{
+    if (bytes.isEmpty() || bytes.size() > maximumStepBytes)
+        throw std::runtime_error("Недопустимый размер STEP для эскиза.");
+    try
+    {
+        (void)runStepModule({}, bytes, stop);
+    }
+    catch (const StepGeometryError& result)
+    {
+        if (result.analyticProfile)
+        {
+            auto reply = result;
+            reply.analyticSourceStep = bytes;
+            return reply;
+        }
+        throw;
+    }
+    throw std::runtime_error("STEP не содержит поддерживаемого аналитического эскиза со скруглением.");
+}
+
+QByteArray buildAnalyticStepCopy(const compute::MeridianProfile& profile, std::stop_token stop)
+{
+    using c = compute::MeridianBoundaryRole;
+    if (profile.role() != compute::MeridianProfileRole::Nominal ||
+        profile.capability() != compute::MeridianProfileCapability::CertifiedMonotoneSection ||
+        !profile.frontFace() || !profile.backFace() || !profile.axis() || !profile.inner().empty())
+        throw std::runtime_error("Копия STEP доступна только для проверенного эскиза сплошного вала.");
+
+    QJsonArray outline;
+    const auto point = [](compute::Point p) { return QJsonArray{p.z, p.r}; };
+    const auto add = [&](const compute::MeridianEdge& edge, const compute::MeridianCurve& curve)
+    {
+        const auto surface = [&]() -> QString
+        {
+            switch (edge.role)
+            {
+                case c::FrontFace: return "front-end";
+                case c::BackFace: return "back-end";
+                case c::Axis: return "solid-axis";
+                case c::Inner: return {};
+                case c::Outer:
+                    if (std::holds_alternative<compute::MeridianArc>(curve))
+                        return "outer-fillet";
+                    const auto& line = std::get<compute::MeridianLine>(curve);
+                    if (line.from.z == line.to.z)
+                        return "outer-shoulder";
+                    if (line.from.r == line.to.r)
+                        return "outer-cylinder";
+                    return {};
+            }
+            return {};
+        }();
+        if (surface.isEmpty())
+            throw std::runtime_error("В аналитическом эскизе есть неподдерживаемая поверхность для копии STEP.");
+        QJsonObject record{{"id", QString::fromStdString(edge.id)}, {"surface", surface}};
+        std::visit([&](const auto& typed)
+        {
+            record.insert("from", point(typed.from));
+            record.insert("to", point(typed.to));
+        }, curve);
+        if (const auto* arc = std::get_if<compute::MeridianArc>(&curve))
+        {
+            record.insert("center", point(arc->center));
+            record.insert("sweepRadians", arc->signedSweepRadians);
+        }
+        outline.append(record);
+    };
+    for (const auto& edge : profile.outer())
+        add(edge, edge.curve);
+    add(*profile.backFace(), profile.backFace()->curve);
+    add(*profile.axis(), compute::reverseMeridianCurve(profile.axis()->curve));
+    add(*profile.frontFace(), profile.frontFace()->curve);
+    const QJsonObject request{{"version", 1}, {"units", "mm"}, {"scope", "full-meridian"}, {"datum", "cad-end"},
+                              {"motionAllowed", false}, {"lengthMm", profile.length()},
+                              {"volumeMm3", compute::meridianVolume(profile)}, {"outline", outline}};
+    const auto reply = runStepModule({"--write-analytic-preview"}, QJsonDocument(request).toJson(QJsonDocument::Compact), stop);
+    const auto result = reply.value("step").toString().toLatin1();
+    if (result.size() > maximumStepBytes || !result.startsWith("ISO-10303-21;"))
+        throw std::runtime_error("CAD-модуль не вернул аналитическую копию STEP.");
+    return result;
+}
+
 Parameters importStep(const QString& path, QByteArray* source, std::stop_token stop)
 {
     const QFileInfo info(path);
@@ -72,7 +155,17 @@ Parameters importStep(const QString& path, QByteArray* source, std::stop_token s
     const auto bytes = input.read(maximumStepBytes + 1);
     if (bytes.isEmpty() || bytes.size() > maximumStepBytes || input.error() != QFileDevice::NoError)
         throw std::runtime_error("Не удалось прочитать исходную модель STEP.");
-    const auto data = runStepModule({}, bytes, stop);
+    QJsonObject data;
+    try
+    {
+        data = runStepModule({}, bytes, stop);
+    }
+    catch (StepGeometryError& result)
+    {
+        if (result.analyticProfile)
+            result.analyticSourceStep = bytes;
+        throw;
+    }
     if (data["outer"].toArray().isEmpty())
         throw std::runtime_error("В STEP отсутствует распознанный профиль.");
     TurningProfile pr;

@@ -1,5 +1,6 @@
 #include "step_analytic_preview.h"
 #include "step_analytic_profile.h"
+#include "step_analytic_writer.h"
 #include <BRepAdaptor_Curve.hxx>
 #include <BRepAdaptor_Surface.hxx>
 #include <BRepCheck_Analyzer.hxx>
@@ -446,6 +447,8 @@ int main(int argc, char** argv)
             reply = recognize(preview, suspect, detail, profile);
         else if (argc == 2 && std::string_view(argv[1]) == "--write")
             reply = {{"step", writeStepModel(std::cin)}};
+        else if (argc == 2 && std::string_view(argv[1]) == "--write-analytic-preview")
+            reply = {{"step", pf_step::writeAnalyticPreviewStep(std::cin)}};
         else
             throw std::runtime_error("Неизвестная команда модуля STEP.");
     }
