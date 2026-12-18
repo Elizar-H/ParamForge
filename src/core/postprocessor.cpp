@@ -48,6 +48,10 @@ compute::MotionMode nativeMode(const QString& mode)
         return compute::MotionMode::Rapid;
     if (mode == "G1")
         return compute::MotionMode::Linear;
+    if (mode == "G2")
+        return compute::MotionMode::ShoulderFillet;
+    if (mode == "G3")
+        return compute::MotionMode::BoreArc;
     throw std::invalid_argument("Неподдерживаемый режим движения в плане обработки.");
 }
 
@@ -57,6 +61,8 @@ QString desktopMode(compute::MotionMode mode)
     {
     case compute::MotionMode::Rapid: return QStringLiteral("G0");
     case compute::MotionMode::Linear: return QStringLiteral("G1");
+    case compute::MotionMode::ShoulderFillet: return QStringLiteral("G2");
+    case compute::MotionMode::BoreArc: return QStringLiteral("G3");
     }
     throw std::invalid_argument("Неподдерживаемый режим движения в плане обработки.");
 }
@@ -83,7 +89,7 @@ compute::NcPlan nativePlan(const Plan& plan)
         if (i.kind == InstructionKind::Motion)
         {
             const auto& m = i.motion;
-            instruction.motion = {m.x, m.z, nativeMode(m.mode), m.transition.toStdString(), m.feed, m.rpm};
+            instruction.motion = {m.x, m.z, nativeMode(m.mode), m.transition.toStdString(), m.feed, m.rpm, m.center};
         }
         native.instructions.push_back(std::move(instruction));
     }
@@ -118,6 +124,8 @@ compute::PlannedTransition nativeTransition(const Transition& transition)
         .axialAllowance = transition.axialAllowance,
         .strokes = {},
     };
+    for (const auto& id : transition.sharedSurfaces)
+        native.sharedSurfaces.push_back(id.toStdString());
     native.strokes.reserve(static_cast<std::size_t>(transition.strokes.size()));
     for (const auto& stroke : transition.strokes)
         native.strokes.push_back({stroke.coordinate, stroke.moveCount, stroke.cutMinutes});
@@ -150,7 +158,7 @@ Program restorePostedProgram(const Plan& plan, const compute::NcPostedProgram& n
     {
         const auto& motion = m.motion;
         p.moves.append({motion.x, motion.z, desktopMode(motion.mode), QString::fromStdString(motion.transition),
-                        m.line, motion.feed, motion.rpm});
+                        m.line, motion.feed, motion.rpm, motion.center});
     }
     p.transitions = plan.transitions;
     for (qsizetype i = 0; i < p.transitions.size(); ++i)

@@ -80,7 +80,7 @@ ProfilePreparation prepareProfile(const RawProfileTurning& raw, const ProfilePre
             result.controller = Controller::Sinumerik840Dsl;
         const ProfileProcessInput input{result.normalized->blank, raw.controller, raw.rpmMax, raw.finishAllowance};
         const auto report = [&](const ProfileProcessIssue& issue) { result.issues.emplace_back(issue); };
-        visitProfileParameterIssues(input, report);
+        visitProfileParameterIssues(shaped, input, report);
         result.afterParameterIssues = result.issues.size();
         visitProfileSpeedLimitIssues(input, report);
         visitProfileStockIssues(shaped, input, stock, report);

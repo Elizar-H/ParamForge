@@ -2,7 +2,6 @@
 #include "controls.h"
 #include "core/tooling.h"
 #include "core/turning_profile.h"
-#include <QButtonGroup>
 #include <QHeaderView>
 #include <QLabel>
 #include <QResizeEvent>
@@ -74,51 +73,6 @@ QHash<QString, ToolLabel> toolLabels(const Parameters& p)
     }
     return result;
 }
-
-ToolPages::ToolPages(QWidget* page, QWidget* parent, QWidget* library) : QWidget(parent)
-{
-    auto* layout = new QVBoxLayout(this);
-    layout->setContentsMargins(0, 0, 0, 0);
-    layout->setSpacing(0);
-    auto* tabs = new QHBoxLayout;
-    tabs->setContentsMargins(ContentSideInset, PanelInset, ContentSideInset, 0);
-    auto* group = new QButtonGroup(this);
-    const auto tab = [&](const QString& name, const QString& text)
-    {
-        auto* button = new SelectionButton(this);
-        button->setText(text);
-        button->setObjectName(name);
-        group->addButton(button);
-        tabs->addWidget(button);
-        return button;
-    };
-    tabs->setSpacing(0);
-    list = tab("allTools", tr("В проекте"));
-    catalogTab = tab("standardTools", tr("Каталог"));
-    catalogTab->setToolTip(tr("Библиотека и инструменты этой детали. Постоянные записи меняются в настройках."));
-    tabs->addStretch();
-    layout->addLayout(tabs);
-    layout->addWidget(page, 1);
-    layout->addWidget(library, 1);
-    list->setChecked(true);
-    library->hide();
-    connect(list, &QToolButton::toggled, this, [this, page, library](bool active)
-    {
-        page->setVisible(active);
-        library->setVisible(!active);
-        Q_EMIT browsingChanged();
-    });
-}
-
-void ToolPages::showEditor() { list->setChecked(true); }
-void ToolPages::showCatalog() { catalogTab->setChecked(true); }
-
-void ToolPages::restoreCatalog(QWidget* catalog)
-{
-    layout()->addWidget(catalog);
-    catalog->setVisible(browsing());
-}
-bool ToolPages::browsing() const { return !list->isChecked(); }
 
 ProgramTools::ProgramTools(QWidget* parent) : QWidget(parent)
 {

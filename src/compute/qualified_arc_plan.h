@@ -9,7 +9,7 @@ namespace pf::compute::qualified_job
 // Every physical integer below uses 1/20000 mm (Z and radial R), except
 // feed (wire 1/10000 mm/rev), spindle rpm, and the station/corrector numbers.
 // Deliberate limit of this two-land shoulder recipe, not of the general NC API.
-inline constexpr auto ArcMaximumQualifiedRadius = 10 * ArcPhysicalTicksPerMillimetre;
+inline constexpr auto ArcMaximumQualifiedRadius = static_cast<std::int64_t>(MaxShoulderFilletRadius * ArcPhysicalTicksPerMillimetre);
 enum class ArcStockPreparation { Undeclared, LocalizedNormalShellAndRearTail };
 enum class ArcHandling { Undeclared, ManualPartAndTurnOverWithRearTail };
 enum class ArcSetupDatum { Undeclared, FrontAimAtZZero, ReflectedRearAimAtZZero };

@@ -32,105 +32,118 @@ QRect disclosureRect(const QWidget* row)
 }
 
 // The same silhouettes identify sections with or without captions.
-enum class SectionIcon { None, Sizes, Chamfer, Stock, Tools, Machining, Code, Route, Operation, Details, Expand, Collapse };
+enum class SectionIcon { None, Sizes, Stock, Tools, Machining, Code, Route, Operation, Details, Expand, Collapse };
 
-void drawSectionIcon(QPainter& p, QPointF center, SectionIcon icon, bool highlightArrow = false)
+void drawSectionIcon(QPainter& p, QPointF center, SectionIcon icon, int side, bool highlightArrow = false)
 {
     p.save();
     const auto ink = p.pen().color();
-    // Align the centre of an odd-pixel stroke with a device pixel, even strokes with its edge.
-    const qreal scale = p.deviceTransform().m11();
-    const int pixels = qRound(1.45 * scale);
-    const qreal offset = pixels % 2 ? .5 : 0.;
-    const auto align = [&](qreal v) { return (qRound((v - 10) * scale - offset) + offset) / scale; };
-    p.translate(align(center.x()), align(center.y()));
-    p.setPen(QPen(ink, std::max<qreal>(1.35, pixels / scale), Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
-    p.setBrush(Qt::NoBrush);
-    const auto line = [&p](int x1, int y1, int x2, int y2) { p.drawLine(x1, y1, x2, y2); };
-    const auto path = [&p](std::initializer_list<QPointF> points) {
-        p.drawPolyline(points.begin(), int(points.size()));
+    // Work on a 16-unit square. Snap stroke centres and widths separately so
+    // adjacent lines stay equally heavy at 125% and 150% display scaling.
+    const auto device = p.deviceTransform();
+    const auto pixels = std::max(1, qRound(side * device.m11()));
+    const auto topLeft = device.map(center) - QPointF(pixels / 2., pixels / 2.);
+    p.translate(device.inverted().map(QPointF(topLeft.toPoint())));
+    const qreal unit = pixels / 16.;
+    p.scale(unit / device.m11(), unit / device.m11());
+    const int width = std::max(1, qRound(1.2 * unit));
+    const auto grid = [=](qreal v) { return (width / 2. + qRound(v * (pixels - width) / 16.)) / unit; };
+    const auto pt = [grid](qreal x, qreal y) { return QPointF(grid(x), grid(y)); };
+    const auto line = [&](qreal x1, qreal y1, qreal x2, qreal y2) {
+        p.drawLine(pt(x1, y1), pt(x2, y2));
     };
+    const auto node = [&](qreal x, qreal y) {
+        const int size = qRound(unit * 3.5);
+        const auto corner = [&](qreal v) { return qRound(grid(v) * unit - size / 2.) / unit; };
+        p.fillRect(QRectF(corner(x), corner(y), size / unit, size / unit), ink);
+    };
+    const auto solid = [&](const QPolygonF& points) {
+        QPainterPath shape;
+        shape.addPolygon(points);
+        p.fillPath(shape, ink);
+    };
+    p.setBrush(Qt::NoBrush);
+    p.setPen(QPen(ink, width / unit, Qt::SolidLine, Qt::SquareCap, Qt::MiterJoin));
     switch (icon)
     {
     case SectionIcon::Sizes:
-        line(2, 4, 2, 16);
-        line(18, 4, 18, 16);
-        line(6, 10, 14, 10);
-        p.setPen(Qt::NoPen);
-        p.setBrush(ink);
-        p.drawPolygon(QPolygonF{{2, 10}, {7, 7.5}, {7, 12.5}});
-        p.drawPolygon(QPolygonF{{18, 10}, {13, 7.5}, {13, 12.5}});
-        break;
-    case SectionIcon::Chamfer:
-        p.drawPolygon(QPolygonF{{2, 3}, {11, 3}, {18, 10}, {18, 17}, {2, 17}});
+        line(0, 1, 0, 15);
+        line(16, 1, 16, 15);
+        line(4, 8, 12, 8);
+        solid({{0, grid(8)}, {5.4, grid(8) - 2.6}, {5.4, grid(8) + 2.6}});
+        solid({{16, grid(8)}, {10.6, grid(8) - 2.6}, {10.6, grid(8) + 2.6}});
         break;
     case SectionIcon::Stock:
     {
+        const QRectF back(pt(0, 2), pt(7, 14));
+        const QRectF end(pt(9, 2), pt(16, 14));
         QPainterPath bar;
-        bar.moveTo(14, 4);
-        bar.lineTo(6, 4);
-        bar.arcTo(QRectF(2, 4, 8, 12), 90, 180);
-        bar.lineTo(14, 16);
+        bar.moveTo(end.center().x(), end.top());
+        bar.arcTo(back, 90, 180);
+        bar.lineTo(end.center().x(), end.bottom());
         p.drawPath(bar);
-        p.drawEllipse(QRectF(10, 4, 8, 12));
+        p.drawEllipse(end);
         break;
     }
-    case SectionIcon::Tools:
-        p.drawPolygon(QPolygonF{{2, 2}, {16, 4}, {18, 18}, {4, 16}});
-        p.drawEllipse(QPointF(10, 10), 3, 3);
-        break;
     case SectionIcon::Machining:
-        p.drawPolygon(QPolygonF{{2, 7}, {10, 7}, {10, 12}, {18, 12}, {18, 17}, {2, 17}});
-        path({{2, 3}, {14, 3}, {14, 8}, {18, 8}});
+        p.drawPolygon(QPolygonF{pt(0, 3), pt(7, 3), pt(7, 7), pt(16, 7),
+                                pt(16, 12), pt(7, 12), pt(7, 16), pt(0, 16)});
+        line(7, 7, 7, 12);
+        solid({{9, 0}, {16, 0}, {9, 5.5}});
         break;
+    case SectionIcon::Tools:
+    {
+        p.drawPolyline(QPolygonF{pt(2, 5), pt(2, 1), pt(7, 1), pt(10, 3), pt(16, 3),
+                                 pt(16, 11), pt(11, 11), pt(10, 12)});
+        QPainterPath insert;
+        insert.addPolygon(QPolygonF{{0, 15}, {1, 7.5}, {8.2, 6.7}, {7.3, 14}});
+        insert.addEllipse(QPointF(4.1, 10.9), 1.5, 1.5);
+        p.fillPath(insert, ink);
+        break;
+    }
     case SectionIcon::Code:
-        path({{6, 5}, {1, 10}, {6, 15}});
-        line(12, 3, 8, 17);
-        path({{14, 5}, {19, 10}, {14, 15}});
+        line(0, 1, 8, 1);
+        line(0, 5, 6, 5);
+        line(0, 9, 3, 9);
+        p.drawPolyline(QPolygonF{pt(2, 14), pt(8, 14), pt(14, 8), pt(14, 2)});
+        node(2, 14);
+        node(14, 2);
         break;
     case SectionIcon::Route:
-        for (const int y : {4, 10, 16})
+        line(2, 2, 2, 14);
+        for (const int y : {2, 8, 14})
         {
-            p.fillRect(QRectF(2, y - 1.5, 3, 3), ink);
-            line(8, y, 18, y);
+            node(2, y);
+            line(7, y, y == 14 ? 12 : 16, y);
         }
         break;
     case SectionIcon::Operation:
-        p.drawRect(QRectF(2, 3, 16, 14));
-        line(2, 8, 18, 8);
-        line(2, 12, 18, 12);
-        line(7, 8, 7, 17);
+        p.drawRect(QRectF(pt(0, 1), pt(16, 15)));
+        line(0, 5, 16, 5);
+        line(0, 10, 16, 10);
+        line(5, 5, 5, 15);
         break;
     case SectionIcon::Details:
-        p.drawRect(QRectF(2, 4, 16, 12));
-        line(10, 8, 16, 8);
-        line(10, 12, 15, 12);
-        p.setPen(Qt::NoPen);
-        p.setBrush(ink);
-        p.drawEllipse(QPointF(6, 8.5), 1.8, 1.8);
-        p.drawChord(QRectF(3, 11, 6, 5), 0, 180 * 16);
+        p.drawPolygon(QPolygonF{pt(2, 0), pt(10, 0), pt(15, 5), pt(15, 16), pt(2, 16)});
+        solid({pt(10, 0), pt(10, 5), pt(15, 5)});
+        line(5, 8, 12, 8);
+        line(5, 12, 10, 12);
         break;
     case SectionIcon::Expand:
     case SectionIcon::Collapse:
-        p.drawRect(QRectF(2, 2, 16, 16));
-        line(7, 2, 7, 18);
-        if (highlightArrow)
-        {
-            auto pen = p.pen();
-            pen.setColor(accentColor());
-            p.setPen(pen);
-        }
+        p.drawRect(QRectF(pt(0, 1), pt(16, 15)));
+        p.fillRect(QRectF(pt(0, 1), pt(4, 15)), ink);
+        p.setPen(QPen(highlightArrow ? accentColor() : ink, 1.6, Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin));
         if (icon == SectionIcon::Expand)
-            path({{11, 7}, {14, 10}, {11, 13}});
+            p.drawPolyline(QPolygonF{{8, 5}, {11, 8}, {8, 11}});
         else
-            path({{14, 7}, {11, 10}, {14, 13}});
+            p.drawPolyline(QPolygonF{{11, 5}, {8, 8}, {11, 11}});
         break;
     case SectionIcon::None:
         break;
     }
     p.restore();
 }
-
 
 // The divider and row indicators stay above the scrolling navigation content.
 class NavigationEdge final : public QWidget
@@ -230,7 +243,7 @@ class SidebarToggle final : public QToolButton
         QPainter p(this);
         p.setRenderHint(QPainter::Antialiasing);
         p.setPen(palette().color(QPalette::ButtonText));
-        drawSectionIcon(p, {width() / 2., height() / 2.}, isChecked() ? SectionIcon::Expand : SectionIcon::Collapse,
+        drawSectionIcon(p, {width() / 2., height() / 2.}, isChecked() ? SectionIcon::Expand : SectionIcon::Collapse, 16,
                         isEnabled() && (underMouse() || isDown()));
     }
 };
@@ -332,7 +345,8 @@ class NavButton final : public QToolButton
             p.save();
             if (!property("currentLocation").toBool() && !property("navigationHover").toBool())
                 p.setPen(muted());
-            drawSectionIcon(p, {compact ? width() / 2. : 22., height() / 2.}, icon);
+            const int side = compact ? std::min(20, height() - 6) : 14;
+            drawSectionIcon(p, {compact ? width() / 2. : 22., height() / 2.}, icon, side);
             p.restore();
             if (compact)
                 return;
@@ -398,7 +412,7 @@ NavigationSidebar::NavigationSidebar(QWidget* parent) : QWidget(parent)
     rows->setSpacing(0);
     edge = new NavigationEdge(navigation, rows, this);
     const QStringList names = {"Деталь", "Технология", "Код и траектория", "Документация"};
-    const QVector<QStringList> children = {{"Размеры", "Фаски"},
+    const QVector<QStringList> children = {{"Размеры"},
                                            {"Заготовка", "Инструменты", "Обработка"}, {},
                                            {"Маршрутная", "Операционная", "Реквизиты"}};
     for (int i = 0; i < names.size(); ++i)
@@ -467,7 +481,7 @@ void NavigationSidebar::addSection(Group group, const QString& text)
     auto* child = new NavButton(text, false, rows->parentWidget());
     child->setObjectName(QString("section_%1_%2").arg(group).arg(index));
     static const QVector<QVector<SectionIcon>> icons = {
-        {SectionIcon::Sizes, SectionIcon::Chamfer},
+        {SectionIcon::Sizes},
         {SectionIcon::Stock, SectionIcon::Tools, SectionIcon::Machining}, {},
         {SectionIcon::Route, SectionIcon::Operation, SectionIcon::Details}};
     child->icon = icons[group][index];
@@ -529,14 +543,6 @@ void NavigationSidebar::setDocumentState(bool open, bool enabled)
     documentOpen = open;
     editable = enabled;
     arrange();
-}
-void NavigationSidebar::setChamfersAvailable(bool available)
-{
-    if (hasChamfers != available)
-    {
-        hasChamfers = available;
-        arrange();
-    }
 }
 void NavigationSidebar::mountDimensions(DimensionPanel* panel)
 {
@@ -605,7 +611,7 @@ void NavigationSidebar::arrange()
     int visibleRows = rail ? 1 : int(pageButtons.size()) - int(!showCode);
     for (int i = 0; i < pageButtons.size(); ++i)
         if (editable && (rail || pageButtons[i]->isChecked()))
-            visibleRows += int(sections[i].size()) - int(i == Part && !hasChamfers);
+            visibleRows += int(sections[i].size());
     const int gaps = rail ? int(groupLines.size()) * 11 : 0;
     const int rowHeight = laidOut ? (navigation->viewport()->height() - 6 - gaps) / std::max(1, visibleRows)
                                   : SidebarBandHeight;
@@ -628,7 +634,7 @@ void NavigationSidebar::arrange()
             auto* button = static_cast<NavButton*>(sections[i][j]);
             button->setCompact(rail, rowHeight);
             button->setProperty("currentLocation", showChildren && current && j == currentSection);
-            button->setVisible(showChildren && (i != Part || j == 0 || hasChamfers));
+            button->setVisible(showChildren);
             button->setChecked(current && j == currentSection && (i != Part || j != 0 || dimensionsOpen));
             if (i == Part && j == 0)
             {

@@ -1,4 +1,5 @@
 #pragma once
+#include "compute/cut_stages.h"
 #include <QTableWidget>
 #include <QPointer>
 
@@ -21,7 +22,7 @@ class ToolAssignments final : public QWidget
     {
         QString id, setup, surface, diameter, length, previous;
         bool calculated = false;
-        enum class Scope { Single, Both, RoughOnly } scope = Scope::Single;
+        compute::CutStages scope = compute::CutStages::Single;
         QString limit, issue;
         enum class Problem { Depth, Diameter, Groove, Opening } problem = Problem::Depth;
         bool operator==(const Row&) const = default;
@@ -30,7 +31,6 @@ class ToolAssignments final : public QWidget
     void setRows(const QString& tool, int number, const QList<Row>& uses, const QList<Row>& targets, const QStringList& current);
     void compare(const QString& caption, const QList<Row>& targets, const QString& valueHeader, bool showIssue = true);
     void setProject(const Project*);
-    QStringList additionalEdges(const QStringList& tools, const QStringList& surfaces) const;
     QStringList programsFor(const QString& tool) const;
     QStringList preview() const;
     bool pickSurface(const QString& id, Qt::KeyboardModifiers modifiers);
@@ -64,12 +64,12 @@ class ToolAssignments final : public QWidget
         QString setup, step, title;
         int line;
         PathStage stage;
-        bool finishesShoulder, chamfer, flipped;
+        bool chamfer;
         bool operator==(const Frame&) const = default;
     };
     QHash<QString, QHash<QString, QList<Frame>>> references; // Tool ID, then surface ID.
     QList<Row> assigned, available;
-    QWidget* frameLinks(int row, const QString& surface, const QList<Frame>&);
+    QWidget* frameLinks(int row);
     QStringList selected;
     QStringList selectedIds() const;
     bool assigning = false;

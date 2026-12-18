@@ -1,9 +1,9 @@
 #include "controls.h"
 #include "core/card_additions.h"
-#include "drawing.h"
 #include "part_3d.h"
 #include "theme.h"
 #include <QAbstractItemView>
+#include <QActionGroup>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QHBoxLayout>
@@ -13,6 +13,7 @@
 #include <QPainter>
 #include <QResizeEvent>
 #include <QScreen>
+#include <QSettings>
 #include <QStackedWidget>
 #include <QStylePainter>
 #include <QToolTip>
@@ -326,7 +327,7 @@ class DrawingModeButton final : public SelectionButton
   protected:
     void mousePressEvent(QMouseEvent* event) override
     {
-        if (viewOptions && (event->button() == Qt::RightButton || (isChecked() && event->button() == Qt::LeftButton)))
+        if (hasOptions() && (event->button() == Qt::RightButton || (isChecked() && event->button() == Qt::LeftButton)))
         {
             pressed = event->button();
             setDown(true);
@@ -348,7 +349,7 @@ class DrawingModeButton final : public SelectionButton
     void keyPressEvent(QKeyEvent* event) override
     {
         const auto key = event->key();
-        if (viewOptions && (key == Qt::Key_Menu || key == Qt::Key_F4 ||
+        if (hasOptions() && (key == Qt::Key_Menu || key == Qt::Key_F4 ||
             (key == Qt::Key_Down && event->modifiers() == Qt::AltModifier) ||
             (isChecked() && (key == Qt::Key_Space || key == Qt::Key_Return || key == Qt::Key_Enter))))
         {
@@ -362,13 +363,16 @@ class DrawingModeButton final : public SelectionButton
     void paintEvent(QPaintEvent* event) override
     {
         SelectionButton::paintEvent(event);
-        if (arrow && isChecked())
+        if (hasOptions() && isChecked())
             arrow->paint(this, {width() - modeArrowWidth(this) / 2. - 1., height() / 2. + 1.}, muted());
     }
 
   private:
+    bool hasOptions() const { return viewOptions && viewOptions->isEnabled(); }
     void toggleOptions()
     {
+        if (!hasOptions())
+            return;
         if (viewOptions->isVisible())
             return viewOptions->hide();
         if (!isChecked())
@@ -462,6 +466,45 @@ QMenu* modelViewOptions(const QString& prefix, Part3D* model, QWidget* parent)
     return solidOptions;
 }
 
+namespace
+{
+// One preference for every dimensioned drawing, including the preview beside a card.
+// The actions belong to the application, not to the current part or a particular menu.
+QActionGroup* dimensionChoices()
+{
+    static auto* choices = [] {
+        auto* group = new QActionGroup(qApp);
+        const auto add = [group](DimensionMode mode, const QString& text, const QString& hint)
+        {
+            auto* action = group->addAction(text);
+            action->setCheckable(true);
+            action->setData(QVariant::fromValue(mode));
+            action->setToolTip(hint);
+            return action;
+        };
+        auto* automatic = add(DimensionMode::Automatic, DrawingToolbar::tr("Авто"),
+                              DrawingToolbar::tr("Если места мало, оставить только выбранный размер"));
+        auto* always = add(DimensionMode::Always, DrawingToolbar::tr("Всегда показывать"),
+                           DrawingToolbar::tr("Показывать все размеры при любом масштабе"));
+        auto* hidden = add(DimensionMode::Hidden, DrawingToolbar::tr("Скрыть"),
+                           DrawingToolbar::tr("Оставить контур и оси без размерных линий"));
+        const auto saved = QSettings().value("appearance/dimensions").toString();
+        (saved == "always" ? always : saved == "hidden" ? hidden : automatic)->setChecked(true);
+        QObject::connect(group, &QActionGroup::triggered, group, [always, hidden](QAction* selected) {
+            QSettings().setValue("appearance/dimensions",
+                                 selected == always ? "always" : selected == hidden ? "hidden" : "auto");
+        });
+        return group;
+    }();
+    return choices;
+}
+}
+
+DimensionMode DrawingToolbar::dimensionMode() const
+{
+    return dimensionChoices()->checkedAction()->data().value<DimensionMode>();
+}
+
 DrawingToolbar::DrawingToolbar(const QString& prefix, Part3D* model, QWidget* parent) : QWidget(parent)
 {
     setObjectName("drawingViewToolbar");
@@ -483,13 +526,27 @@ DrawingToolbar::DrawingToolbar(const QString& prefix, Part3D* model, QWidget* pa
         if (solid->isChecked())
             model->fitView();
     });
+    flatOptions = new ViewMenu(this);
+    flatOptions->setObjectName("viewOptions");
+    flatOptions->setAccessibleName(tr("Размеры на чертеже"));
+    flatOptions->setToolTipsVisible(true);
+    auto* heading = flatOptions->addAction(tr("Размеры"));
+    heading->setEnabled(false);
+    auto headingFont = flatOptions->font();
+    headingFont.setWeight(QFont::DemiBold);
+    heading->setFont(headingFont);
+    flatOptions->addActions(dimensionChoices()->actions());
+    connect(dimensionChoices(), &QActionGroup::triggered, this, [this] {
+        selectMode(flat->group()->checkedId());
+        Q_EMIT dimensionModeChanged(dimensionMode());
+    });
     solidOptions = modelViewOptions(prefix, model, this);
     section = solidOptions->findChild<QAction*>(prefix + "modelSection");
     connect(section, &QAction::triggered, this, [this] { manualSection = true; });
     auto* group = new QButtonGroup(this);
     for (int i = 0; i < 2; ++i)
     {
-        auto* button = viewModeButton(this, i ? solidOptions : nullptr);
+        auto* button = viewModeButton(this, i ? solidOptions : flatOptions);
         (i ? solid : flat) = button;
         button->setObjectName(prefix + (i ? "view3D" : "view2D"));
         button->setText(i ? "3D" : "2D");
@@ -526,7 +583,7 @@ void DrawingToolbar::updateButtonWidths()
     const int row = fit->sizeHint().height();
     const bool drawing = flat->isChecked() && drawingAvailable;
     const bool withFit = (drawing && fitNeeded) || solid->isChecked();
-    const bool withTolerance = drawing && tolerances->isVisible();
+    const bool withTolerance = drawing && dimensionMode() != DimensionMode::Hidden && tolerances->isVisible();
     fit->setVisible(withFit);
     deviations->setVisible(withTolerance);
     const int count = int(withTolerance) + int(withFit);
@@ -555,16 +612,35 @@ void DrawingToolbar::setDimensionOptions(bool hasDeviations, bool available)
 {
     tolerances->setVisible(hasDeviations);
     drawingAvailable = available;
+    if (!available)
+        flatOptions->hide();
+    flatOptions->setEnabled(available);
     selectMode(flat->group()->checkedId());
 }
 void DrawingToolbar::selectMode(int index)
 {
+    flat->setMenu(index == 0 && drawingAvailable ? flatOptions : nullptr);
     solid->setMenu(index == 1 ? solidOptions : nullptr);
-    fit->setAccessibleName(index == 1 ? tr("Вписать модель") : tr("Показать все размеры"));
-    fit->setToolTip(index == 1 ? tr("Вписать модель · двойной щелчок колёсиком\n"
-                                    "Вращение — левая кнопка, сдвиг — зажатое колёсико")
-                               : fit->accessibleName());
+    if (index == 1)
+    {
+        fit->setAccessibleName(tr("Вписать модель"));
+        fit->setToolTip(tr("Вписать модель · двойной щелчок колёсиком\n"
+                           "Масштаб — Ctrl + колёсико, сдвиг — зажатое колёсико\n"
+                           "Вращение — левая кнопка"));
+    }
+    else
+    {
+        const auto title = dimensionMode() == DimensionMode::Hidden ? tr("Вписать деталь") : tr("Показать все размеры");
+        fit->setAccessibleName(title);
+        fit->setToolTip(title + tr("\nВернуть исходный вид — двойной щелчок колёсиком"));
+    }
     flat->setAccessibleName(tr("Чертёж детали"));
+    const auto dimensions = tr("Размеры · %1").arg(dimensionChoices()->checkedAction()->text());
+    flat->setAccessibleDescription(drawingAvailable ? dimensions + tr(" · Alt+↓") : QString{});
+    flat->setToolTip(drawingAvailable ? dimensions + tr("\nПовторный щелчок — настройки размеров\n"
+                                                        "Масштаб — Ctrl + колёсико, сдвиг — зажатое колёсико\n"
+                                                        "Вернуть исходный вид — двойной щелчок колёсиком")
+                                     : flat->accessibleName());
     solid->setAccessibleName(tr("Модель детали"));
     if (auto* active = flat->group()->button(index))
         active->setChecked(true);

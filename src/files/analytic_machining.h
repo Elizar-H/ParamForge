@@ -27,4 +27,3 @@ namespace detail
 QByteArray arcEvidenceBytes(const compute::qualified_job::ArcPlanningInput&, bool offline);
 }
 } // namespace pf
-

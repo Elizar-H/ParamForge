@@ -14,7 +14,9 @@
 #include "tooling.h"
 #include "turning_profile.h"
 #include "verifier.h"
+#include <QJsonArray>
 #include <QJsonDocument>
+#include <QSet>
 #include <algorithm>
 #include <cmath>
 #include <stdexcept>
@@ -23,6 +25,75 @@ namespace pf
 {
 namespace
 {
+// Keep dormant values in the editable project for re-enabling a pass. Only
+// settings used by the current route belong in the heading shared by both NCs.
+QJsonObject releaseParameters(const Project& project)
+{
+    auto values = project.parameters.json();
+    // The title block is validated, saved and printed, but never posted to either NC.
+    for (const auto& field : schema()["cardFields"].toArray())
+        values.remove(field.toObject()["key"].toString());
+    values.remove("cardOverrides");
+    values.remove("cardAdditions");
+    values.remove("surfaceNames");
+    if (!values.contains("turning"))
+        return values;
+
+    auto profile = values.value("turning").toObject();
+    profile.remove("leftFaceName");
+    profile.remove("rightFaceName");
+    QSet<QString> assignedTools;
+    auto cuts = profile.value("cuts").toArray();
+    bool finishing = false;
+    for (qsizetype i = 0; i < cuts.size(); ++i)
+    {
+        auto cut = cuts.at(i).toObject();
+        if (cut.value("finishPass").toBool())
+            finishing = true;
+        else
+        {
+            cut.remove("finishFeed");
+            cut.remove("finishTool");
+        }
+        assignedTools.insert(cut.value("tool").toString());
+        if (cut.contains("finishTool"))
+            assignedTools.insert(cut.value("finishTool").toString());
+        if (cut.value("fixedRpm").toInt())
+            cut.remove("speed");
+        cuts.replace(i, cut);
+    }
+    if (!finishing)
+        values.remove("finishAllowance");
+    profile.insert("cuts", cuts);
+    if (project.calculations.drillDepth <= 0)
+        profile.remove("drilling");
+    else
+    {
+        auto drill = profile.value("drilling").toObject();
+        assignedTools.insert(drill.value("tool").toString());
+        if (drill.value("rpm").toInt())
+            drill.remove("speed");
+        profile.insert("drilling", drill);
+    }
+    // Keep labels and spare tools in the editable project. Only tools assigned
+    // to enabled passes contribute their geometry, station and offset to the ID.
+    for (const auto& key : QStringList{"outer", "inner", "tools"})
+    {
+        QJsonArray rows;
+        for (const auto& value : profile.value(key).toArray())
+        {
+            auto row = value.toObject();
+            if (key == "tools" && !assignedTools.contains(row.value("id").toString()))
+                continue;
+            row.remove("name");
+            rows.append(row);
+        }
+        profile.insert(key, rows);
+    }
+    values.insert("turning", profile);
+    return values;
+}
+
 QString sleeveGeometryKey(compute::SleeveGeometryField field)
 {
     using Field = compute::SleeveGeometryField;
@@ -95,8 +166,7 @@ Verification desktopVerification(const compute::NcVerification& native)
     for (const auto& problem : native.errors)
         checked.errors.append(QString::fromStdString(problem));
     for (const auto& move : native.moves)
-        checked.moves.append({move.x, move.z, move.mode == compute::MotionMode::Rapid ? "G0" : "G1",
-                              move.line, move.physicalLine, move.tool, move.feed, move.rpm});
+        checked.moves.append(desktopParsedMove(move));
     checked.cutMinutes = native.cutMinutes;
     return checked;
 }
@@ -365,19 +435,8 @@ Generation generate(const Parameters& input)
         project.parameters = resolveStock(input);
         project.calculations = calculate(project.parameters);
     }
-    auto activeParameters = project.parameters.json();
-    activeParameters.remove("cardOverrides");
-    activeParameters.remove("cardAdditions");
-    activeParameters.remove("surfaceNames");
-    auto activeProfile = activeParameters.value("turning").toObject();
-    if (activeParameters.contains("turning"))
-    {
-        activeProfile.remove("leftFaceName");
-        activeProfile.remove("rightFaceName");
-        activeParameters.insert("turning", activeProfile);
-    }
     const auto canonical = QByteArray(Version) + "|" +
-                           QJsonDocument(activeParameters).toJson(QJsonDocument::Compact);
+                           QJsonDocument(releaseParameters(project)).toJson(QJsonDocument::Compact);
     const auto digest = compute::sha256({canonical.constData(), static_cast<std::size_t>(canonical.size())});
     project.id = "V-" + QString::fromStdString(compute::sha256Hex(digest).substr(0, 16));
     const auto heading = (QStringLiteral("PARAMFORGE ") + QString::fromUtf8(Version) +
@@ -480,7 +539,7 @@ Generation generate(const Parameters& input)
                 const auto& a = program.moves[moveIndex];
                 const auto& b = program.verification.moves[moveIndex];
                 if (std::abs(a.x - b.x) > 1e-9 || std::abs(a.z - b.z) > 1e-9 || a.mode != b.mode || a.line != b.line ||
-                    (a.mode == "G1" &&
+                    (a.mode != "G0" &&
                      (!b.feed || !b.rpm || std::abs(*a.feed - *b.feed) > 1e-9 || std::abs(a.rpm - *b.rpm) > 1e-9)))
                 {
                     result.errors.append(Error{"nc", "Движения расчётного плана и сформированной УП различаются."});

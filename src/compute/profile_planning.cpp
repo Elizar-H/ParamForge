@@ -1,7 +1,9 @@
 #include "profile_planning.h"
 #include "axial_stock.h"
+#include "bore_arc.h"
 #include "native_plan_builder.h"
 #include "passes.h"
+#include "shoulder_fillet.h"
 #include "wire_number.h"
 #include <algorithm>
 #include <cmath>
@@ -48,6 +50,7 @@ struct ProfileTask
     std::size_t cutIndex = 0;
     bool finishing = false;
     bool inside = false;
+    std::vector<std::string> sharedSurfaces = {};
 };
 
 std::vector<ProfileTask> setupTasks(const ProfilePlanModel& pr, std::string_view setup, bool drill)
@@ -68,6 +71,7 @@ std::vector<ProfileTask> setupTasks(const ProfilePlanModel& pr, std::string_view
                 continue;
             // orderCuts already puts the roughing diameters in stock-removal order.
             const bool groove = tool.grooveWidth > 0;
+            ProfileTask task{ProfileTask::Surface, i};
             // A common OD interrupted by grooves only needs one roughing envelope.
             // Separate finish feeds and surface identifiers are retained.
             if (!inside && !groove && cut.finishPass && !rough.empty() && pr.land(cut.surface))
@@ -77,9 +81,13 @@ std::vector<ProfileTask> setupTasks(const ProfilePlanModel& pr, std::string_view
                 if (land && prev.finishPass && prev.tool == cut.tool && prev.depth == cut.depth &&
                     prev.feed == cut.feed && prev.sameSpindleMode(cut) &&
                     land->diameter.aim() == pr.land(cut.surface)->diameter.aim())
+                {
+                    task.sharedSurfaces = std::move(rough.back().sharedSurfaces);
+                    task.sharedSurfaces.push_back(prev.surface);
                     rough.pop_back();
+                }
             }
-            (groove ? grooveRough : rough).push_back({ProfileTask::Surface, i});
+            (groove ? grooveRough : rough).push_back(std::move(task));
             if (cut.finishPass)
                 (groove ? grooveFinish : finish).push_back({ProfileTask::Surface, i, true});
         }
@@ -124,6 +132,35 @@ std::vector<ProfilePassStage> profilePassStages(const ProfilePlanInput& input, c
     if (stages.empty() && shoulder)
         stages.push_back({end, end, cut.depth, cut.finishPass});
     return stages;
+}
+
+// Each roughing pass translates the same compensated contour radially.
+// Keep the two possible shapes (crown only and full flank) per tool/stage.
+void innerContour(NativePlanBuilder& builder, PlannedTransition& t, const BoreArcPath& path,
+                  double diameter, double target, double clearIn, const ProfilePlanTool& tool)
+{
+    const auto x = [&](Point p) { return roundTo(2 * p.r + (diameter - target), 4); };
+    if (-path.exit.z > tool.reach + 1.e-8)
+        throw std::domain_error("Для выхода на конец внутренней дуги не хватает рабочей глубины оправки.");
+    const double approach = std::max(diameter, clearIn);
+    if (std::min({approach, x(path.entry), x(path.exit), clearIn}) < tool.minBore - 1.e-8)
+        throw std::domain_error("Для первого прохода внутренней дуги нужна оправка с меньшим входным диаметром.");
+
+    // Engage the lip radially, then cut the arc including any short end
+    // chords. Retract radially at the actual end before traversing the bore.
+    const auto feed = [&](Point p) { builder.moveOnGrid(MotionMode::Linear, x(p), p.z, &t); };
+    builder.moveOnGrid(MotionMode::Linear, approach, path.entry.z, &t);
+    if (x(path.entry) != approach)
+        feed(path.entry);
+    if (path.entry != path.from)
+        feed(path.from);
+    builder.moveOnGrid(MotionMode::BoreArc, x(path.to), path.to.z, &t,
+                       NcArcCenter{path.center.z, x(path.center) / 2});
+    if (path.to != path.exit)
+        feed(path.exit);
+    if (x(path.exit) != clearIn)
+        builder.moveOnGrid(MotionMode::Linear, clearIn, path.exit.z, &t);
+    t.zEnd = path.exit.z;
 }
 
 struct ProfileStroke
@@ -460,7 +497,19 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                 next->zStart = prev.zEnd;
                 return true;
             }
-            if (inside)
+            const auto* outgoing = pr.land(prev.surface);
+            if (outgoing && outgoing->shoulderRadius > 0)
+            {
+                // A separate tool/setup must leave along the wall. Returning
+                // to the small cylinder at this Z would cut through the fillet.
+                const auto* neighbour = adjacentLand(pr.geometry.outer, prev.surface, flipped);
+                if (!neighbour)
+                    throw std::domain_error("Со стороны галтели нет смежной шейки.");
+                const double rim = neighbour->diameter.aim();
+                b.move(MotionMode::Linear, rim, prev.zEnd, &prev);
+                liftOutside(prev, rim, prev.zEnd, false);
+            }
+            else if (inside)
             {
                 b.move(MotionMode::Linear, c.clearIn, prev.zEnd, &prev);
                 b.move(MotionMode::Rapid, c.clearIn, safeZ, &prev);
@@ -487,7 +536,8 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
             {
                 leaveContour();
                 drillFromFront(b, active, pr, c, safeZ, input.rpmMax);
-                boreStock.remove(0., c.cutLength, c.boreEntryDiameter);
+                const double fullDepth = pr.geometry.blind ? boreDepth(pr.geometry, true) : c.cutLength;
+                boreStock.remove(0., fullDepth, c.boreEntryDiameter);
                 ++totalPasses;
                 continue;
             }
@@ -511,8 +561,16 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
             const auto joint = split.find(cut.surface);
             const bool partial = joint != split.cend();
             const auto* next = adjacentLand(inside ? pr.geometry.inner : pr.geometry.outer, cut.surface, flipped);
-            const bool shoulder = next && !partial && tool.grooveWidth == 0 &&
-                (inside ? next->diameter.aim() < land->diameter.aim() : next->diameter.aim() > land->diameter.aim());
+            const bool floor = inside && !next && pr.geometry.blind && !flipped;
+            const bool shoulder = floor || (next && !partial && tool.grooveWidth == 0 &&
+                (inside ? next->diameter.aim() < land->diameter.aim() : next->diameter.aim() > land->diameter.aim()));
+            const double fillet = land ? land->shoulderRadius : 0.;
+            if (fillet && (!shoulder || inside || (!boreArcGeometry(pr.geometry, true) && !filletedShaftMeridian(pr.geometry, true))))
+                throw std::domain_error("Галтель можно точить со стороны малой шейки вала.");
+            const bool recess = land && land->boreArc.present();
+            const auto arc = recess ? boreArcGeometry(pr.geometry, true) : std::nullopt;
+            if (recess && (!arc || !inside || !shoulder || partial || (flipped ? end != c.targetLength : begin != 0)))
+                throw std::domain_error("Растачивайте внутреннюю дугу целиком со стороны широкого входа.");
             const double nearEdge = flipped ? roundTo(c.targetLength - end) : begin;
             const double farEdge = flipped ? roundTo(c.targetLength - begin) : end;
             const bool toParting = pr.continuesToPartingPlane(cut);
@@ -527,13 +585,15 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
             const bool groove = tool.grooveWidth > 0;
             const auto target = face ? 0. : land->diameter.aim();
             const auto initial = face ? allowance : stock.startingDiameter(groove ? begin : 0., groove ? end : -zEnd, target);
-            for (const auto& stage : profilePassStages(input, cut, initial, target, face, shoulder))
+            const double crown = arc ? roundTo(2 * (arc->peak() - arc->entryR)) : 0.;
+            for (const auto& stage : profilePassStages(input, cut, roundTo(initial - crown), target, face, shoulder))
             {
                 if (task.finishing != stage.finishing)
                     continue;
                 const auto from = stage.start, to = stage.end;
                 PlannedTransition t;
                 t.surface = cut.surface;
+                t.sharedSurfaces = task.sharedSurfaces;
                 t.finishing = stage.finishing;
                 t.splitBore = partial;
                 t.id = b.nextId();
@@ -550,7 +610,7 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                 t.feed = stage.finishing ? cut.finishFeed : cut.feed;
                 t.referenceDiameter = face ? (stage.finishing ? outsideStock.startingDiameter(0., .001, t.diameter)
                                                                : input.stockDiameter)
-                                           : std::max(from, to);
+                                           : roundTo(std::max(from, to) + crown);
                 t.rpm = cut.spindleRpm(t.referenceDiameter, input.rpmMax);
                 t.zStart = face ? from : 0;
                 t.zEnd = face ? to : zEnd;
@@ -571,15 +631,26 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                     else
                         t.zEnd = std::max(t.zEnd, -limit);
                 }
-                const bool finishShoulder = shoulder && (stage.finishing || !cut.finishPass);
-                if (shoulder && !finishShoulder)
+                const bool finishShoulder = shoulder && !arc && (stage.finishing || !cut.finishPass);
+                if (shoulder && !finishShoulder && !arc)
                 {
                     t.zEnd = roundTo(zEnd + std::min({input.finishAllowance, cut.depth, (end - begin) / 2}));
                     t.axialAllowance = roundTo(t.zEnd - zEnd);
                 }
                 t.finishesShoulder = finishShoulder;
-                if (finishShoulder)
-                    t.title += ", с подрезкой уступа";
+                std::optional<FilletPass> rounded;
+                if (fillet)
+                {
+                    rounded = shoulderPass(target, zEnd, fillet, tool.noseRadius, to, t.zEnd);
+                    t.title += ", галтель R" + localized(fillet);
+                }
+                else if (arc)
+                {
+                    t.title += ", внутренняя дуга R" + localized(arc->radius);
+                    t.zEnd = -arc->end;
+                }
+                else if (finishShoulder)
+                    t.title += floor ? ", с подрезкой дна" : ", с подрезкой уступа";
                 if (groove)
                 {
                     t.zStart = -begin;
@@ -587,8 +658,8 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                 }
                 // Roughing can stop short of the shoulder. Use the stock within this stage's actual reach.
                 const double stageStart = face ? from : groove ? initial : stock.startingDiameter(0, -t.zEnd, to);
-                const double radialStart = stage.finishing ? from : stageStart;
-                t.startDiameter = face ? t.referenceDiameter : radialStart;
+                const double radialStart = (stage.finishing || arc) ? from : stageStart;
+                t.startDiameter = face ? t.referenceDiameter : roundTo(radialStart + crown);
                 const auto axis = face ? PassAxis::Z : PassAxis::Diameter;
                 auto limit = [] { throw std::length_error("Для выбранной глубины потребуется более 400 проходов."); };
                 if (passCount(radialStart, to, t.depth, axis) + totalPasses > 400)
@@ -606,7 +677,9 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                     if (++totalPasses > 400)
                         limit();
                     strokes.push_back({coordinate, first, last});
-                    t.passes.push_back(coordinate);
+                    // Layer depths use the widest diameter of a recess. The stroke
+                    // label still identifies the actual X on the straight entry.
+                    t.passes.push_back(roundTo(coordinate + crown));
                 };
                 for (double coordinate : levels)
                 {
@@ -621,6 +694,11 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                     if (face)
                     {
                         addStroke(coordinate, begin, end);
+                        continue;
+                    }
+                    if (arc)
+                    {
+                        addStroke(coordinate, 0., arc->end);
                         continue;
                     }
                     auto work = stock.remaining(-t.zEnd, coordinate);
@@ -661,6 +739,7 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                                                    : "OD"));
                 b.add(NcInstructionKind::Speed, t.rpm);
                 b.add(NcInstructionKind::FeedPerRevolution);
+                std::optional<BoreArcPath> crownPath, fullPath;
                 for (std::size_t i = 0; i < strokes.size(); ++i)
                 {
                     const auto& stroke = strokes[i];
@@ -668,7 +747,7 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                     t.strokes.push_back(PlannedTransition::Stroke{coordinate});
                     if (face)
                     {
-                        const auto insideX = !flipped && c.drillDepth > 0 ? 0. : std::max(0., c.clearIn);
+                        const auto insideX = (flipped && pr.geometry.blind) || (!flipped && c.drillDepth > 0) ? 0. : std::max(0., c.clearIn);
                         const double approach = roundTo(t.startDiameter + 2 * input.clearanceX);
                         if (b.currentPosition()->first != approach)
                             b.move(MotionMode::Rapid, approach, safeZ, &t);
@@ -691,13 +770,17 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                     }
                     else
                     {
-                        const double stop = -stroke.last;
+                        double stop = -stroke.last;
+                        const bool lastAtShoulder = rounded && stop == t.zEnd && i + 1 == strokes.size();
+                        if (rounded)
+                            stop = std::max(stop, lastAtShoulder ? rounded->tangentZ : rounded->stopAt(coordinate));
                         double clearX = inside ? c.clearIn : c.clearOut;
                         if (!linked)
                         {
                             const double entry = stroke.first == 0 ? roundTo(frontStock + input.clearanceZ) :
                                 roundTo(-stroke.first + std::max(tool.noseRadius, input.clearanceZ));
-                            double approach = entry > 0 ? coordinate : clearX;
+                            const double entryX = arc ? std::max(coordinate, c.clearIn) : coordinate;
+                            double approach = entry > 0 ? entryX : clearX;
                             if (entry <= 0 && t.finishing)
                             {
                                 // Approach a separate land over the entire remaining prefix.
@@ -717,11 +800,44 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                                 b.move(MotionMode::Rapid, approach, safeZ, &t);
                             if (entry < safeZ)
                                 b.move(MotionMode::Rapid, approach, entry, &t);
-                            if (approach != coordinate)
-                                b.move(MotionMode::Linear, coordinate, entry, &t);
+                            if (approach != entryX)
+                                b.move(MotionMode::Linear, entryX, entry, &t);
+                        }
+                        if (arc)
+                        {
+                            const bool crownOnly = coordinate <= initial;
+                            auto& path = crownOnly ? crownPath : fullPath;
+                            if (!path)
+                                path = boreArcPath(*arc, tool.noseRadius, crownOnly ? arc->entryR : arc->exitR);
+                            if (coordinate < c.clearIn || 2 * path->exit.r + coordinate - target < c.clearIn - 1.e-8)
+                            {
+                                // Do not chase an empty flank towards the axis and then
+                                // feed back out to the return diameter. Cut up to the
+                                // existing bore, retaining the whole flank in material.
+                                const auto clipped = boreArcPath(*arc, tool.noseRadius, (initial + target - coordinate) / 2);
+                                innerContour(b, t, clipped, coordinate, target, c.clearIn, tool);
+                            }
+                            else
+                                innerContour(b, t, *path, coordinate, target, c.clearIn, tool);
+                            b.move(MotionMode::Rapid, c.clearIn, safeZ, &t);
+                            if (i + 1 == strokes.size())
+                                b.move(MotionMode::Rapid, c.clearOut, safeZ, &t);
+                            continue;
                         }
                         b.move(MotionMode::Linear, coordinate, stop, &t);
-                        if (finishShoulder && stop == t.zEnd && i + 1 == strokes.size())
+                        if (lastAtShoulder && rounded->radius > 0)
+                        {
+                            b.move(MotionMode::ShoulderFillet, rounded->shoulderX, t.zEnd, &t);
+                            if (!finishShoulder)
+                            {
+                                const double rim = stock.startingDiameter(farEdge, farEdge + .001, next->diameter.aim());
+                                b.move(MotionMode::Linear, rim, t.zEnd, &t);
+                                const double out = liftOutside(t, rim, t.zEnd, false);
+                                b.move(MotionMode::Rapid, out, safeZ, &t);
+                                continue;
+                            }
+                        }
+                        if (finishShoulder && (stop == t.zEnd || lastAtShoulder) && i + 1 == strokes.size())
                         {
                             onContour = true;
                             continue;
@@ -751,7 +867,7 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                 {
                     // Across setups only the cylindrical portion swept by the rounded cutting edge
                     // is known to be clear. Leave the corner at the far end for a later approach.
-                    const double clearedTo = roundTo(-t.zEnd - tool.noseRadius);
+                    const double clearedTo = arc ? arc->start : roundTo(-t.zEnd - tool.noseRadius - (rounded ? rounded->radius : 0.));
                     double clearedFrom = finishLand ? nearEdge : 0.;
                     if (finishLand && linked && !inside && nearEdge > 0)
                     {
@@ -764,7 +880,8 @@ std::vector<PlannedSetup> planProfile(const ProfilePlanInput& input)
                         stock.remove(clearedFrom, clearedTo, to);
                     const auto deepest = std::max_element(strokes.cbegin(), strokes.cend(), [](const auto& a, const auto& b)
                                                          { return a.last < b.last; });
-                    t.zEnd = -deepest->last;
+                    if (!arc)
+                        t.zEnd = -deepest->last;
                     if (toParting && t.zEnd == c.partingFrontZ)
                         t.title += ", до плоскости отрезки";
                 }

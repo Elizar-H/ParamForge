@@ -325,7 +325,7 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
     theme->installEventFilter(this);
     settingsMenu->addMenu(new AccentMenu(settingsMenu));
     settingsMenu->addSeparator();
-    auto* libraryAction = settingsMenu->addAction(tr("Библиотека инструментов…"));
+    auto* libraryAction = settingsMenu->addAction(tr("Каталог инструментов…"));
     libraryAction->setObjectName("manageToolLibrary");
     connect(libraryAction, &QAction::triggered, this, [this]
     {
@@ -566,7 +566,7 @@ Window::Window(QWidget* parent) : QMainWindow(parent)
         switch (group)
         {
         case NavigationSidebar::Part:
-            selectPartSection(section == 1);
+            selectPartSection();
             break;
         case NavigationSidebar::Technology:
             selectMachiningSection(section + 1);
@@ -831,13 +831,7 @@ void Window::openCardDimensions(const QString& sizeId, bool diameter)
         };
         sync(false);
         connect(panel, &DimensionPanel::visibilityRequested, pane, sync);
-        if (cardProfile)
-            connect(cardProfile, &ProfileView::partSectionRequested, pane, [sync](bool chamfers) { sync(!chamfers); });
-        connect(tab, &QToolButton::clicked, pane, [profile = cardProfile, panel](bool checked) {
-            if (profile)
-                profile->showChamfers(false);
-            Q_EMIT panel->visibilityRequested(checked);
-        });
+        connect(tab, &QToolButton::clicked, panel, &DimensionPanel::visibilityRequested);
         documentation->setDimensionsWidget(pane);
     }
     if (!sizeId.isEmpty())
@@ -902,7 +896,6 @@ void Window::createProfileViews()
     if (profilePart)
         return;
     profilePart = new ProfileView(false, pages);
-    connect(profilePart, &ProfileView::partSectionRequested, this, &Window::selectPartSection);
     sidebar->mountDimensions(profilePart->dimensionPanel());
     profileProcess = new ProfileView(true, pages);
     profileProcess->bindSurfaceEdits(profilePart);
@@ -972,17 +965,14 @@ void Window::selectPage(int index)
     sectionHistory.clear();
     if (index == 1)
         machiningSection = 0;
-    if (index == 0)
-        chamferSection = false;
     currentPage = index;
     showSection();
 }
-void Window::selectPartSection(bool chamfers)
+void Window::selectPartSection()
 {
     currentPage = 0;
-    chamferSection = chamfers && profilePart && profilePart->hasChamfers();
     showSection();
-    if (!chamferSection && profilePart && hasProfile(working))
+    if (profilePart && hasProfile(working))
         Q_EMIT profilePart->dimensionPanel()->visibilityRequested(true);
 }
 void Window::followMachiningLink(int section)
@@ -1029,7 +1019,7 @@ void Window::showSection()
     const auto group = nc ? (machiningSection == 0 ? NavigationSidebar::Programs : NavigationSidebar::Technology)
                           : docs ? NavigationSidebar::Documents : NavigationSidebar::Part;
     const int section = nc ? (machiningSection == 0 ? inspection->setupIndex() : machiningSection - 1)
-                           : docs ? documentationSection : int(chamferSection && profile);
+                           : docs ? documentationSection : 0;
     sidebar->setCurrent(group, section, profile ? profilePart->dimensionPanel() : part->dimensionPanel());
     if (nc)
     {
@@ -1055,8 +1045,6 @@ void Window::showSection()
     }
     else
     {
-        if (profile)
-            profilePart->showChamfers(chamferSection);
         pages->setCurrentWidget(profile ? static_cast<QWidget*>(profilePart) : part);
     }
     updateStatusLine();
@@ -1068,7 +1056,6 @@ void Window::refresh()
     {
         createProfileViews();
         profilePart->setParameters(working);
-        sidebar->setChamfersAvailable(profilePart->hasChamfers());
         profileProcess->setParameters(working);
         if (cardProfile)
             cardProfile->setParameters(working);
@@ -1076,7 +1063,6 @@ void Window::refresh()
         loading = false;
         return;
     }
-    sidebar->setChamfersAvailable(false);
     if (cardPart)
         cardPart->setParameters(working);
     part->setParameters(working);
@@ -1478,7 +1464,9 @@ void Window::focusErrorField(const Error& error)
         if (address.size() == 3 && profileOf(working).land(address[0]))
         {
             selectPage(0);
-            profilePart->focusSize(address[0], address[1] == "diameter", address[2]);
+            const bool arc = address[1] == "shoulderRadius" || address[1] == "boreArc" || address[1] == "boreArcAxial";
+            const auto row = arc ? address[0] + "/" + address[1] : address[0];
+            profilePart->focusSize(row, address[1] == "diameter", address[2]);
             return;
         }
         const auto shape = profileOf(working);
@@ -1599,7 +1587,8 @@ void Window::commitFocusedInput()
             spin->interpretText();
             return;
         }
-        if (auto* input = qobject_cast<NumericEdit*>(editor); input && input->property("stockField").isValid())
+        if (auto* input = qobject_cast<NumericEdit*>(editor); input &&
+            (input->property("stockField").isValid() || input->objectName() == "chamferSizeInput"))
         {
             if (input->isModified())
                 Q_EMIT input->editingFinished();

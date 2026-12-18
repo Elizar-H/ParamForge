@@ -1,5 +1,6 @@
 #pragma once
 
+#include "cut_stages.h"
 #include "profile_setup.h"
 #include <string_view>
 #include <unordered_map>
@@ -33,7 +34,7 @@ struct ProfilePlanCut
     }
     const std::string& toolFor(bool finishing) const
     {
-        return finishing && finishPass && !finishTool.empty() ? finishTool : tool;
+        return cutToolFor(*this, finishing);
     }
     double spindleRpm(double diameter, double limit) const;
 };

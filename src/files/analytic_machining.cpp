@@ -324,4 +324,3 @@ QStringList exportAnalyticMachining(const AnalyticMachiningRequest& request, con
     return detail::writeVerifiedKit(folder, artifacts, stop);
 }
 } // namespace pf
-

@@ -299,7 +299,7 @@ void MachiningTree::rebuild(const Project& project, int setup)
                                         : tr("%1 → %2 мм").arg(localized(t.zStart), localized(t.zEnd)));
             if (suffix >= 0)
                 detail(tr("Контур"), t.title.mid(suffix + 2));
-            detail(project.analyticMachining ? tr("Время рабочей подачи") : tr("Время G1"),
+            detail(project.analyticMachining || shape.hasShoulderFillet() ? tr("Время рабочей подачи") : tr("Время G1"),
                    tr("%1 мин").arg(localized(t.cutMinutes, 3)));
             if (t.blocks.isEmpty())
                 continue;

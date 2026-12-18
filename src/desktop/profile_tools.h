@@ -8,6 +8,11 @@ enum class ToolKind { Outside, Boring, Grooving, Drill };
 ToolKind toolKind(const ProfileTool&);
 ToolKind requiredToolKind(const TurningProfile&, const QString& surface);
 QString toolKindName(ToolKind);
+struct ToolReachText
+{
+    QString label, hint;
+};
+ToolReachText toolReachText(ToolKind);
 QString toolSize(const ProfileTool&);
 QIcon toolIcon(ToolKind, Qt::Orientation orientation = Qt::Horizontal);
 std::optional<ProfileTool> copyForProject(const TurningProfile&, ProfileTool);

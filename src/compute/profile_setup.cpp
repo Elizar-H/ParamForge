@@ -39,12 +39,11 @@ ProfileSetup calculateProfileSetup(const ProfileSetupInput& input)
     if (input.lastBoreDiameter && input.stockBore == 0)
     {
         const auto& drill = input.drill;
-        if (drill && drill->angle >= .01 && drill->angle <= 179.99 && drill->diameter >= .001 &&
-            drill->diameter <= 10000)
+        if (drill && drill->valid())
         {
-            // The full diameter must reach the parting plane. Round the tip extension outwards.
-            const auto tip = drill->diameter / (2 * std::tan(drill->angle * std::numbers::pi / 360.));
-            c.drillDepth = roundTo(c.cutLength + std::ceil(tip * 1000. - 1.e-8) / 1000.);
+            // Through holes reach the parting plane. Blind holes end at the
+            // modelled floor and keep the conical point below that plane.
+            c.drillDepth = roundTo(input.blindDepth.value_or(c.cutLength) + drill->programmedTipLength());
             c.boreEntryDiameter = drill->diameter;
             overhang = std::max(overhang, front + c.drillDepth + input.clearanceZ);
         }
@@ -71,15 +70,17 @@ ProfileSetup calculateProfileSetup(const ProfileSetupInput& input)
         // Independently toleranced adjacent diameters could leave a shoulder.
         // Join lands only when both specifications fix the same diameter.
         const auto& diameter = land.diameter;
-        if (!previous || land.frontChamfer.present() || previous->lower != previous->upper ||
+        const double frontInset = land.frontChamfer.axial + (i ? land.shoulderRadius : 0.);
+        const double rearInset = land.backChamfer.axial + (i ? 0. : land.shoulderRadius);
+        if (!previous || frontInset > 0 || previous->lower != previous->upper ||
             diameter.lower != diameter.upper ||
             std::abs((previous->nominal + previous->lower) - (diameter.nominal + diameter.lower)) > 1e-8)
         {
-            seatBegin = roundTo(land.begin + land.frontChamfer.axial);
+            seatBegin = roundTo(land.begin + frontInset);
             firstLand = static_cast<std::ptrdiff_t>(i);
         }
-        previous = land.backChamfer.present() ? nullptr : &diameter;
-        const double seatEnd = std::min(land.end - land.backChamfer.axial, c.targetLength - SecondGripFaceClearance);
+        previous = rearInset > 0 ? nullptr : &diameter;
+        const double seatEnd = std::min(land.end - rearInset, c.targetLength - SecondGripFaceClearance);
         const double usable = std::max(0., roundTo(seatEnd - seatBegin));
         if (c.firstGripLand < 0 || usable > c.availableSecondGrip || firstLand == c.firstGripLand)
         {

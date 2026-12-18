@@ -13,6 +13,7 @@ class ProfileSection final : public QWidget
   public:
     explicit ProfileSection(QWidget* parent = nullptr);
     void resetFit();
+    void setDimensionMode(DimensionMode);
     void setToolbarSize(QSize controls)
     {
         pan.controls = controls;
@@ -23,7 +24,7 @@ class ProfileSection final : public QWidget
     void fitDimensions()
     {
         resetFit();
-        pan.fitAll = true;
+        pan.fitAll = pan.dimensions != DimensionMode::Hidden;
     }
     void setSurfacePicking(bool enabled);
     void setSurfaceTable(bool visible)
@@ -34,6 +35,7 @@ class ProfileSection final : public QWidget
         resetFit();
     }
     void showProfile(const TurningProfile&);
+    bool selectionOnly() const { return detail == Detail::Compact || detail == Detail::ZoomedOut; }
     bool movingEdge() const { return dragging; }
     void setSelection(const QStringList& surfaces, const QString& sizeId = {}, bool diameter = false)
     {
@@ -43,10 +45,7 @@ class ProfileSection final : public QWidget
             revealSelection |= selectedSize != sizeId || selectedDiameter != diameter;
             selectedSize = sizeId;
             selectedDiameter = diameter;
-            if (!sizeId.isEmpty() && sizeId != "total")
-                inspectedLand = sizeId.section('/', 0, 0);
-            if (detail == Detail::Land)
-                fitDirty = true;
+            selectionDirty = true;
             update();
         }
     }
@@ -85,7 +84,7 @@ class ProfileSection final : public QWidget
     }
     QPointF projectPoint(double z, double r) const
     {
-        return sheetPoint(z, r) * sheetScale + pan.offset;
+        return pan.toView(sheetPoint(z, r));
     }
     void chooseLengthLand(bool on, bool inner = false)
     {
@@ -95,7 +94,7 @@ class ProfileSection final : public QWidget
     }
     QLineF dimensionLine(const QString& id, bool diameter) const;
     QRectF dimensionBounds(const QString& id, bool diameter) const;
-    double annotationScale() const { return sheetScale; }
+    double annotationScale() const { return pan.factor; }
   Q_SIGNALS:
     void fitAvailabilityChanged(bool needed);
     void firstEndPicked(bool left);
@@ -109,6 +108,8 @@ class ProfileSection final : public QWidget
   protected:
     bool event(QEvent*) override;
     void paintEvent(QPaintEvent*) override;
+    void wheelEvent(QWheelEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
     void mousePressEvent(QMouseEvent*) override;
     void mouseMoveEvent(QMouseEvent*) override;
     void mouseReleaseEvent(QMouseEvent*) override;
@@ -127,7 +128,17 @@ class ProfileSection final : public QWidget
     QString editTarget(const Target&) const;
     void layoutDimensions(const QFontMetrics&, const QVector<QPointF>& points, double span);
     void drawDetailHint(QPainter&) const;
-    QString currentLand() const;
+    struct RadiusCallout
+    {
+        QString id, label;
+        QPointF tip, elbow, end;
+        QRectF box;
+    };
+    bool radiusFits(QRectF area) const;
+    void layoutFillet(QVector<RadiusCallout>&, const QFontMetrics&, const QVector<PlacedDimension>&) const;
+    void layoutBoreRadius(QVector<RadiusCallout>&, const QFontMetrics&, const QVector<PlacedDimension>&) const;
+    QVector<SectionDimension> selectedMeasures(const QString& id, bool diameter) const;
+    void layoutSelected(const QFontMetrics& fm, const QVector<QPointF>& points, bool keepFrame = false);
     TurningProfile profile, baseline;
     std::optional<Parameters> fixture;
     std::optional<Calculations> fixturePreview;
@@ -149,14 +160,14 @@ class ProfileSection final : public QWidget
     QVector<QPointF> fittedOutline;
     QVector<PlacedDimension> layoutMarks;
     QVector<DimensionLabel> commonLimits;
-    enum class Detail { All, Nominals, Land };
+    enum class Detail { All, Nominals, Compact, ZoomedOut };
     Detail detail = Detail::All;
     QRectF hintArea;
-    QString inspectedLand;
+    bool selectionDirty = false;
     MeasureGroups shared;
     SectionPan pan;
     bool revealSelection = false;
-    double scale = 1, sheetScale = 1;
+    double scale = 1;
     double dragPixelsPerMm = 1, zoomLimit = std::numeric_limits<double>::infinity();
     QPointF sheetPoint(double z, double r) const
     {

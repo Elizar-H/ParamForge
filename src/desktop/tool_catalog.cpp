@@ -133,8 +133,8 @@ class CatalogDelegate final : public ItemDelegate
         font.setBold(true);
         painter->setFont(font);
         painter->setPen(muted());
-        painter->drawText(option.rect.adjusted(5, 0, -5, 0), index.column() == Name ? Qt::AlignLeft | Qt::AlignVCenter
-                                                                                  : Qt::AlignCenter, index.data().toString());
+        painter->drawText(option.rect.adjusted(5, 0, -5, 0), index.column() == Name
+            ? Qt::AlignLeft | Qt::AlignVCenter | Qt::TextWordWrap : Qt::AlignCenter, index.data().toString());
         painter->restore();
     }
 };
@@ -147,7 +147,7 @@ QStringList headings(ToolKind kind)
     {
         case ToolKind::Boring: return {QObject::tr("Расточные оправки"), QObject::tr("Мин. Ø, мм"), depth, radius};
         case ToolKind::Grooving: return {QObject::tr("Канавочные резцы"), QObject::tr("Ширина, мм"), depth, radius};
-        case ToolKind::Drill: return {QObject::tr("Свёрла"), QObject::tr("Диаметр, мм"), QObject::tr("Длина, мм"), QObject::tr("Угол")};
+        case ToolKind::Drill: return {QObject::tr("Свёрла"), QObject::tr("Диаметр, мм"), toolReachText(kind).label, QObject::tr("Угол")};
         default: return {QObject::tr("Наружные резцы"), {}, {}, radius};
     }
 }
@@ -159,10 +159,10 @@ QStringList descriptions(ToolKind kind)
     switch (kind)
     {
         case ToolKind::Boring: return {name, QObject::tr("Минимальный диаметр отверстия для оправки (DMIN), мм"),
-                                       QObject::tr("Рабочая глубина расточки, мм"), radius};
+                                       toolReachText(kind).hint, radius};
         case ToolKind::Grooving: return {name, QObject::tr("Ширина режущей кромки, мм"),
-                                         QObject::tr("Глубина канавки, мм"), radius};
-        case ToolKind::Drill: return {name, QObject::tr("Диаметр сверла, мм"), QObject::tr("Рабочая длина сверла, мм"),
+                                         toolReachText(kind).hint, radius};
+        case ToolKind::Drill: return {name, QObject::tr("Диаметр сверла, мм"), toolReachText(kind).hint,
                                       QObject::tr("Угол при вершине сверла")};
         default: return {name, {}, {}, radius};
     }
@@ -203,6 +203,7 @@ ToolCatalog::ToolCatalog(QWidget* parent, Purpose mode, QPushButton* dialogActio
     cancel->hide();
     heading->addWidget(cancel);
     col->addLayout(heading);
+    showBrowseHeading();
     selectionInfo = new QLabel(this);
     selectionInfo->setObjectName("catalogSelectionInfo");
     selectionInfo->setWordWrap(true);
@@ -213,7 +214,7 @@ ToolCatalog::ToolCatalog(QWidget* parent, Purpose mode, QPushButton* dialogActio
     escape->setContext(Qt::WidgetWithChildrenShortcut);
     connect(escape, &QShortcut::activated, this, [this]
     {
-        if (saved)
+        if (saved || this->purpose == Purpose::Project)
             Q_EMIT cancelRequested();
         else if (!search->text().isEmpty())
             search->clear();
@@ -261,7 +262,7 @@ ToolCatalog::ToolCatalog(QWidget* parent, Purpose mode, QPushButton* dialogActio
     col->addLayout(actions);
     rows = new QTableWidget(0, ColumnCount, this);
     rows->setObjectName("standardToolLibrary");
-    rows->setAccessibleName(purpose == Purpose::Library ? tr("Библиотека инструментов") : tr("Каталог инструментов"));
+    rows->setAccessibleName(tr("Каталог инструментов"));
     rows->setItemDelegate(new CatalogDelegate(rows));
     for (int index = 0; index < ColumnCount; ++index)
     {
@@ -313,6 +314,11 @@ ToolCatalog::ToolCatalog(QWidget* parent, Purpose mode, QPushButton* dialogActio
         connect(rows, &QTableWidget::itemSelectionChanged, this, &ToolCatalog::updateRemoval);
         buttons->addWidget(remove);
     }
+    matches = new QLabel(this);
+    matches->setObjectName("catalogProjectMatches");
+    matches->setWordWrap(true);
+    matches->hide();
+    buttons->addWidget(matches);
     buttons->addStretch();
     add = dialogAction;
     if (!add)
@@ -386,6 +392,15 @@ ToolCatalog::ToolCatalog(QWidget* parent, Purpose mode, QPushButton* dialogActio
     refill();
 }
 
+void ToolCatalog::showBrowseHeading()
+{
+    const bool browsing = purpose == Purpose::Project;
+    target->setText(tr("Каталог инструментов"));
+    target->setVisible(browsing);
+    cancel->setText(tr("К инструментам"));
+    cancel->setVisible(browsing);
+}
+
 void ToolCatalog::browse(int typeIndex)
 {
     const QSignalBlocker guard(search);
@@ -405,6 +420,7 @@ void ToolCatalog::beginSelection(ToolKind kind, const QString& surface)
     {
         target->setText(surface + " · " + toolKindName(kind));
         target->show();
+        cancel->setText(tr("Отмена"));
         cancel->show();
     }
     filter->hide();
@@ -420,8 +436,7 @@ void ToolCatalog::endSelection()
     const auto state = *saved;
     saved.reset();
     rows->setSelectionMode(QAbstractItemView::SingleSelection);
-    target->hide();
-    cancel->hide();
+    showBrowseHeading();
     filter->show();
     setConstraint({});
     const QSignalBlocker searchGuard(search), filterGuard(filter);
@@ -487,19 +502,25 @@ void ToolCatalog::refill(const QString& select)
             tools.append(sample);
     if (holderDraft)
         tools.prepend(*holderDraft);
-    // Show one template with its station numbers when browsing. When assigning,
-    // offer the existing stations directly so choosing a match cannot duplicate it.
+    // A project copy never becomes a catalog entry implicitly. During
+    // assignment offer the actual matching stations instead of duplicating them.
     QHash<QByteArray, QStringList> stations;
     for (const auto& local : std::as_const(projectTools))
         stations[templateData(local)].append("T" + QString::number(local.number));
     if (saved && !stations.isEmpty())
-        tools.removeIf([&](const auto& tool) { return stations.contains(templateData(tool)); });
-    QSet<QByteArray> templates;
-    for (const auto& tool : std::as_const(tools))
-        templates.insert(templateData(tool));
-    for (const auto& local : std::as_const(projectTools))
-        if (!templates.contains(templateData(local)))
-            tools.append(local);
+    {
+        QSet<QByteArray> matched;
+        tools.removeIf([&](const auto& tool) {
+            const auto key = templateData(tool);
+            if (!stations.contains(key))
+                return false;
+            matched.insert(key);
+            return true;
+        });
+        for (const auto& local : std::as_const(projectTools))
+            if (matched.contains(templateData(local)))
+                tools.append(local);
+    }
     int selected = -1;
     for (auto kind : {ToolKind::Outside, ToolKind::Boring, ToolKind::Grooving, ToolKind::Drill})
     {
@@ -536,7 +557,7 @@ void ToolCatalog::refill(const QString& select)
             const auto reach = kind == ToolKind::Outside ? QString{} : localized(t.reach);
             const auto edge = t.drill ? localized(t.drill->angle) + "°" : localized(t.noseRadius);
             const auto numbers = t.number ? "T" + QString::number(t.number) : stations.value(templateData(t)).join(", ");
-            const auto titleText = numbers.isEmpty() ? t.name : t.name + "  ·  " + numbers;
+            const auto titleText = t.number ? t.name + "  ·  " + numbers : t.name;
             const int row = append({titleText, size, reach, edge}, false);
             if (t.id == select)
                 selected = row;
@@ -581,21 +602,24 @@ const ProfileTool* ToolCatalog::currentTool() const
 void ToolCatalog::showTool(int)
 {
     const auto* t = currentTool();
+    const auto numbers = t ? rows->item(rows->currentRow(), Name)->data(ProjectStations).toString() : QString{};
+    const bool duplicate = !saved && !numbers.isEmpty();
+    matches->setVisible(duplicate);
+    matches->setText(duplicate ? tr("В проекте · %1").arg(numbers) : QString{});
     if (purpose == Purpose::Library)
     {
-        add->setToolTip(tr("Изменить в библиотеке. В сохранённых деталях останутся их копии."));
+        add->setToolTip(tr("Изменить в каталоге. В сохранённых деталях останутся их копии."));
         updateRemoval();
     }
     else if (purpose == Purpose::Replacement)
         create->setText(t && t->id == "draft" ? tr("Изменить…") : tr("Новая оправка…"));
     else if (t && t->number)
     {
-        add->setText((saved ? tr("Назначить T%1") : tr("Показать T%1 в проекте")).arg(t->number));
+        add->setText(tr("Назначить T%1").arg(t->number));
         add->setToolTip(tr("Инструмент уже в этой детали. Повторная копия не создаётся."));
     }
     else
     {
-        const bool duplicate = t && !rows->item(rows->currentRow(), Name)->data(ProjectStations).toString().isEmpty();
         add->setText(saved ? tr("Добавить и назначить") : duplicate ? tr("Добавить копию") : tr("Добавить в проект"));
         add->setToolTip(saved ? tr("Скопировать в проект и назначить на выбранный этап обработки")
                               : tr("Скопировать с первым свободным номером T и корректором D1. Назначения сохранятся."));
@@ -680,31 +704,37 @@ void ToolCatalog::fitColumns()
     const QFontMetrics bold(font);
     const int space = rows->viewport()->width();
     const int icon = rows->iconSize().width() + 6;
-    const int nameWidth = std::max(fm.horizontalAdvance(tr("Канавочный")) + icon + 20,
-                                   bold.horizontalAdvance(tr("Канавочные резцы")) + 12);
     const int desiredName = fm.horizontalAdvance(tr("Наружный проходной резец")) + icon + 22;
     const int kind = filter->currentIndex() - 1;
     const bool wrap = rows->width() - rows->verticalScrollBar()->sizeHint().width() <
                       desiredName + 3 * (bold.horizontalAdvance(tr("Диаметр, мм")) + 16);
-    const auto labels = [&](ToolKind type)
+    const int nameWidth = std::max(fm.horizontalAdvance(tr("Канавочный")) + icon + 20,
+                                   bold.horizontalAdvance(wrap ? tr("Канавочные") : tr("Канавочные резцы")) + 12);
+    const int padding = wrap ? 12 : 16;
+    const auto workingLength = toolReachText(ToolKind::Drill).label;
+    const auto headerText = [&](QString label)
     {
-        auto result = headings(type);
         if (wrap)
-            for (auto& label : result)
+        {
+            if (label == workingLength && label.contains(' '))
+                label[label.indexOf(' ')] = '\n';
+            else
                 label.replace(", мм", ",\nмм");
-        return result;
+        }
+        return label;
     };
     int widths[ColumnCount]{};
     for (auto type : {ToolKind::Outside, ToolKind::Boring, ToolKind::Grooving, ToolKind::Drill})
     {
         if (kind >= 0 && kind != int(type))
             continue;
-        const auto names = labels(type);
+        const auto names = headings(type);
         for (int col = 1; col < ColumnCount; ++col)
         {
-            if (kind >= 0 && rows->horizontalHeaderItem(col)->text() != names[col])
-                rows->horizontalHeaderItem(col)->setText(names[col]);
-            widths[col] = std::max(widths[col], bold.horizontalAdvance(names[col].section('\n', 0, 0)) + 16);
+            const auto label = headerText(names[col]);
+            if (kind >= 0 && rows->horizontalHeaderItem(col)->text() != label)
+                rows->horizontalHeaderItem(col)->setText(label);
+            widths[col] = std::max(widths[col], bold.size(0, label).width() + padding);
         }
     }
     for (int i = 0; i < rows->rowCount(); ++i)
@@ -717,9 +747,7 @@ void ToolCatalog::fitColumns()
             for (int col = 1; col < ColumnCount; ++col)
             {
                 auto* item = rows->item(i, col);
-                auto label = item->text().simplified();
-                if (wrap)
-                    label.replace(", мм", ",\nмм");
+                const auto label = headerText(item->text().simplified());
                 if (label != item->text())
                     item->setText(label);
             }
@@ -805,7 +833,8 @@ void ToolCatalog::selectEntry(const QString& id, ToolKind kind)
 
 bool ToolCatalog::writeTemplate(const ProfileTool& tool, const QString& replace)
 {
-    if (purpose != Purpose::Library || tool.name.trimmed().isEmpty() || contains(tool))
+    const bool fromProject = purpose == Purpose::Project && !saved && replace.isEmpty();
+    if ((!fromProject && purpose != Purpose::Library) || tool.name.trimmed().isEmpty() || contains(tool))
         return false;
     const auto serialized = templateData(tool);
     const bool standard = !replace.isEmpty() && !replace.startsWith("personal/");
@@ -818,7 +847,7 @@ bool ToolCatalog::writeTemplate(const ProfileTool& tool, const QString& replace)
     settings.sync();
     if (settings.status() != QSettings::NoError)
     {
-        QMessageBox::warning(this, tr("Библиотека инструментов"), tr("Не удалось сохранить инструмент."));
+        QMessageBox::warning(this, tr("Каталог инструментов"), tr("Не удалось сохранить инструмент."));
         return false;
     }
     // A personal entry is keyed by its content. Preserve the old entry if writing the new one failed.
@@ -827,9 +856,12 @@ bool ToolCatalog::writeTemplate(const ProfileTool& tool, const QString& replace)
         settings.remove(replace.section('/', 1));
         settings.sync();
         if (settings.status() != QSettings::NoError)
-            QMessageBox::warning(this, tr("Библиотека инструментов"), tr("Новая запись сохранена. Не удалось удалить прежнюю."));
+            QMessageBox::warning(this, tr("Каталог инструментов"), tr("Новая запись сохранена. Не удалось удалить прежнюю."));
     }
-    selectEntry((standard ? "override/" : "personal/") + key, toolKind(tool));
+    if (fromProject)
+        reload();
+    else
+        selectEntry((standard ? "override/" : "personal/") + key, toolKind(tool));
     return true;
 }
 
@@ -858,7 +890,7 @@ void ToolCatalog::restoreExample()
     settings.remove(key);
     settings.sync();
     if (settings.status() != QSettings::NoError)
-        QMessageBox::warning(this, tr("Библиотека инструментов"), tr("Не удалось восстановить образец."));
+        QMessageBox::warning(this, tr("Каталог инструментов"), tr("Не удалось восстановить образец."));
     for (const auto& original : exampleTools())
         if (templateKey(templateData(original)) == key)
             return selectEntry(original.id, toolKind(original));
@@ -894,7 +926,7 @@ void ToolCatalog::removePersonal()
     if (protectedCount)
         question += tr("\nТиповые инструменты останутся в каталоге (%1).").arg(protectedCount);
     question += tr("\nКопии в проектах сохранятся.");
-    QMessageBox confirm(QMessageBox::Question, tr("Библиотека инструментов"), question, QMessageBox::Cancel, this);
+    QMessageBox confirm(QMessageBox::Question, tr("Каталог инструментов"), question, QMessageBox::Cancel, this);
     confirm.setTextFormat(Qt::PlainText);
     auto* accept = confirm.addButton(tr("Удалить"), QMessageBox::AcceptRole);
     confirm.button(QMessageBox::Cancel)->setText(tr("Отмена"));
@@ -908,7 +940,7 @@ void ToolCatalog::removePersonal()
         settings.remove(key);
     settings.sync();
     if (settings.status() != QSettings::NoError)
-        QMessageBox::warning(this, tr("Библиотека инструментов"), tr("Не удалось удалить инструмент."));
+        QMessageBox::warning(this, tr("Каталог инструментов"), tr("Не удалось удалить инструмент."));
     refill();
 }
 

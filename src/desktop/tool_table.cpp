@@ -407,9 +407,11 @@ void ToolAssignments::setProject(const Project* project)
                 const auto tool = tools.constFind(step.tool);
                 if (tool == tools.cend() || tool->corrector != step.corrector || step.blocks.isEmpty())
                     continue;
-                next[tool->id][step.surface].append({program.setupId, step.id, step.title, step.blocks.first(),
-                                                     pathStage(step), step.finishesShoulder, step.endChamfer,
-                                                     program.setup.flipped});
+                const auto caption = step.sharedSurfaces.isEmpty() ? step.title : tr("Общий черновой проход");
+                const Frame frame{program.setupId, step.id, caption, step.blocks.first(), pathStage(step), step.endChamfer};
+                auto& bySurface = next[tool->id];
+                for (const auto& id : step.coveredSurfaces())
+                    bySurface[id].append(frame);
             }
         }
     }
@@ -418,30 +420,6 @@ void ToolAssignments::setProject(const Project* project)
     references = std::move(next);
     if (!assigning)
         populate();
-}
-
-QStringList ToolAssignments::additionalEdges(const QStringList& tools, const QStringList& surfaces) const
-{
-    // One cylinder can have a chamfer at each end. Use the actual setup and
-    // cutter from each transition, even after the operations are renumbered.
-    QStringList edges;
-    for (const auto& tool : tools)
-    {
-        const auto assignedFrames = references.value(tool);
-        for (const auto& id : surfaces)
-        {
-            const auto frames = assignedFrames.value(id);
-            for (const auto& frame : frames)
-            {
-                if (frame.finishesShoulder)
-                    edges << id + "/shoulder";
-                if (frame.chamfer)
-                    edges << id + (frame.flipped ? "/backChamfer" : "/frontChamfer");
-            }
-        }
-    }
-    edges.removeDuplicates();
-    return edges;
 }
 
 QStringList ToolAssignments::programsFor(const QString& tool) const
@@ -466,55 +444,115 @@ void ToolAssignments::changeEvent(QEvent* event)
     }
 }
 
-QWidget* ToolAssignments::frameLinks(int row, const QString& surface, const QList<Frame>& frames)
+QWidget* ToolAssignments::frameLinks(int row)
 {
     auto* cell = new QWidget(table);
     auto* grid = new QGridLayout(cell);
     grid->setContentsMargins(0, 0, 0, 0);
     grid->setHorizontalSpacing(4);
     grid->setVerticalSpacing(0);
-    // Keep a land's two stages together even when its finishing chamfer
-    // precedes the longitudinal pass in the NC program.
-    auto links = frames;
-    std::stable_sort(links.begin(), links.end(), [](const Frame& a, const Frame& b)
+    const auto& use = assigned.at(row);
+    const auto frames = references.value(toolId).value(use.id);
+    const bool drill = use.id == "drill";
+    if (!stacked && !drill)
     {
-        return a.setup == b.setup ? a.chamfer < b.chamfer : a.setup < b.setup;
-    });
-    QString setup;
-    bool chamfer = false;
-    int group = -1, column = 0;
-    for (const auto& frame : links)
+        grid->setColumnStretch(0, 1);
+        grid->setColumnStretch(1, 1);
+    }
+    const auto open = [this, row, surface = use.id, tool = toolId](const Frame& frame)
     {
-        if (setup != frame.setup || chamfer != frame.chamfer || column == (stacked ? 1 : 2))
+        // A recalculation or tool change may have replaced an open menu.
+        if (assigning || tool != toolId || assigned.value(row).id != surface ||
+            !references.value(tool).value(surface).contains(frame))
+            return;
+        table->setCurrentCell(row, 0);
+        Q_EMIT programRequested(frame.setup, surface, frame.line);
+    };
+    // A through bore can be cut in both setups. Align each program number
+    // with its own pair of stages, grouping only within that program.
+    QStringList setups;
+    for (const auto& frame : frames)
+        if (!setups.contains(frame.setup))
+            setups.append(frame.setup);
+    if (setups.isEmpty())
+        setups = use.setup.split('\n');
+    else
+        table->item(row, SetupColumn)->setText(setups.join('\n'));
+    int line = 0;
+    for (int setupIndex = 0; setupIndex < setups.size(); ++setupIndex)
+    {
+        const auto& setup = setups.at(setupIndex);
+        for (const auto stage : {PathStage::Rough, PathStage::Finish, PathStage::Drill})
         {
-            setup = frame.setup;
-            chamfer = frame.chamfer;
-            ++group;
-            column = 0;
+            if (drill != (stage == PathStage::Drill))
+                continue;
+            QList<Frame> links;
+            for (const auto& frame : frames)
+                if (frame.setup == setup && frame.stage == stage)
+                    links.append(frame);
+            const int column = !stacked && stage == PathStage::Finish ? 1 : 0;
+            const int group = stacked ? line : setupIndex;
+            if (links.isEmpty())
+            {
+                // While the program is missing, keep the assignment readable but
+                // never link to an old block. Once verified, show actual stages.
+                using Stages = compute::CutStages;
+                if (!references.isEmpty() || (stage == PathStage::Rough && use.scope == Stages::FinishOnly) ||
+                    (stage == PathStage::Finish && use.scope != Stages::FinishOnly && use.scope != Stages::Both))
+                    continue;
+                auto* label = new QLabel(stageLabel(stage), cell);
+                label->setObjectName("toolAssignedStage");
+                label->setEnabled(false);
+                label->setToolTip(tr("Назначение инструмента. Переход к кадру будет доступен после расчёта УП."));
+                grid->addWidget(label, group, column, Qt::AlignCenter);
+                ++line;
+                continue;
+            }
+            auto* link = new QToolButton(cell);
+            link->setObjectName("toolProgramFrame");
+            link->setProperty("flatSelection", true);
+            link->setCursor(Qt::PointingHandCursor);
+            link->setFocusPolicy(Qt::StrongFocus);
+            link->setText(stageLabel(stage));
+            link->setIcon(strokeIcon(stageColor(stage)));
+            link->setIconSize({10, 12});
+            link->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+            const auto hint = [](const Frame& frame)
+            {
+                return tr("%1   %2   N%3").arg(frame.step, frame.title).arg(frame.line);
+            };
+            if (links.size() == 1)
+            {
+                const auto frame = links.first();
+                link->setToolTip(hint(frame).toHtmlEscaped());
+                link->setAccessibleName(hint(frame));
+                connect(link, &QToolButton::clicked, this, [open, frame] { open(frame); });
+            }
+            else
+            {
+                // A chamfer is a separate NC destination within the same stage.
+                auto* menu = new QMenu(link);
+                std::stable_sort(links.begin(), links.end(), [](const Frame& a, const Frame& b)
+                {
+                    return a.chamfer < b.chamfer;
+                });
+                QStringList hints;
+                for (const auto& frame : links)
+                {
+                    hints.append(hint(frame));
+                    auto* action = menu->addAction(QString(hints.last()).replace('&', "&&"));
+                    connect(action, &QAction::triggered, this, [open, frame] { open(frame); });
+                }
+                link->setMenu(menu);
+                link->setPopupMode(QToolButton::InstantPopup);
+                link->setToolTip(hints.join('\n'));
+                link->setAccessibleName(use.surface + " · " + link->text() + " · " + tr("Выбрать переход"));
+            }
+            link->ensurePolished();
+            link->setMinimumWidth(link->sizeHint().width());
+            grid->addWidget(link, group, column, Qt::AlignCenter);
+            ++line;
         }
-        auto* link = new QToolButton(cell);
-        link->setObjectName("toolProgramFrame");
-        link->setProperty("flatSelection", true);
-        link->setCursor(Qt::PointingHandCursor);
-        link->setFocusPolicy(Qt::StrongFocus);
-        link->setText(stageLabel(frame.stage, frame.chamfer));
-        link->setIcon(strokeIcon(stageColor(frame.stage)));
-        link->setIconSize({10, 12});
-        link->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
-        link->ensurePolished();
-        link->setMinimumWidth(link->sizeHint().width());
-        const auto hint = tr("%1   %2   N%3").arg(frame.step, frame.title).arg(frame.line);
-        link->setToolTip(hint.toHtmlEscaped());
-        link->setAccessibleName(hint);
-        grid->addWidget(link, group, column++, Qt::AlignCenter);
-        connect(link, &QToolButton::clicked, this, [this, row, frame, surface, tool = toolId]
-        {
-            if (assigning || tool != toolId || assigned.value(row).id != surface ||
-                !references.value(tool).value(surface).contains(frame))
-                return;
-            table->setCurrentCell(row, 0);
-            Q_EMIT programRequested(frame.setup, surface, frame.line);
-        });
     }
     return cell;
 }
@@ -601,17 +639,20 @@ void ToolAssignments::populate(const QStringList& targets)
     const QSignalBlocker sync(table);
     const auto& rows = assigning ? available : assigned;
     table->setSelectionMode(comparison.isEmpty() ? QAbstractItemView::ExtendedSelection : QAbstractItemView::SingleSelection);
+    // QTableWidget defers deletion of replaced index widgets. Hide the
+    // old links immediately, including during the first layout pass.
+    for (int i = 0; i < table->rowCount(); ++i)
+        if (auto* old = table->cellWidget(i, Actions))
+            old->hide();
     table->clearContents();
     table->setRowCount(int(rows.size()));
-    const auto links = references.value(toolId);
-    const bool showLinks = !assigning && !links.isEmpty();
     const bool drill = rows.size() == 1 && rows.first().id == "drill";
     table->setColumnHidden(Length, drill);
     table->horizontalHeaderItem(Diameter)->setToolTip(drill ? tr("Диаметр отверстия после сверления")
                                                           : tr("Диаметр поверхности готовой детали"));
     table->horizontalHeaderItem(Length)->setToolTip(tr("Длина участка вдоль оси детали"));
     table->horizontalHeaderItem(SurfaceName)->setToolTip(comparison.isEmpty() ? table->whatsThis() : QString{});
-    table->setColumnHidden(Actions, !showLinks && !assigning);
+    table->setColumnHidden(Actions, false);
     table->horizontalHeaderItem(Actions)->setText(!comparisonColumn.isEmpty() ? comparisonColumn
                                                    : assigning ? tr("Сейчас") : tr("Переходы"));
     table->horizontalHeaderItem(Actions)->setToolTip(comparisonColumn.isEmpty() ? QString{} :
@@ -644,8 +685,8 @@ void ToolAssignments::populate(const QStringList& targets)
         }
         else
             markDrafts(i);
-        if (showLinks && links.contains(row.id))
-            table->setCellWidget(i, Actions, frameLinks(i, row.id, links.value(row.id)));
+        if (!assigning)
+            table->setCellWidget(i, Actions, frameLinks(i));
     }
     table->setVisible(!rows.isEmpty());
     table->selectionModel()->clear();
@@ -694,7 +735,8 @@ void ToolAssignments::fitHeights()
     const int setup = fit(SetupColumn, space / 12);
     const int diameter = fit(Diameter, space / 10);
     const int length = fit(Length, space / 10);
-    if (!assigning && !table->isColumnHidden(Actions))
+    int actionWidth = assigning ? space / 6 : space / 4;
+    if (!assigning && !drill && !table->isColumnHidden(Actions))
     {
         // Reserve a readable surface name before placing the two phase links
         // side by side. Use the same threshold when growing and shrinking.
@@ -702,23 +744,24 @@ void ToolAssignments::fitHeights()
         int linkWidth = 0;
         for (int i = 0; i < table->rowCount(); ++i)
             if (const auto* cell = table->cellWidget(i, Actions))
-                for (auto* link : cell->findChildren<QToolButton*>())
+                for (auto* link : cell->findChildren<QWidget*>(Qt::FindDirectChildrenOnly))
                     linkWidth = std::max(linkWidth, link->sizeHint().width());
         const int pair = 2 * linkWidth + 8;
         const bool stack = room < pair + fm.horizontalAdvance(tr("Отверстие")) + 14;
+        if (!stack)
+            actionWidth = std::max(space / 3, pair);
         if (stack != stacked)
         {
             stacked = stack;
-            const auto links = references.value(toolId);
             for (int i = 0; i < assigned.size(); ++i)
             {
-                const auto& id = assigned.at(i).id;
-                if (links.contains(id))
-                    table->setCellWidget(i, Actions, frameLinks(i, id, links.value(id)));
+                if (auto* old = table->cellWidget(i, Actions))
+                    old->hide();
+                table->setCellWidget(i, Actions, frameLinks(i));
             }
         }
     }
-    const int actions = fit(Actions, assigning ? space / 6 : stacked || drill ? space / 4 : space / 3);
+    const int actions = fit(Actions, actionWidth);
     // Keep an identifiable surface even if the remaining columns must scroll.
     const int fixed = setup + diameter + length + actions;
     const auto nameWidth = [&](int available) { return std::max(available - fixed - 14, fm.horizontalAdvance(tr("Участок"))); };
@@ -777,8 +820,8 @@ void ToolAssignments::updateActions()
     else if (mixedScope)
         title->setText(tr("Разные проходы"));
     else if (assigning && !candidate.id.isEmpty())
-        title->setText(candidate.scope == Row::Scope::RoughOnly ? tr("Только черновой") :
-                       candidate.scope == Row::Scope::Both ? tr("Черновой и чистовой") : stageLabel(PathStage::Rough));
+        title->setText(candidate.scope == compute::CutStages::RoughOnly ? tr("Только черновой") :
+                       candidate.scope == compute::CutStages::Both ? tr("Черновой и чистовой") : stageLabel(PathStage::Rough));
     else
         title->setText(free ? tr("%1 · Не назначен").arg(toolNumber)
                             : assigning ? tr("Назначить %1").arg(toolNumber) : tr("Поверхности %1").arg(toolNumber));

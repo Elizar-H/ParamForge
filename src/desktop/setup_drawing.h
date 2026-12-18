@@ -18,7 +18,6 @@ struct SetupMapping
     double scale = 1;
     double zDirection = 1, zOffset = 0;
     QPointF origin;
-    QRectF jawLabel;
     QLineF parameterIndicator;
     QRectF parameterLabel;
     QVector<QLineF> extensionLines;

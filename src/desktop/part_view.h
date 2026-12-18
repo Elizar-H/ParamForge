@@ -19,6 +19,7 @@ class PartCanvas final : public QWidget
     QRectF dimensionBounds(const QString& key) const;
     QPointF projectPoint(double z, double radius) const;
     void setShowTolerances(bool);
+    void setDimensionMode(DimensionMode);
     void setSelection(const QString& key, const QStringList& surfaces);
     void resetView();
     void setToolbarSize(QSize controls)
@@ -31,7 +32,7 @@ class PartCanvas final : public QWidget
     void fitDimensions()
     {
         resetView();
-        pan.fitAll = true;
+        pan.fitAll = pan.dimensions != DimensionMode::Hidden;
     }
     QPointF edgePoint(const QString&, int side = 1) const;
     void setDragAllowed(bool allowed)
@@ -59,6 +60,7 @@ class PartCanvas final : public QWidget
     void mouseReleaseEvent(QMouseEvent*) override;
     void keyPressEvent(QKeyEvent*) override;
     void wheelEvent(QWheelEvent*) override;
+    void mouseDoubleClickEvent(QMouseEvent*) override;
 
   private:
     Parameters parameters, baseline;
@@ -78,7 +80,7 @@ class PartCanvas final : public QWidget
     int dragSide = 1;
     void keepView(bool centerLength = false);
     double scale = 1, originX = 0, originY = 0;
-    double dragPixelsPerMm = 1, sheetFactor = 1;
+    double dragPixelsPerMm = 1;
     QVector<PlacedDimension> layoutMarks;
     SectionPan pan;
     bool layoutDirty = true, revealSelection = false;

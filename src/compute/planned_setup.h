@@ -21,6 +21,8 @@ struct PlannedTransition
         double cutMinutes = 0;
     };
     std::vector<Stroke> strokes;
+    // Other lands machined by this same roughing envelope, in traversal order.
+    std::vector<std::string> sharedSurfaces = {};
 };
 struct PlannedSetup
 {

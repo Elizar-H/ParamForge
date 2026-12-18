@@ -19,6 +19,9 @@ add_library(ParamForge.Compute STATIC
     meridian_curve.h meridian_curve.cpp
     meridian_profile.h meridian_profile.cpp
     meridian_fillet_edit.h meridian_fillet_edit.cpp
+    shoulder_fillet.h shoulder_fillet.cpp
+    bore_arc.h bore_arc.cpp
+    cut_stages.h
     profile_dimensions.h profile_dimensions.cpp
     profile_geometry_validation.h profile_geometry_validation.cpp
     profile_shape_readiness.h profile_shape_readiness.cpp
@@ -103,6 +106,8 @@ if(BUILD_TESTING)
         ../../tests/compute/bore_pass_math_tests.inc
         ../../tests/compute/profile_cut_check_tests.inc
         ../../tests/compute/profile_prepared_e2e_tests.inc
+        ../../tests/compute/shoulder_fillet_tests.inc
+        ../../tests/compute/bore_arc_tests.inc
         ../../tests/compute/profile_fixture_release_tests.inc
         ../../tests/compute/profile_preparation_tests.inc
         ../../tests/compute/profile_process_readiness_tests.inc

@@ -18,6 +18,9 @@ enum class GeometryIssueReason
     TolerancedBoreIntersectsOutside,
     TolerancedShoulderWithoutWall,
     TolerancedChamferIntersectsWall,
+    InvalidShoulderFillet,
+    InvalidBoreArc,
+    InvalidBlindBore,
 };
 enum class GeometryEdge { None, Front, Back, Both };
 

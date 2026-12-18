@@ -18,10 +18,12 @@
 #include <TopoDS_Iterator.hxx>
 #include <algorithm>
 #include <cmath>
+#include <gp_Circ.hxx>
 #include <gp_Cone.hxx>
 #include <gp_Cylinder.hxx>
 #include <gp_Lin.hxx>
 #include <gp_Pln.hxx>
+#include <gp_Sphere.hxx>
 #include <gp_Torus.hxx>
 #include <iomanip>
 #include <iostream>
@@ -57,23 +59,133 @@ std::string diagnosticLength(double mm)
     return text;
 }
 
+// A circular generator may be a torus or a trimmed surface of revolution.
+// Only a single-valued branch over Z can be reduced to the turning profile.
+struct CircleSection
+{
+    double z, r, radius;
+    int branch;
+
+    double offset(double at) const
+    {
+        const double u = at - z;
+        if (std::abs(std::abs(u) - radius) < 1.e-9)
+            return std::copysign(radius, u);
+        return std::clamp(u, -radius, radius);
+    }
+    double height(double u) const { return std::sqrt(std::max(0., radius * radius - u * u)); }
+    double value(double at) const { return r + branch * height(offset(at)); }
+
+    // Integrate the actual circle, including an extremum between the end planes.
+    double volumeTo(double at) const
+    {
+        const double u = offset(at);
+        return std::numbers::pi * ((r * r + radius * radius) * u - u * u * u / 3 +
+            branch * r * (u * height(u) + radius * radius * std::asin(u / radius)));
+    }
+    double areaTo(double at) const
+    {
+        const double u = offset(at);
+        return 2 * std::numbers::pi * radius * (r * std::asin(u / radius) + branch * u);
+    }
+};
+
 struct Surface
 {
     double lo, hi, r0, r1, area;
     TopoDS_Face face;
-    double radius(double z) const { return r0 + (r1 - r0) * (z - lo) / (hi - lo); }
+    std::optional<CircleSection> circle = {};
+    double radius(double z) const { return circle ? circle->value(z) : r0 + (r1 - r0) * (z - lo) / (hi - lo); }
 };
 struct Side
 {
     double start = 0, end = 0;
     TopoDS_Face face;
+    const CircleSection* circle = nullptr;
     double middle() const { return (start + end) / 2; }
 };
+
+CircleSection sectionOf(const BRepAdaptor_Surface& s, const gp_Ax1& axis, double lo, double hi, double r0, double r1)
+{
+    const auto project = [&](const gp_Pnt& p) { return gp_Vec(axis.Location(), p).Dot(gp_Vec(axis.Direction())); };
+    const gp_Lin line(axis);
+    CircleSection c{};
+    if (s.GetType() == GeomAbs_Torus)
+    {
+        const auto t = s.Torus();
+        c = {project(t.Location()), t.MajorRadius(), t.MinorRadius(), 0};
+    }
+    else if (s.GetType() == GeomAbs_Sphere)
+        c = {project(s.Sphere().Location()), 0., s.Sphere().Radius(), 0};
+    else
+    {
+        const auto curve = s.BasisCurve();
+        if (curve->GetType() != GeomAbs_Circle)
+            throw std::runtime_error("Образующая внутренней поверхности должна быть дугой окружности.");
+        const auto a = curve->Circle();
+        const auto center = a.Location();
+        const auto normal = a.Axis().Direction();
+        if (!normal.IsNormal(axis.Direction(), 1.e-7) ||
+            std::abs(gp_Vec(axis.Location(), center).Dot(gp_Vec(normal))) > tolerance)
+            throw std::runtime_error("Образующая не лежит в осевом сечении.");
+        c = {project(center), line.Distance(center), a.Radius(), 0};
+    }
+    const auto mid = s.Value((s.FirstUParameter() + s.LastUParameter()) / 2,
+                             (s.FirstVParameter() + s.LastVParameter()) / 2);
+    const double midRadius = line.Distance(mid);
+    // Distance to the axis loses the sign of a generator's center. Recover
+    // it on the occupied side of the meridian, then check both ends below.
+    if (s.GetType() == GeomAbs_SurfaceOfRevolution &&
+        std::abs(midRadius + c.r - c.height(c.offset(project(mid)))) <= tolerance)
+        c.r = -c.r;
+    c.branch = midRadius > c.r ? 1 : -1;
+    const double sweep = std::asin(c.offset(hi) / c.radius) - std::asin(c.offset(lo) / c.radius);
+    if (c.radius <= tolerance || hi - lo <= tolerance ||
+        std::abs(s.LastUParameter() - s.FirstUParameter() - 2 * std::numbers::pi) > 1.e-7 ||
+        std::abs(s.LastVParameter() - s.FirstVParameter() - sweep) > 1.e-7 ||
+        lo < c.z - c.radius - tolerance || hi > c.z + c.radius + tolerance ||
+        std::abs(c.value(lo) - r0) > tolerance || std::abs(c.value(hi) - r1) > tolerance ||
+        std::abs(c.value(project(mid)) - midRadius) > tolerance)
+        throw std::runtime_error("Для дуги нужен непрерывный участок вращения с однозначным радиусом на каждом Z.");
+    return c;
+}
 struct Band
 {
     double length;
     Side outer, inner;
 };
+
+// The tip may span several axial bands split by features on the outside.
+// Verify the whole opening before removing the conical tip from the land list.
+nlohmann::json blindBottom(std::vector<Band>& bands, TopoDS_Face& suspect)
+{
+    size_t closed = 0;
+    while (closed < bands.size() && !bands[closed].inner.face.IsNull())
+        ++closed;
+    if (!closed || std::any_of(bands.begin() + closed, bands.end(), [](const Band& b) { return !b.inner.face.IsNull(); }))
+        throw std::runtime_error("Для глухого отверстия нужен один открытый торец. Встречные отверстия и полости не поддерживаются.");
+    const auto& last = bands[closed - 1].inner;
+    suspect = last.face;
+    if (last.end > tolerance || BRepAdaptor_Surface(last.face).GetType() != GeomAbs_Cone)
+        throw std::runtime_error("Для глухого отверстия нужен конический след сверла. Плоское дно пока не поддерживается.");
+    auto first = closed;
+    double height = 0;
+    while (first && bands[first - 1].inner.face.IsSame(last.face))
+        height += bands[--first].length;
+    const double r = bands[first].inner.start;
+    if (!first || r < tolerance || bands[first - 1].inner.circle ||
+        std::abs(bands[first - 1].inner.start - bands[first - 1].inner.end) > tolerance ||
+        bands[first - 1].inner.end - r < tolerance)
+        throw std::runtime_error("У дна нужен цилиндрический участок расточки с уступом под сверло меньшего диаметра.");
+    const double diameter = std::round(2 * r * 1000.) / 1000.;
+    const double angle = std::atan2(r, height) * 360. / std::numbers::pi;
+    const double degrees = std::round(angle * 100.) / 100.;
+    if (std::abs(2 * r - diameter) > tolerance || std::abs(degrees - angle) > tolerance)
+        throw std::runtime_error("Нельзя точно передать диаметр и угол сверла по конусу дна.");
+    bands.resize(first);
+    suspect.Nullify();
+    return {{"diameter", diameter}, {"angle", degrees}};
+}
 
 nlohmann::json landChain(const std::vector<Band>& bands, bool inside, TopoDS_Face& suspect)
 {
@@ -82,7 +194,7 @@ nlohmann::json landChain(const std::vector<Band>& bands, bool inside, TopoDS_Fac
         Side side;
         double length;
         double slope() const { return (side.end - side.start) / length; }
-        bool cylinder() const { return std::abs(side.end - side.start) < tolerance; }
+        bool cylinder() const { return !side.circle && std::abs(side.end - side.start) < tolerance; }
     };
     std::vector<Piece> pieces;
     for (const auto& band : bands)
@@ -91,7 +203,9 @@ nlohmann::json landChain(const std::vector<Band>& bands, bool inside, TopoDS_Fac
         if (part.side.face.IsNull())
             continue;
         if (!pieces.empty() && std::abs(pieces.back().side.end - part.side.start) < tolerance &&
-            pieces.back().cylinder() == part.cylinder() && std::abs(pieces.back().slope() - part.slope()) < 1.e-7)
+            (part.side.circle ? pieces.back().side.circle == part.side.circle :
+             !pieces.back().side.circle && pieces.back().cylinder() == part.cylinder() &&
+                 std::abs(pieces.back().slope() - part.slope()) < 1.e-7))
         {
             pieces.back().length += part.length;
             pieces.back().side.end = part.side.end;
@@ -112,6 +226,33 @@ nlohmann::json landChain(const std::vector<Band>& bands, bool inside, TopoDS_Fac
         if (cut.cylinder())
             continue;
         suspect = cut.side.face;
+        if (const auto* circle = cut.side.circle)
+        {
+            if (i == 0 || i + 1 == pieces.size() || !pieces[i - 1].cylinder() || !pieces[i + 1].cylinder())
+                throw std::runtime_error("По обе стороны дуги нужны цилиндрические участки.");
+            const auto& before = pieces[i - 1].side;
+            const auto& after = pieces[i + 1].side;
+            auto& owner = lands[i - 1];
+            if (std::abs(before.end - cut.side.start) > tolerance)
+                throw std::runtime_error("Проверьте начало дуги со стороны входного цилиндра.");
+            if (inside)
+            {
+                if (circle->branch != 1 || cut.side.start <= cut.side.end + tolerance ||
+                    std::abs(after.start - cut.side.end) > tolerance || owner.contains("boreArc"))
+                    throw std::runtime_error("Нужна внутренняя дуга между входом и отверстием меньшего диаметра.");
+                owner["boreArc"] = {{"radius", circle->radius}, {"axial", cut.length}};
+            }
+            else
+            {
+                if (circle->branch != -1 || std::abs(cut.length - circle->radius) > tolerance ||
+                    std::abs(cut.side.end - cut.side.start - circle->radius) > tolerance ||
+                    after.start <= cut.side.end + tolerance || owner.contains("shoulderRadius"))
+                    throw std::runtime_error("На наружном уступе нужна вогнутая галтель с касанием цилиндра и стенки.");
+                owner["shoulderRadius"] = circle->radius;
+            }
+            owner["length"] = owner["length"].get<double>() + cut.length;
+            continue;
+        }
         // A chamfer removes a convex corner of an adjacent cylinder. At the
         // trimmed end there must be a radial shoulder or a face of the part.
         const bool front = inside ? cut.side.start > cut.side.end : cut.side.start < cut.side.end;
@@ -180,7 +321,7 @@ nlohmann::json previewEdges(const TopoDS_Shape& shape, const TopoDS_Face& suspec
             append(edges(i), false);
     return drawing;
 }
-nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
+nlohmann::json recognize(bool readPart, TopoDS_Shape& preview, TopoDS_Face& suspect,
                          std::optional<pf_step::FilletDetail>& detail,
                          std::optional<pf_step::AnalyticProfile>& profile)
 {
@@ -201,10 +342,27 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
     std::vector<Surface> surfaces;
     std::vector<double> stations;
     double largestArea = 0;
+    bool curvedBore = false;
     for (TopExp_Explorer f(solid, TopAbs_FACE); f.More(); f.Next())
     {
         const auto face = TopoDS::Face(f.Current());
         BRepAdaptor_Surface s(face);
+        // A spherical belt can follow a perfectly valid toroidal blend in any
+        // face order. Highlight the unsupported sphere, not the first blend.
+        if (s.GetType() == GeomAbs_Sphere)
+        {
+            // A bore generator centered on the axis is written as a sphere.
+            // Only the inward facing belt can be part of a stepped bore.
+            const auto inward = s.Sphere().Direct() ? TopAbs_REVERSED : TopAbs_FORWARD;
+            if (!readPart || face.Orientation() != inward)
+            {
+                suspect = face;
+                throw std::runtime_error("Сферическая поверхность пока не поддерживается. УП для неё не сформирована.");
+            }
+            curvedBore = true;
+        }
+        if (readPart && s.GetType() == GeomAbs_SurfaceOfRevolution && s.BasisCurve()->GetType() == GeomAbs_Circle)
+            curvedBore = true;
         if (s.GetType() == GeomAbs_Cylinder)
         {
             GProp_GProps properties;
@@ -243,9 +401,7 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
             stations.push_back(project(s.Plane().Location()));
             continue;
         }
-        if (s.GetType() == GeomAbs_Sphere)
-            throw std::runtime_error("Сферическая поверхность пока не поддерживается. УП для неё не сформирована.");
-        if (s.GetType() == GeomAbs_Torus)
+        if (!curvedBore && s.GetType() == GeomAbs_Torus)
         {
             try
             {
@@ -255,18 +411,26 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
             }
             catch (const Standard_Failure&)
             { /* The optional analytical detail must not replace the existing rejection. */ }
+            // A complete, independently checked meridian is a CAD result.
+            // Legacy inspections still use the diagnostic and detail below.
+            if (readPart && profile)
+                return {};
             throw std::runtime_error("Тело прошло проверку. Выделена тороидальная поверхность с радиусом профиля " +
-                                     diagnosticLength(s.Torus().MinorRadius()) + " мм. "
-                                     "ParamForge пока не рассчитывает обработку таких скруглений.");
+                                     diagnosticLength(s.Torus().MinorRadius()) + " мм. " +
+                                     (profile ? "Распознан полный осевой профиль детали." : "Полный осевой профиль детали не распознан."));
         }
-        if (s.GetType() == GeomAbs_SurfaceOfRevolution)
+        const bool circular = curvedBore && (s.GetType() == GeomAbs_Torus || s.GetType() == GeomAbs_Sphere ||
+                                             s.GetType() == GeomAbs_SurfaceOfRevolution);
+        if (!circular && s.GetType() == GeomAbs_SurfaceOfRevolution)
             throw std::runtime_error("В профиле есть фасонная поверхность вращения. Пока поддерживаются "
                                      "цилиндры, торцы и прямолинейные фаски.");
         const bool cone = s.GetType() == GeomAbs_Cone;
-        if (!cone && s.GetType() != GeomAbs_Cylinder)
+        if (!cone && !circular && s.GetType() != GeomAbs_Cylinder)
             throw std::runtime_error("Обнаружено скругление или поверхность свободной формы. "
                                      "Поддерживаются цилиндры, торцы и прямолинейные фаски.");
-        const auto shaft = cone ? s.Cone().Axis() : s.Cylinder().Axis();
+        const auto shaft = s.GetType() == GeomAbs_Torus ? s.Torus().Axis()
+                         : s.GetType() == GeomAbs_Sphere ? s.Sphere().Position().Axis()
+                         : circular ? s.AxeOfRevolution() : cone ? s.Cone().Axis() : s.Cylinder().Axis();
         if (!shaft.Direction().IsParallel(axis->Direction(), 1.e-7))
             throw std::runtime_error(cone ? "Коническая поверхность наклонена к оси детали."
                                           : "Обнаружено поперечное или наклонное отверстие.");
@@ -295,13 +459,20 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
                                      diagnosticLength(tolerance) + " мм.");
         if (hi - lo < tolerance || !std::isfinite(hi - lo))
             throw std::runtime_error("Не определена осевая длина поверхности.");
-        if (!cone)
+        std::optional<CircleSection> arc;
+        if (circular)
+        {
+            arc = sectionOf(s, *axis, lo, hi, r0, r1);
+            if (arc->branch > 0 && !(arc->z > lo + tolerance && arc->z < hi - tolerance))
+                throw std::runtime_error("На внутренней дуге наибольший диаметр должен находиться за входом.");
+        }
+        else if (!cone)
             r0 = r1 = s.Cylinder().Radius();
-        else if (std::min(r0, r1) < tolerance || std::abs(r1 - r0) < tolerance)
+        else if ((!readPart && std::min(r0, r1) < tolerance) || std::abs(r1 - r0) < tolerance)
             throw std::runtime_error("Конус с вершиной или вырожденная коническая поверхность не является фаской.");
         GProp_GProps area;
         BRepGProp::SurfaceProperties(face, area);
-        surfaces.push_back({lo, hi, r0, r1, area.Mass(), face});
+        surfaces.push_back({lo, hi, r0, r1, area.Mass(), face, arc});
         stations.push_back(lo);
         stations.push_back(hi);
     }
@@ -322,9 +493,9 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
         for (const auto& surface : surfaces)
             if (mid > surface.lo && mid < surface.hi)
             {
-                const Side side{surface.radius(lo), surface.radius(hi), surface.face};
+                const Side side{surface.radius(lo), surface.radius(hi), surface.face, surface.circle ? &*surface.circle : nullptr};
                 const auto duplicate = [&](const Side& other) {
-                    return std::abs(side.start - other.start) < tolerance && std::abs(side.end - other.end) < tolerance;
+                    return !side.circle && !other.circle && std::abs(side.start - other.start) < tolerance && std::abs(side.end - other.end) < tolerance;
                 };
                 if (std::none_of(sides.begin(), sides.end(), duplicate))
                     sides.push_back(side);
@@ -334,32 +505,27 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
             throw std::runtime_error("Сечение содержит несколько стенок или замкнутую полость.");
         const auto inner = sides.size() == 2 ? sides.front() : Side{}, outer = sides.back();
         const auto length = hi - lo;
+        if (std::min(outer.start, outer.end) < tolerance)
+            throw std::runtime_error("Наружный конус с вершиной на оси не поддерживается.");
         solidBand |= inner.face.IsNull();
         hollowBand |= !inner.face.IsNull();
         bands.push_back({length, outer, inner});
-        const auto frustum = [length](const Side& side) {
+        const auto frustum = [length, lo, hi](const Side& side) {
+            if (side.circle)
+                return side.circle->volumeTo(hi) - side.circle->volumeTo(lo);
             const auto a = side.start, b = side.end;
             return std::numbers::pi * length * (a * a + a * b + b * b) / 3;
         };
         volume += frustum(outer) - frustum(inner);
         for (const auto& side : {outer, inner})
-            lateralArea += std::numbers::pi * (side.start + side.end) * std::hypot(length, side.start - side.end);
-    }
-    if (solidBand && hollowBand)
-    {
-        for (size_t i = 0; i < bands.size(); ++i)
-        {
-            const auto& b = bands[i];
-            if (b.inner.face.IsNull() ||
-                !((i > 0 && bands[i - 1].inner.face.IsNull()) || (i + 1 < bands.size() && bands[i + 1].inner.face.IsNull())))
-                continue;
-            suspect = b.inner.face;
-            break;
-        }
-        throw std::runtime_error("Обнаружено глухое отверстие. Поддерживается сквозное ступенчатое отверстие.");
+            lateralArea += side.circle ? side.circle->areaTo(hi) - side.circle->areaTo(lo)
+                                       : std::numbers::pi * (side.start + side.end) * std::hypot(length, side.start - side.end);
     }
     GProp_GProps props;
-    BRepGProp::VolumeProperties(solid, props);
+    if (curvedBore)
+        BRepGProp::VolumeProperties(solid, props, 1.e-10);
+    else
+        BRepGProp::VolumeProperties(solid, props);
     double area = 0;
     for (const auto& c : surfaces)
         area += c.area;
@@ -391,9 +557,22 @@ nlohmann::json recognize(TopoDS_Shape& preview, TopoDS_Face& suspect,
         if (decided)
             break;
     }
-    auto outer = landChain(bands, false, suspect);
+    nlohmann::json part;
+    part["outer"] = landChain(bands, false, suspect);
+    if (solidBand && hollowBand)
+        part["blind"] = blindBottom(bands, suspect);
+    for (const auto& band : bands)
+        if (!band.inner.face.IsNull() && std::min(band.inner.start, band.inner.end) < tolerance)
+            throw std::runtime_error("Вершина конуса допустима только на дне глухого отверстия.");
     auto inner = landChain(bands, true, suspect);
-    return {{"outer", outer}, {"inner", inner}};
+    if (curvedBore && (inner.size() != 2 || !inner.front().contains("boreArc") || inner.back().contains("boreArc")))
+        throw std::runtime_error("Нужна одна дуга на входе в ступенчатое отверстие.");
+    part["inner"] = std::move(inner);
+    // Legacy readers ignore extra properties of straight lands. Never send
+    // them a plausible linear approximation of a recess or blind hole.
+    if (curvedBore || part.contains("blind"))
+        return {{"boredPart", std::move(part)}};
+    return part;
 }
 std::string_view analyticSurfaceName(pf_step::MeridianSurface role)
 {
@@ -408,6 +587,32 @@ std::string_view analyticSurfaceName(pf_step::MeridianSurface role)
         case solidAxis: return "solid-axis";
     }
     return {};
+}
+
+// The CAD frame can be far from the chosen end. A projection followed by
+// subtraction can produce e.g. -31.99000000000001 for a station at -31.99.
+// Only remove floating-point residue after the solid and its volume have
+// been checked. Keep genuine sub-micron dimensions for the strict reader.
+void stabilizePartCoordinates(pf_step::AnalyticProfile& profile)
+{
+    const auto stable = [](double value, double scale)
+    {
+        const double candidate = std::round(value * scale) / scale;
+        return std::abs(value - candidate) <= 1.e-10 ? candidate : value;
+    };
+    const auto point = [&](std::array<double, 2>& p)
+    {
+        p[0] = stable(p[0], 1000.);
+        p[1] = stable(p[1], 2000.); // A 0.001 mm change in diameter is 0.0005 mm radially.
+    };
+    profile.lengthMm = stable(profile.lengthMm, 1000.);
+    for (auto& edge : profile.outline)
+    {
+        point(edge.from);
+        point(edge.to);
+        if (edge.arc)
+            point(edge.arc->center);
+    }
 }
 
 nlohmann::json analyticProfileReply(const pf_step::AnalyticProfile& profile)
@@ -441,11 +646,19 @@ int main(int argc, char** argv)
     TopoDS_Face suspect;
     std::optional<pf_step::FilletDetail> detail;
     std::optional<pf_step::AnalyticProfile> profile;
+    const bool readPart = argc == 2 && std::string_view(argv[1]) == "--read-part";
     try
     {
-        if (argc == 1)
-            reply = recognize(preview, suspect, detail, profile);
-        else if (argc == 2 && std::string_view(argv[1]) == "--write")
+        if (argc == 1 || readPart)
+        {
+            reply = recognize(readPart, preview, suspect, detail, profile);
+            if (readPart && profile)
+            {
+                stabilizePartCoordinates(*profile);
+                reply = {{"partMeridian", analyticProfileReply(*profile)}};
+            }
+        }
+        else if (argc == 2 && (std::string_view(argv[1]) == "--write" || std::string_view(argv[1]) == "--write-arcs"))
             reply = {{"step", writeStepModel(std::cin)}};
         else if (argc == 2 && std::string_view(argv[1]) == "--write-analytic-preview")
             reply = {{"step", pf_step::writeAnalyticPreviewStep(std::cin)}};
@@ -454,7 +667,7 @@ int main(int argc, char** argv)
     }
     catch (const Standard_Failure&)
     {
-        reply = {{"error", argc == 1 ? "CAD-ядро не смогло восстановить тело из STEP."
+        reply = {{"error", argc == 1 || readPart ? "CAD-ядро не смогло восстановить тело из STEP."
                                      : "CAD-ядро не смогло построить тело по номинальному профилю."}};
     }
     catch (const std::exception& e)

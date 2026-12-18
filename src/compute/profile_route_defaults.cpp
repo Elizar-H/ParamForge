@@ -109,6 +109,11 @@ std::optional<ProfileInitialDrill> profileInitialDrill(const ProfileGeometry& ge
 {
     if (geometry.inner.empty())
         return std::nullopt;
+    if (geometry.blind)
+        return ProfileInitialDrill{
+            {"axial", {}, false, 3, 1, 0, 150, .4, 0, geometry.blind},
+            {"axial", .12, 340},
+        };
     const auto opening = std::max(0., std::floor(smallestBoreTarget(geometry) - ProfileBoreStockAllowance));
     if (const auto diameter = largestStandardProfileDrill(opening))
         return ProfileInitialDrill{

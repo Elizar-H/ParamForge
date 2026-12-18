@@ -19,11 +19,7 @@ struct ProfileGripLand
     // First interior land with the same ID in the legacy chain, if any.
     // A potential groove is evaluated only when this seat candidate is reached.
     std::optional<std::size_t> grooveCenter;
-};
-
-struct ProfileDrillPoint
-{
-    double diameter = 0, angle = 0; // Full included angle in degrees.
+    double shoulderRadius = 0; // Rounded part of the seat on its shoulder side.
 };
 
 struct ProfileSetupInput
@@ -37,6 +33,7 @@ struct ProfileSetupInput
     double clearanceX = 0, clearanceZ = 0, chuckClearance = 0;
     double inputGripLength = 0, blankOverhang = 0, blankLength = 0;
     bool autoBlankOverhang = false, autoBlankLength = false;
+    std::optional<double> blindDepth = {};
 };
 
 struct ProfileSetup

@@ -35,7 +35,7 @@ ProfileSetup profileSetupFor(const ProfilePlanModel& model, const ProfileBlankIn
         const auto center = grooveCenters.find(land.id);
         outer.push_back({begin, end, land.diameter, land.frontChamfer, land.backChamfer,
                          firstSetupSurfaces.contains(land.id), center == grooveCenters.end()
-                             ? std::nullopt : std::optional(center->second)});
+                             ? std::nullopt : std::optional(center->second), land.shoulderRadius});
     }
     std::optional<ProfileDrillPoint> drill;
     if (!geometry.inner.empty() && blank.stockBore == 0)
@@ -60,6 +60,7 @@ ProfileSetup profileSetupFor(const ProfilePlanModel& model, const ProfileBlankIn
         .blankLength = blank.blankLength,
         .autoBlankOverhang = blank.autoBlankOverhang,
         .autoBlankLength = blank.autoBlankLength,
+        .blindDepth = geometry.blind ? std::optional(boreDepth(geometry, true)) : std::nullopt,
     });
 }
 

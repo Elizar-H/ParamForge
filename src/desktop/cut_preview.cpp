@@ -26,6 +26,8 @@ QString groupPassName(const TurningProfile& shape, const Transition& step)
         return step.kind == "inner" ? QObject::tr("Вн. фаска") : QObject::tr("Нар. фаска");
     if (pathStage(step) == PathStage::Drill)
         return QObject::tr("Сверление");
+    if (!step.sharedSurfaces.isEmpty())
+        return QObject::tr("Общий проход");
     auto name = shape.label(step.surface);
     const auto holePrefix = QObject::tr("Отверстие ");
     if (name.startsWith(holePrefix))
@@ -217,9 +219,9 @@ void CutPreview::openBlock(int line)
     for (const auto& program : std::as_const(programs))
         if (program.setupId == setupId)
             for (const auto& step : program.transitions)
-                if (surfaces.contains(step.surface) && step.blocks.contains(line))
+                if (const auto id = step.surfaceIn(surfaces); !id.isEmpty() && step.blocks.contains(line))
                 {
-                    Q_EMIT programRequested(setupId, step.surface, line);
+                    Q_EMIT programRequested(setupId, id, line);
                     return;
                 }
 }
@@ -331,7 +333,7 @@ void CutPreview::refresh(int block)
     {
         if (!program.verification.ok ||
             !std::any_of(program.transitions.cbegin(), program.transitions.cend(),
-                         [this](const Transition& step) { return surfaces.contains(step.surface) && !step.blocks.isEmpty(); }))
+                         [this](const Transition& step) { return !step.surfaceIn(surfaces).isEmpty() && !step.blocks.isEmpty(); }))
             continue;
         ++count;
         if (!selected || program.setupId == setupId)
@@ -400,9 +402,11 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     double minRpm = 0, maxRpm = 0;
     for (const auto& step : program.transitions)
     {
-        if (!surfaces.contains(step.surface))
+        if (step.surfaceIn(surfaces).isEmpty())
             continue;
-        visible.insert(step.surface);
+        for (const auto& id : step.coveredSurfaces())
+            if (surfaces.contains(id))
+                visible.insert(id);
         surfaceBlocks.unite(QSet<int>(step.blocks.cbegin(), step.blocks.cend()));
         minutes += step.cutMinutes;
         minRpm = minRpm > 0 ? std::min(minRpm, step.rpm) : step.rpm;
@@ -448,13 +452,14 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     int item = 1;
     for (const auto& step : program.transitions)
     {
-        if (!surfaces.contains(step.surface))
+        const auto surface = step.surfaceIn(surfaces);
+        if (surface.isEmpty())
             continue;
         const auto stage = pathStage(step);
         const auto icon = strokeIcon(stageColor(stage));
         const auto rpmHint = spindleHint(shape, step, params.n("rpmMax"));
         const auto caption = multiple ? groupPassName(shape, step) : stageLabel(stage, step.endChamfer);
-        auto& passNumber = ordinals[{step.surface, step.endChamfer}][stage];
+        auto& passNumber = ordinals[{surface, step.endChamfer}][stage];
         int block = 0;
         for (int n = 0; n < step.passCount(); ++n, ++item)
         {
@@ -474,9 +479,9 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
             entry->setIcon(icon);
             entry->setData(Qt::UserRole, int(stage));
             entry->setData(Qt::UserRole + 1, ordinal);
-            entry->setData(Qt::UserRole + 2, step.surface);
+            entry->setData(Qt::UserRole + 2, surface);
             entry->setData(chamferRole, step.endChamfer);
-            if (!requestedBlock && previousSurface == step.surface && previousChamfer == step.endChamfer &&
+            if (!requestedBlock && previousSurface == surface && previousChamfer == step.endChamfer &&
                 previousOrdinal == ordinal && previousStage == int(stage))
                 chosen = item;
             cell(item, 1, step.tool.mid(1))->setToolTip(step.tool + " D" + QString::number(step.corrector) + " — " + step.toolName);
@@ -547,7 +552,7 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     {
         if (wanted <= 0)
             break;
-        if (!surfaces.contains(step.surface))
+        if (step.surfaceIn(surfaces).isEmpty())
             continue;
         int first = 0;
         for (const auto& stroke : step.strokes)
@@ -593,7 +598,7 @@ void CutPreview::showPasses(const Program& program, int requestedBlock)
     summary->setVariants({full, value + gap + speed + duration, (countOnly ? value + gap : speed) + duration,
                           countOnly ? value : duration, value},
                          tr("Операция %1\n").arg(setupId) + hint +
-                         tr("\nВремя на подаче включает все ходы G1, в том числе подвод. Фильтры меняют видимость линий."));
+                         tr("\nВремя на подаче включает рабочие ходы по прямой и по дуге, в том числе подвод. Фильтры меняют видимость линий."));
     controls->layout()->activate();
     layout()->activate();
     path->setProgram(params, program);

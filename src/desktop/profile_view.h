@@ -23,13 +23,11 @@ class DrawingToolbar;
 class SetupSelector;
 class DimensionPanel;
 class ProfileDimensions;
-class ProfileChamferList;
 class ProfileLengthEditor;
 class ProfileSection;
 class RouteList;
 class ToolTable;
 class ToolAssignments;
-class ToolPages;
 class Splitter;
 class ToolCatalog;
 enum class ToolKind;
@@ -59,13 +57,10 @@ class ProfileView final : public QWidget
     void showDrawingSize(const QString& id, bool diameter);
     void showCardSurfaces(QStringList surfaces);
     void resetView();
-    bool hasChamfers() const;
-    void showChamfers(bool show, const QString& edge = {});
     DimensionPanel* dimensionPanel() const;
   Q_SIGNALS:
     void changed(const Parameters&);
     void programRequested(const QString& setup, const QString& surface, int line);
-    void partSectionRequested(bool chamfers);
     void toolsRequested();
     void drillingRequested();
     void problemRequested();
@@ -91,9 +86,6 @@ class ProfileView final : public QWidget
     CutPreview* passes = nullptr;
     QStackedWidget *panels = nullptr, *views = nullptr;
     ProfileDimensions* dimensions = nullptr;
-    ProfileChamferList* chamferList = nullptr;
-    QToolButton* expandChamfers = nullptr;
-    bool chamferSectionActive() const;
     ProfileLengthEditor* lengthEditor = nullptr;
     QToolButton* endChoices[2]{};
     QPushButton *datumNote = nullptr, *drillLink = nullptr, *drillSettings = nullptr;
@@ -111,7 +103,6 @@ class ProfileView final : public QWidget
     QWidget* passOptions = nullptr;
     QToolButton *finishPass = nullptr, *noFinish = nullptr;
     ToolTable* library = nullptr;
-    ToolPages* toolPages = nullptr;
     QComboBox* toolFilter = nullptr;
     ToolCatalog* toolCatalog = nullptr;
     QLabel* emptyTools = nullptr;
@@ -161,6 +152,7 @@ class ProfileView final : public QWidget
     QString selectionTarget;
     bool selectingFinish = false;
     void chooseFromCatalog(const QString& surface, bool finishing = false);
+    bool catalogOpen() const;
     void leaveCatalogPicker();
     void insertTool(ProfileTool tool, bool assign);
     void clearToolFilter();

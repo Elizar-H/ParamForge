@@ -1,13 +1,46 @@
 # Analytic STEP profiles
 
-The desktop can open and inspect a narrow, certified STEP case: one closed
-coaxial solid with cylindrical lands, transverse faces, and one supported
-90-degree outer toroidal blend. Edges carry the original analytic arc
-instead of replacing the curve with short lines. The 2D section uses this
-exact curve; the 3D mesh approximates it for display only. The displayed
-CAD datum is not a machine zero.
+## Regular STEP import
 
-The existing file actions provide two separate CAD workflows:
+Opening or dropping an exact, solid, two-land shaft with one concave
+90-degree exterior fillet creates an ordinary turning project. The project
+uses the shared stock, tooling, setup, roughing and finishing rules. The
+radius follows the smaller land. Edit it under **Размеры** next to its
+diameter and length, or select the radius on the section or the 3D model.
+Chamfers on other supported parts are in the same list. These two-land shaft
+projects use the `paramforge-turning-v2` schema inside **.pfpart**.
+An exported STEP contains the reconstructed analytic arc.
+
+The STEP helper returns a full `partMeridian` only for `--read-part`.
+The CAD result cannot authorize motion. The application checks the entire
+profile and generates and independently reads back the two NC programs.
+The reader checks the compensated G2 in G18, including its endpoint,
+direction, center and feed. For the 70 mm sample the R1.5 shoulder and a
+0.4 mm nose give a 1.1 mm finishing arc for the programmed virtual tip.
+The inspector can also display the point of contact on the R1.5 surface.
+The maximum supported radius is 10 mm. The fillet must fit the shoulder
+and the tool nose must fit the fillet. A sphere, a partial arc or another
+unsupported feature stops the ordinary calculation for the whole part.
+
+## Bored shafts
+
+The two 118 mm samples have an external R2 shoulder, two grooves and a
+circular recess behind the Ø56 bore entry. The recess reaches Ø58 and
+joins the Ø48 cylindrical bore. Its axial span is 22 mm. Both the R25
+recess and the external fillet survive a STEP export and reimport.
+The compensated internal path uses G3. With a 0.4 mm nose its finishing
+radius is 24.6 mm. The generated programs and card data share the same
+plan. Static readback does not check the complete tool holder.
+
+A through bore with a circular recess uses `paramforge-turning-v3`.
+The blind version uses `paramforge-turning-v4` and stores the drill diameter
+and point angle separately. Its 64 mm bore depth is independent of part
+length. The 118° point on a Ø45 drill reaches 77.52 mm. The rear end stays
+closed. Flat bottoms and opposed blind holes stop calculation.
+
+## Opening a saved .pfarc draft
+
+An explicitly opened draft retains two CAD actions.
 
 - **Save As** records the original STEP bytes and the selected trial radius
   in a new **.pfarc** draft. Reopening verifies the source and replays the
@@ -17,12 +50,10 @@ The existing file actions provide two separate CAD workflows:
   analytic surface. It does not overwrite the original. An unsupported model
   or a failed readback produces no new file.
 
-These CAD paths alone do not authorize a machining kit. Ordinary linear
-**.pfpart** projects retain their existing calculation, export, and file
-formats. A **.pfarc** records only the CAD edit; machine input is not loaded
-from the draft and must be declared again after reopening it.
+A **.pfarc** records only the CAD edit. Reopening the draft requires fresh
+machine input for its specialized finish-only workflow.
 
-## Finish machining from a certified outline
+### Local finish machining in a saved draft
 
 The machining dialog is available for a solid, coaxial two-land shaft with
 one concave exterior 90-degree fillet. It is not a general turning cycle:
@@ -34,7 +65,7 @@ Setup 010 can traverse the quarter from cylinder to shoulder (G2), or
 reverse the entire pass (G3) when the selected tool's bidirectional finish
 feed is explicitly confirmed. Changing just the G number is not equivalent.
 
-1. Open a supported STEP or its analytic draft. Check the measured outline
+1. Open the saved analytic draft. Check the measured outline
    and confirm that it is the target, not a raw blank. Enter the normal
    allowance and the coated and planned travel lengths along the two
    tangent surfaces; enter the rear axial allowance separately.
@@ -71,6 +102,6 @@ bodies independently before an isolated test can publish two NC files and
 two editable review cards together. If either setup fails, there is no kit.
 
 The historical test output keeps its own identity and publication path.
-The live route uses the same fixed-point primitives but validates actual
+The specialized draft route uses the same fixed-point primitives but validates actual
 STEP and user-supplied conditions, has a separate revision, and does not
 accept the test receipt as an input.

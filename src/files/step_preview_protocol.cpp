@@ -1,5 +1,6 @@
 #include "step_preview_protocol.h"
 #include "step_full_profile_protocol.h"
+#include "compute/shoulder_fillet.h"
 #include <utility>
 
 namespace pf::step_detail
@@ -52,6 +53,30 @@ std::optional<StepAnalyticPreview> decode(const QJsonValue& value)
 
 StepReply classifyStepReply(const QJsonObject& data)
 {
+    if (data.contains("boredPart"))
+    {
+        const auto part = data.value("boredPart").toObject();
+        const auto inner = part.value("inner").toArray();
+        const bool blind = part.contains("blind");
+        if (data.size() != 1 || part.size() != (blind ? 3 : 2) ||
+            part.value("outer").toArray().isEmpty() || inner.isEmpty() ||
+            (blind ? !part.value("blind").isObject() : !inner.first().toObject().contains("boreArc")))
+            return {{}, QStringLiteral("Неполное или противоречивое описание расточки в STEP."), {}, {}, {}};
+        return {part, {}, {}, {}, {}};
+    }
+    if (data.contains("partMeridian"))
+    {
+        StepReply reply;
+        // Never combine a second profile, a diagnostic or an error with a
+        // successful CAD result, even if the meridian itself decodes.
+        if (data.size() == 1)
+            if (const auto full = decodeAnalyticProfile(data.value("partMeridian")))
+                reply.rounded = compute::filletedShaftGeometry(*full);
+        if (!reply.rounded)
+            reply.rejection = QStringLiteral("Для обработки нужен сплошной вал с двумя шейками и одной наружной галтелью до 10 мм. "
+                                             "Размеры должны задаваться с точностью 0,001 мм.");
+        return reply;
+    }
     if (data.contains("analyticPreview") || data.contains("analyticProfile"))
     {
         auto preview = decode(data.value("analyticPreview"));

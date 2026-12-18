@@ -1,5 +1,6 @@
 #include "step_import.h"
 #include "core/geometry.h"
+#include "compute/shoulder_fillet.h"
 #include "core/turning_profile.h"
 #include "part_file.h"
 #include <QCoreApplication>
@@ -17,7 +18,7 @@
 
 namespace pf
 {
-static QJsonObject runStepModule(const QStringList& arguments, const QByteArray& bytes, std::stop_token stop)
+static step_detail::StepReply runStepModule(const QStringList& arguments, const QByteArray& bytes, std::stop_token stop)
 {
     if (stop.stop_requested())
         throw std::runtime_error("Обработка STEP отменена.");
@@ -55,12 +56,15 @@ static QJsonObject runStepModule(const QStringList& arguments, const QByteArray&
         throw std::runtime_error("Модуль STEP завершился до окончания обработки.");
     const auto data = QJsonDocument::fromJson(out.mid(marker + 9).trimmed()).object();
     auto reply = step_detail::classifyStepReply(data);
+    if (arguments == QStringList{"--write-arcs"} && reply.rejection == QStringLiteral("Неизвестная команда модуля STEP."))
+        throw std::runtime_error("Для экспорта дуг требуется модуль STEP из той же версии ParamForge.");
     if (!reply.rejection.isEmpty())
         throw StepGeometryError(reply.rejection, std::move(reply.diagnostic), std::move(reply.analytic),
                                 std::move(reply.analyticProfile));
-    if (cad.exitCode() != 0 || reply.linear.isEmpty())
+    if (cad.exitCode() != 0 || (reply.linear.isEmpty() && !reply.rounded) ||
+        (reply.rounded && arguments != QStringList{"--read-part"}))
         throw std::runtime_error("Модуль STEP вернул некорректный результат.");
-    return reply.linear;
+    return reply;
 }
 
 StepGeometryError inspectAnalyticStepSource(const QByteArray& bytes, std::stop_token stop)
@@ -140,7 +144,7 @@ QByteArray buildAnalyticStepCopy(const compute::MeridianProfile& profile, std::s
                               {"motionAllowed", false}, {"lengthMm", profile.length()},
                               {"volumeMm3", compute::meridianVolume(profile)}, {"outline", outline}};
     const auto reply = runStepModule({"--write-analytic-preview"}, QJsonDocument(request).toJson(QJsonDocument::Compact), stop);
-    const auto result = reply.value("step").toString().toLatin1();
+    const auto result = reply.linear.value("step").toString().toLatin1();
     if (result.size() > maximumStepBytes || !result.startsWith("ISO-10303-21;"))
         throw std::runtime_error("CAD-модуль не вернул аналитическую копию STEP.");
     return result;
@@ -157,20 +161,22 @@ Parameters importStep(const QString& path, QByteArray* source, std::stop_token s
     const auto bytes = input.read(maximumStepBytes + 1);
     if (bytes.isEmpty() || bytes.size() > maximumStepBytes || input.error() != QFileDevice::NoError)
         throw std::runtime_error("Не удалось прочитать исходную модель STEP.");
-    QJsonObject data;
-    try
-    {
-        data = runStepModule({}, bytes, stop);
-    }
-    catch (StepGeometryError& result)
-    {
-        if (result.analyticProfile)
-            result.analyticSourceStep = bytes;
-        throw;
-    }
-    if (data["outer"].toArray().isEmpty())
-        throw std::runtime_error("В STEP отсутствует распознанный профиль.");
+    const auto reply = runStepModule({"--read-part"}, bytes, stop);
+    const auto& data = reply.linear;
     TurningProfile pr;
+    if (data.contains("blind"))
+    {
+        const auto point = data["blind"].toObject();
+        pr.blind = compute::ProfileDrillPoint{point["diameter"].toDouble(), point["angle"].toDouble()};
+        if (!pr.blind->valid() || data["inner"].toArray().isEmpty())
+            throw std::runtime_error("Не удалось определить конус на дне глухого отверстия.");
+    }
+    if (reply.rounded)
+        for (const auto& land : reply.rounded->outer)
+            pr.outer.append({QString::fromStdString(land.id), {land.diameter.nominal}, {land.length.nominal},
+                             {}, {}, {}, land.shoulderRadius});
+    if (pr.outer.isEmpty() && data["outer"].toArray().isEmpty())
+        throw std::runtime_error("В STEP отсутствует распознанный профиль.");
     for (bool internal : {false, true})
     {
         auto& chain = internal ? pr.inner : pr.outer;
@@ -191,16 +197,28 @@ Parameters importStep(const QString& path, QByteArray* source, std::stop_token s
                     throw std::runtime_error("Катеты фаски STEP нельзя представить с точностью 0,001 мм.");
                 return {roundTo(z), roundTo(r)};
             };
+            const auto arcSize = [](const QJsonValue& value) {
+                const double size = value.toDouble();
+                if (size <= 0 || roundTo(size) <= 0 || std::abs(size - roundTo(size)) > .00001)
+                    throw std::runtime_error("Размер дуги STEP нельзя представить с точностью 0,001 мм.");
+                return roundTo(size);
+            };
+            const auto arc = obj.value("boreArc").toObject();
+            if ((internal && obj.contains("shoulderRadius")) || (!internal && obj.contains("boreArc")))
+                throw std::runtime_error("Дуга привязана к неверному участку контура STEP.");
             chain.append({QString(internal ? "id%1" : "od%1").arg(chain.size() + 1),
                           {roundTo(dia), 0, 0, {}},
-                          {roundTo(len), 0, 0, {}}, {}, readChamfer("frontChamfer"), readChamfer("backChamfer")});
+                          {roundTo(len), 0, 0, {}}, {}, readChamfer("frontChamfer"), readChamfer("backChamfer"),
+                          obj.contains("shoulderRadius") ? arcSize(obj["shoulderRadius"]) : 0.,
+                          obj.contains("boreArc") ? compute::BoreArcSpec{arcSize(arc["axial"]), arcSize(arc["radius"])}
+                                                  : compute::BoreArcSpec{}});
         }
     }
     Parameters p;
     p.set("partName", info.completeBaseName().left(45));
     p.set("drawingNumber", "");
     proposeRoute(pr, p);
-    if (profileCalculations(p, pr).secondClampEnd == 0)
+    if (!pr.blind && profileCalculations(p, pr).secondClampEnd == 0)
     {
         auto other = pr;
         // For a new drawing, place the first workable end on the right, with positive Z pointing outward.
@@ -209,7 +227,7 @@ Parameters importStep(const QString& path, QByteArray* source, std::stop_token s
         if (profileCalculations(p, other).secondClampEnd > 0)
             pr = std::move(other);
     }
-    if (pr.inner.size() > 1)
+    if (!pr.blind && pr.inner.size() > 1)
     {
         // Keep counterbore depths dimensioned from their own faces. The smallest
         // through bore absorbs changes in overall length; prefer the longest equal land.
@@ -254,7 +272,7 @@ static TurningProfile nominalModel(const Parameters& p)
     if (model.outer.isEmpty())
         throw StepDimensionError("turning", "У детали нет наружного профиля.");
     // Export nominal geometry, including the bore length determined by the closing dimension.
-    if (!model.inner.isEmpty())
+    if (!model.blind && !model.inner.isEmpty())
     {
         double remaining = model.total();
         const auto closing = model.derivedBoreIndex();
@@ -286,7 +304,7 @@ static TurningProfile nominalModel(const Parameters& p)
     for (const auto& outside : model.outer)
     {
         const auto outsideEnd = outsideStart + dimensionTicks(outside.length.nominal);
-        qint64 insideStart = 0;
+        qint64 insideStart = model.blind && model.firstEndLeft ? dimensionTicks(model.total() - model.boreDepth()) : 0;
         for (const auto& bore : model.inner)
         {
             const auto insideEnd = insideStart + dimensionTicks(bore.length.nominal);
@@ -311,11 +329,47 @@ void exportStep(const Parameters& parameters, const QString& path)
     if (suffix != "step" && suffix != "stp")
         throw std::runtime_error("Укажите расширение модели .step или .stp.");
     const auto model = nominalModel(parameters);
-    QJsonArray contour;
-    for (const auto& pt : profileOutline(model).points)
-        contour.append(QJsonArray{pt.x(), pt.y()});
-    const auto reply = runStepModule({"--write"}, QJsonDocument(contour).toJson(QJsonDocument::Compact), {});
-    const auto bytes = reply.value("step").toString().toLatin1();
+    QByteArray bytes;
+    if (model.hasShoulderFillet() && !model.hasBoreArc())
+    {
+        const auto exact = compute::filletedShaftMeridian(geometry_detail::axialProfile(model));
+        if (!exact)
+            throw StepDimensionError("turning", "Не удалось восстановить точную галтель по размерам детали.");
+        bytes = buildAnalyticStepCopy(*exact);
+    }
+    else
+    {
+        QJsonArray contour;
+        const auto outline = profileOutline(model);
+        auto arc = outline.arcs.begin();
+        for (qsizetype i = 0; i < outline.points.size();)
+        {
+            const auto& pt = outline.points[i];
+            QJsonArray piece{pt.x(), pt.y()};
+            if (arc != outline.arcs.end() && arc->first == static_cast<std::size_t>(i))
+            {
+                // Use the circle's bisector. Never export the drawing facets as cones.
+                const auto last = i + static_cast<qsizetype>(arc->count);
+                const auto center = QPointF(arc->center.z, arc->center.r);
+                const auto sum = pt - center + (outline.points[last % outline.points.size()] - center);
+                const auto norm = std::hypot(sum.x(), sum.y());
+                if (norm < 1.e-9)
+                    throw StepDimensionError(outline.surfaces[i], "Не удалось восстановить дугу STEP.");
+                const auto via = center + sum * (std::hypot(pt.x() - center.x(), pt.y() - center.y()) / norm);
+                piece.append(via.x());
+                piece.append(via.y());
+                i = last;
+                ++arc;
+            }
+            else
+                ++i;
+            contour.append(piece);
+        }
+        // Old --write helpers silently discard the arc's intermediate point.
+        const auto command = outline.arcs.empty() ? "--write" : "--write-arcs";
+        const auto reply = runStepModule({command}, QJsonDocument(contour).toJson(QJsonDocument::Compact), {});
+        bytes = reply.linear.value("step").toString().toLatin1();
+    }
     if (!bytes.startsWith("ISO-10303-21;"))
         throw std::runtime_error("CAD-модуль не вернул модель STEP.");
     QSaveFile file(path);

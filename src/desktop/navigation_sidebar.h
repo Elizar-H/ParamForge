@@ -23,7 +23,6 @@ class NavigationSidebar final : public QWidget
     void setReturnSection(int section);
     QVector<QToolButton*> pageButtons;
     void setDocumentState(bool open, bool editable);
-    void setChamfersAvailable(bool available);
     void setCurrent(Group page, int section, DimensionPanel* panel);
     void mountDimensions(DimensionPanel* panel);
     void setCompact(bool);
@@ -59,7 +58,7 @@ class NavigationSidebar final : public QWidget
     QWidget *separator, *edge;
     QToolButton* toggle;
     QVector<QVector<QToolButton*>> sections;
-    bool compact = false, dimensionsOpen = false, documentOpen = false, editable = false, hasChamfers = false;
+    bool compact = false, dimensionsOpen = false, documentOpen = false, editable = false;
     Group currentPage = Part;
     int currentSection = 0;
 };

@@ -60,18 +60,10 @@ StepRead readStep(const QString& path, std::stop_token stop = {})
     }
     catch (const StepGeometryError& e)
     {
-        std::shared_ptr<const AnalyticMachiningGeometry> machining;
-        if (e.analyticProfile && !e.analyticSourceStep.isEmpty() && !stop.stop_requested())
-            try
-            {
-                machining = std::make_shared<const AnalyticMachiningGeometry>(AnalyticMachiningGeometry::fromFullStep(e));
-            }
-            catch (const std::exception&)
-            {
-                // A CAD diagnostic can still be displayed without an ingress snapshot.
-            }
+        // A STEP file either opened as an ordinary part above or is diagnostic
+        // only. Only an explicit legacy draft restores its separate workflow.
         return {{}, QString::fromUtf8(e.what()), e.preview, e.analyticPreview, e.analyticProfile, e.analyticSourceStep,
-                {}, std::move(machining)};
+                {}, {}};
     }
     catch (const std::exception& e)
     {
@@ -195,6 +187,8 @@ bool differentSizes(const Parameters& a, const Parameters& b)
     }
     const auto p = profileOf(a);
     auto q = profileOf(b);
+    if (p.blind != q.blind)
+        return true;
     if (p.firstEndLeft != q.firstEndLeft)
         q.reverseGeometry();
     const auto chamfer = [](const Chamfer& c) { return std::tie(c.axial, c.radial); };
@@ -209,7 +203,8 @@ bool differentSizes(const Parameters& a, const Parameters& b)
         {
             const auto other = std::find_if(bb.begin(), bb.end(), [&](const Land& l) { return l.id == land.id; });
             if (other == bb.end() || size(land.diameter) != size(other->diameter) ||
-                size(land.length) != size(other->length) ||
+                size(land.length) != size(other->length) || land.shoulderRadius != other->shoulderRadius ||
+                land.boreArc != other->boreArc ||
                 chamfer(land.frontChamfer) != chamfer(other->frontChamfer) ||
                 chamfer(land.backChamfer) != chamfer(other->backChamfer))
                 return true;

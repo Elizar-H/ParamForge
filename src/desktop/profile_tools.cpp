@@ -136,8 +136,10 @@ ToolFitSummary describeToolFit(const ProfileTool& tool, const TurningProfile& pr
             return {0, false, {}, {}};
         return {1, false,
                 QObject::tr("До вершины %1 мм. %2").arg(localized(calc.drillDepth), capacity(tool.reach, calc.drillDepth)),
-                QObject::tr("Полный Ø%1 мм до плоскости отрезки на глубине %2 мм.")
-                    .arg(localized(calc.boreEntryDiameter), localized(calc.cutLength)), 0, calc.drillDepth};
+                (profile.blind ? QObject::tr("Полный Ø%1 мм до дна расточки на глубине %2 мм.")
+                               : QObject::tr("Полный Ø%1 мм до плоскости отрезки на глубине %2 мм."))
+                    .arg(localized(calc.boreEntryDiameter), localized(profile.blind ? profile.boreDepth(true) : calc.cutLength)),
+                0, calc.drillDepth};
     }
     // Check the limiting surface of each kind. A through bore can use two
     // different programmed depths, and two grooves can differ in width.
@@ -230,6 +232,23 @@ QString toolKindName(ToolKind kind)
     }
 }
 
+ToolReachText toolReachText(ToolKind kind)
+{
+    switch (kind)
+    {
+        case ToolKind::Drill:
+            return {QObject::tr("Рабочая длина, мм"),
+                    QObject::tr("Допустимая глубина от торца до острия сверла. Включает высоту конической вершины.")};
+        case ToolKind::Boring:
+            return {QObject::tr("Глубина расточки, мм"),
+                    QObject::tr("Максимальная глубина расточки по оси отверстия для этой оправки.")};
+        case ToolKind::Grooving:
+            return {QObject::tr("Макс. врезание, мм"),
+                    QObject::tr("Допустимая глубина врезания по радиусу от поверхности заготовки до дна канавки.")};
+        default: return {};
+    }
+}
+
 QString toolSize(const ProfileTool& t)
 {
     if (t.drill)
@@ -266,7 +285,7 @@ void ProfileView::selectSurface(const QString& feature, Qt::KeyboardModifiers mo
     if (panels->currentIndex() == 2)
         return selectCut(feature);
     const auto surface = feature.section('/', 0, 0);
-    if ((!toolUses->isHidden() && toolUses->pickSurface(surface, modifiers)) || toolPages->browsing())
+    if ((!toolUses->isHidden() && toolUses->pickSurface(surface, modifiers)) || catalogOpen())
         return;
     for (const auto& step : std::as_const(profile.cuts))
         if (step.surface == surface && profile.tool(step.tool))
@@ -289,19 +308,23 @@ void ProfileView::selectSurface(const QString& feature, Qt::KeyboardModifiers mo
 
 namespace
 {
-ToolAssignments::Row surfaceRow(const Parameters& params, const TurningProfile& profile, const SurfaceCut& step, bool split)
+ToolAssignments::Row surfaceRow(const Parameters& params, const TurningProfile& profile, const SurfaceCut& step, bool split,
+                                 compute::CutStages stages)
 {
     const auto* land = profile.land(step.surface);
     const auto* prior = profile.tool(step.tool);
     const auto numbers = split ? operationNumber(params, "010") + '\n' + operationNumber(params, "020")
                                : operationNumber(params, step.setup);
-    using Scope = ToolAssignments::Row::Scope;
-    const auto scope = !step.finishPass ? Scope::Single : step.finishTool.isEmpty() ? Scope::Both : Scope::RoughOnly;
+    // A replacement changes the primary tool only. An explicit finishing
+    // assignment survives it, even if it currently points to the same tool.
+    if (stages == compute::CutStages::None)
+        stages = step.finishPass && !step.finishTool.isEmpty() ? compute::CutStages::RoughOnly
+                                                               : compute::cutStages(step, step.tool);
     return {step.surface, numbers, profile.label(step.surface),
             land ? localized(land->diameter.nominal) : QString{},
             land ? localized(land->length.nominal) : QString{},
             prior ? "T" + QString::number(prior->number) : QString{},
-            land && profile.derivedBoreLength(step.surface), scope};
+            land && profile.derivedBoreLength(step.surface), stages};
 }
 
 // Preview a drill in a detached copy. A template's ID/position is not
@@ -328,9 +351,10 @@ void ProfileView::updateToolSelection(const ProfileTool& tool, const QHash<QStri
     }
     for (const auto& step : std::as_const(profile.cuts))
     {
-        const bool used = step.usesTool(tool.id);
+        const auto stages = compute::cutStages(step, tool.id);
+        const bool used = stages != compute::CutStages::None;
         if (used || profile.matchesToolType(step.surface, tool))
-            (used ? assigned : available).append(surfaceRow(params, profile, step, split.contains(step.surface)));
+            (used ? assigned : available).append(surfaceRow(params, profile, step, split.contains(step.surface), stages));
     }
     toolUses->setRows(tool.id, tool.number, assigned, available, selectedUses);
 }
@@ -616,7 +640,7 @@ void ProfileView::refreshTools(const Calculations& calc, const QHash<QString, Sp
     previewStock.reset();
     if (catalog)
         refreshToolTable();
-    if ((catalog && toolPages->browsing()) || !selectionTarget.isEmpty())
+    if (catalogOpen())
         toolCatalog->setProjectTools(profile.tools);
     if (!selectionTarget.isEmpty())
         previewCatalogTool();
@@ -741,7 +765,9 @@ void ProfileView::refreshTools(const Calculations& calc, const QHash<QString, Sp
             }
     }
     const auto fm = toolLabels[minBore]->fontMetrics();
-    const int labelWidth = fm.horizontalAdvance(tr("Глубина расточки, мм")) + 2;
+    const int labelWidth = std::max({fm.horizontalAdvance(toolReachText(ToolKind::Boring).label),
+                                     fm.horizontalAdvance(toolReachText(ToolKind::Drill).label),
+                                     fm.horizontalAdvance(toolReachText(ToolKind::Grooving).label)}) + 2;
     toolLabels[minBore]->setMinimumWidth(labelWidth);
     toolLabels[nose]->setMinimumWidth(labelWidth);
     toolLabels[drillDiameter]->setMinimumWidth(labelWidth);
@@ -779,14 +805,13 @@ void ProfileView::refreshTools(const Calculations& calc, const QHash<QString, Sp
             cell->findChild<QLineEdit*>()->deselect();
 
     auto* reachLabel = toolLabels[reach];
-    reachLabel->setText(t->drill ? tr("Рабочая длина, мм") : t->internal ? tr("Глубина расточки, мм") : tr("Глубина канавки, мм"));
-    reach->setAccessibleName(reachLabel->text());
-    reachLabel->setToolTip(t->drill ? tr("Допустимая глубина до вершины сверла.") : t->internal
-        ? tr("Максимальная глубина расточки по паспорту оправки.")
-        : tr("Глубина от наружной поверхности заготовки до дна канавки по радиусу."));
+    const auto limit = toolReachText(toolKind(*t));
+    reachLabel->setText(limit.label);
+    reach->setAccessibleName(limit.label);
+    reachLabel->setToolTip(limit.hint);
 
     auto fit = describeToolFit(*t, profile, params, calc, split);
-    if (catalog && !toolPages->browsing())
+    if (catalog && !catalogOpen())
         updateToolSelection(*t, split);
     assignDrill->setVisible(catalog && t->drill && !fit.uses && profile.needsDrilling(params));
     drillSettings->setVisible(catalog && t->drill && fit.uses && profile.needsDrilling(params));
@@ -801,7 +826,7 @@ void ProfileView::refreshTools(const Calculations& calc, const QHash<QString, Sp
     // Compare the pending target as well, without changing how many
     // assignments the tool actually has or permitting a used tool's removal.
     const auto targets = toolUses->preview();
-    if (catalog && !toolPages->browsing() && !t->drill && !targets.isEmpty())
+    if (catalog && !catalogOpen() && !t->drill && !targets.isEmpty())
     {
         auto proposal = profile;
         for (auto& step : proposal.cuts)

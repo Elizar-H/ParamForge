@@ -119,7 +119,10 @@ Parameters decodeParameters(const QByteArray& bytes)
     if (root.contains("profile") || root.value("schema").toString().startsWith("paramforge-turning"))
     {
         checkKeys(root, {"schema", "engineVersion", "params", "profile"});
-        if (root["schema"] != "paramforge-turning-v1" || !root["profile"].isObject() || !root["params"].isObject())
+        const bool rounded = root["schema"] == "paramforge-turning-v2";
+        const bool blind = root["schema"] == "paramforge-turning-v4";
+        const bool profiledBore = root["schema"] == "paramforge-turning-v3";
+        if ((!blind && !profiledBore && !rounded && root["schema"] != "paramforge-turning-v1") || !root["profile"].isObject() || !root["params"].isObject())
             fail("Неизвестная версия или повреждённый файл проекта профиля.");
         const auto values = root["params"].toObject();
         checkTextEntries(values, "cardOverrides");
@@ -138,6 +141,12 @@ Parameters decodeParameters(const QByteArray& bytes)
         if (!values.contains("simulationBlank"))
             p.set("simulationBlank", true);
         auto pr = TurningProfile::fromJson(root["profile"].toObject());
+        if (blind != pr.blind.has_value())
+            fail("Версия файла и данные дна отверстия не согласованы.");
+        if (!blind && profiledBore != pr.hasBoreArc())
+            fail("Версия файла и данные внутренней дуги не согласованы.");
+        if (!blind && !profiledBore && rounded != pr.hasShoulderFillet())
+            fail("Версия файла и данные о скруглении уступа не согласованы.");
         if (pr.outer.isEmpty())
             fail("В проекте нет наружных поверхностей.");
         p.set("turning", pr.json());
@@ -218,7 +227,11 @@ QJsonObject profileDocument(const Parameters& parameters)
     for (const auto& key : profileFields())
         if (values.contains(key))
             common.insert(key, values[key]);
-    return {{"schema", "paramforge-turning-v1"},
+    // An older reader must refuse a rounded part instead of cutting a sharp corner.
+    const auto profile = profileOf(parameters);
+    return {{"schema", profile.blind ? "paramforge-turning-v4" :
+                       profile.hasBoreArc() ? "paramforge-turning-v3" :
+                       profile.hasShoulderFillet() ? "paramforge-turning-v2" : "paramforge-turning-v1"},
             {"engineVersion", Version},
             {"params", common},
             {"profile", values["turning"]}};

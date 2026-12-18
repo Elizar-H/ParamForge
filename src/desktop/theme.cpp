@@ -361,6 +361,7 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QTableWidget#toolSurfaces QHeaderView::section { padding: 4px 5px; }
         QTableWidget#toolSurfaces::item { padding: 1px 2px; }
         QToolButton#toolProgramFrame { border: none; padding: 1px 2px; background: transparent; }
+        QToolButton#toolProgramFrame::menu-indicator { subcontrol-position: center right; width: 7px; height: 7px; }
         QToolButton#toolProgramFrame:hover, QToolButton#toolProgramFrame:focus { background: %5; color: %7; }
         QTableWidget#standardToolLibrary::item, QTableWidget#profileToolLibrary::item { padding: 3px 5px; }
         QTableWidget#profileToolLibrary::item:selected { background: %5; color: %3; }
@@ -386,7 +387,7 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QMenu::separator { height: 1px; margin: 3px 6px; background: %1; }
         QMenu#viewOptions::item { padding: 4px 10px 4px 6px; }
         QMenu#trajectoryFilterMenu::item { padding: 5px 36px 5px 6px; }
-        QMenu#trajectoryFilterMenu::item:disabled { color: %6; }
+        QMenu#viewOptions::item:disabled, QMenu#trajectoryFilterMenu::item:disabled { color: %6; }
         QMenu::item:selected { background: %5; }
         QToolButton#fileMenuButton QMenu { padding: 3px; }
         QToolButton#fileMenuButton QMenu::item { padding: 4px 16px; }
@@ -407,10 +408,6 @@ QTableWidget#cardRows QHeaderView::section { padding: 4px 8px; }
         QWidget#partParameters QMenu { padding: 2px; }
         QWidget#partParameters QMenu::item { padding: 4px 8px; }
         QLineEdit#surfaceNameEdit { padding: 2px; }
-        QTreeWidget#profileChamferEdges { background: %9; }
-        QTreeWidget#profileChamferEdges::item { padding: 6px 8px; }
-        QTreeWidget#profileChamferEdges::item:selected { background: %9; color: %3; }
-        QTreeWidget#profileChamferEdges::item:hover:!selected { background: %5; }
         QTableWidget#standardTolerance { background: transparent; selection-background-color: transparent; }
         QTableWidget#standardTolerance QScrollBar:vertical { background: transparent; width: 9px; }
         QTableWidget#standardTolerance QScrollBar::handle:vertical { border: none; margin: 0 2px; border-radius: %13px; }

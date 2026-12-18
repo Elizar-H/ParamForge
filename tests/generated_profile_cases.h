@@ -178,6 +178,15 @@ inline void narrowGrooveDiameter()
         sheet.setToolbarSize({110, 40});
         sheet.showProfile(profile);
         QVERIFY(!sheet.grab().isNull());
+        QVERIFY(sheet.selectionOnly());
+        sheet.setSelection({"groove6"}, "groove6", true);
+        sheet.grab();
+        QVERIFY(!sheet.dimensionBounds("groove6", true).isEmpty());
+        QVERIFY(sheet.dimensionBounds("nose", true).isEmpty());
+        sheet.setSelection({});
+        sheet.fitDimensions();
+        sheet.grab();
+        QVERIFY(!sheet.selectionOnly());
         const auto groove = sheet.dimensionBounds("groove6", true);
         const auto outside = sheet.dimensionBounds("nose", true);
         const auto axis = sheet.projectPoint(0, 0).y();
@@ -345,10 +354,21 @@ inline void checkIndividualGrooves()
         const auto point = sheet.projectPoint(-37 - (index - 1) * 6.5 - 1.75, 36.);
         QTest::mouseClick(&sheet, Qt::LeftButton, Qt::NoModifier, point.toPoint());
         sheet.grab();
+        QVERIFY(sheet.selectionOnly());
+        QCOMPARE(opened.size(), 1);
+        const auto chosen = opened.takeFirst();
+        QCOMPARE(chosen.first().toString(), id);
+        QVERIFY(!sheet.dimensionBounds(id, chosen.last().toBool()).isEmpty());
+        QVERIFY(sheet.dimensionBounds(id, !chosen.last().toBool()).isEmpty());
         QCOMPARE(sheet.projectPoint(0, 0), datum);
         QCOMPARE(sheet.projectPoint(-roller.total(), 0), end);
         for (const bool diameter : {false, true})
         {
+            sheet.setSelection({id}, id, diameter);
+            sheet.grab();
+            QCOMPARE(sheet.projectPoint(0, 0), datum);
+            QCOMPARE(sheet.projectPoint(-roller.total(), 0), end);
+            QVERIFY(sheet.dimensionBounds(id, !diameter).isEmpty());
             const auto box = sheet.dimensionBounds(id, diameter);
             QVERIFY(!box.isEmpty() && QRectF(sheet.rect()).contains(box));
             // Crossing an adjacent groove on the way to the number must

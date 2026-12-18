@@ -29,9 +29,6 @@ $stage = Join-Path $tools.Work ('staging\package-' + [Guid]::NewGuid().ToString(
 $appName = 'ParamForge-' + $version + '-win-x64'
 $appPath = Join-Path $stage $appName
 Copy-ParamForgeApplication $tools $projectRoot $appPath
-# Package the committed STEP examples only. This folder can also hold private parts.
-$examples = Join-Path $appPath 'Модели'
-New-Item -ItemType Directory -Path $examples | Out-Null
 $sourceName = 'ParamForge-' + $version + '-source'
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 $sourceTemporaryZip = Join-Path $stage ($sourceName + '.zip')
@@ -43,11 +40,9 @@ try {
     foreach ($entry in @('CMakeLists.txt', 'CMakePresets.json', '.github/workflows/check.yml', 'src/resources/paramforge.ico', 'src/resources/paramforge.rc', 'tests/ui_tests.cpp', 'scripts/step-sdk.cmake', 'src/files/step.cmake', 'Модели/Втулка с расточкой 28 мм.step')) {
         if (-not $sourceArchive.GetEntry($sourceName + '/' + $entry)) { throw ('Source archive is incomplete: ' + $entry) }
     }
+    Copy-ParamForgeExamples -SourceArchive $sourceArchive -SourceName $sourceName -Destination $appPath
     foreach ($entry in $sourceArchive.Entries) {
         $relativePath = $entry.FullName.Substring($sourceName.Length + 1)
-        if ($relativePath -match '^Модели/[^/]+\.step$') {
-            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $examples $entry.Name))
-        }
         if ($relativePath -match '(^|/)(build|app|\.vs|\.git)/|\.(aps|user|suo|pfpart|pfarc)$|(^|/)CMakeUserPresets\.json$') {
             throw ('Local build data was committed to the source archive: ' + $relativePath)
         }

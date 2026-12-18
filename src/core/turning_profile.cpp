@@ -105,7 +105,7 @@ compute::ProfileGeometry sizeGeometry(const TurningProfile& profile, bool needsI
             result.push_back({identity(land.id), size(land.diameter), size(land.length), {}, {}});
         return result;
     };
-    return {chain(profile.outer), chain(profile.inner), profile.firstEndLeft, identity(profile.derivedBoreId)};
+    return {chain(profile.outer), chain(profile.inner), profile.firstEndLeft, identity(profile.derivedBoreId), profile.blind};
 }
 } // namespace
 double SurfaceCut::spindleRpm(double diameter, double limit) const
@@ -204,8 +204,18 @@ QString TurningProfile::label(const QString& surface) const
             }
     return surface;
 }
+double TurningProfile::boreDepth(bool calculated) const
+{
+    return compute::detail::sumAxialLengths(static_cast<std::size_t>(inner.size()), [&](std::size_t i)
+    {
+        const auto& length = inner.at(static_cast<qsizetype>(i)).length;
+        return calculated ? length.aim() : length.nominal;
+    });
+}
 qsizetype TurningProfile::derivedBoreIndex() const
 {
+    if (blind)
+        return -1;
     const auto index = compute::detail::findDerivedBoreIndex(
         static_cast<std::size_t>(inner.size()), firstEndLeft, !derivedBoreId.isEmpty(),
         [&](std::size_t i) { return inner.at(static_cast<qsizetype>(i)).id == derivedBoreId; });
@@ -231,7 +241,8 @@ std::pair<double, double> TurningProfile::span(const QString& id) const
         [&](ProfileChain chain, std::size_t i) { return landAt(chain, i).id == id; },
         [&](std::size_t i)
         {
-            // A nonempty inner chain always has an explicit or inferred closing land.
+            if (blind)
+                return false;
             if (!closingId)
                 closingId = &inner.at(derivedBoreIndex()).id;
             return *closingId == inner.at(static_cast<qsizetype>(i)).id;
@@ -239,11 +250,13 @@ std::pair<double, double> TurningProfile::span(const QString& id) const
         [&](std::size_t a, std::size_t b)
         {
             return inner.at(static_cast<qsizetype>(a)).id == inner.at(static_cast<qsizetype>(b)).id;
-        });
+        }, blind && firstEndLeft);
 }
 TurningProfile::BorePassEnd TurningProfile::borePassEnd(const QString& surface, bool flipped, double noseRadius,
                                                         double trimAllowance) const
 {
+    if (blind && !inner.isEmpty() && surface == (firstEndLeft ? inner.first() : inner.last()).id)
+        return {boreDepth(true)};
     const auto entry = [&](std::size_t i) -> const Land& { return inner.at(static_cast<qsizetype>(i)); };
     const auto pass = compute::detail::borePassEndAt(static_cast<std::size_t>(inner.size()), flipped, noseRadius,
         trimAllowance, [&](std::size_t i) { return entry(i).id == surface; },
@@ -303,13 +316,13 @@ std::optional<TurningProfile> TurningProfile::movedEdge(const QString& id, bool 
         // Transfer the length between immediate neighbours, including the dependent one.
         const auto delta = nominal - picked.length.nominal;
         picked.length.nominal = nominal;
-        const auto adjacent = index + ((chain == &result.inner && index > derivedBoreIndex()) ? -1 : 1);
-        if (adjacent < chain->size())
+        const auto adjacent = index + ((chain == &result.inner && (blind ? firstEndLeft : index > derivedBoreIndex())) ? -1 : 1);
+        if (adjacent >= 0 && adjacent < chain->size())
         {
             auto& neighbour = (*chain)[adjacent].length;
             neighbour.nominal = roundTo(neighbour.nominal - delta);
         }
-        else if (!result.inner.isEmpty())
+        else if (!blind && !result.inner.isEmpty())
         {
             // Moving the free end changes the last OD and the last bore by the same amount.
             auto& bore = result.inner.last().length;
@@ -330,6 +343,14 @@ std::optional<TurningProfile> TurningProfile::movedEdge(const QString& id, bool 
         return {};
     return result;
 }
+bool TurningProfile::hasShoulderFillet() const
+{
+    return std::ranges::any_of(outer, [](const Land& land) { return land.shoulderRadius != 0; });
+}
+bool TurningProfile::hasBoreArc() const
+{
+    return std::ranges::any_of(inner, [](const Land& land) { return land.boreArc.present(); });
+}
 QJsonObject TurningProfile::json() const
 {
     const auto lands = [](const QVector<Land>& chain)
@@ -347,6 +368,10 @@ QJsonObject TurningProfile::json() const
             };
             writeChamfer("frontChamfer", l.frontChamfer);
             writeChamfer("backChamfer", l.backChamfer);
+            if (l.shoulderRadius != 0)
+                entry.insert("shoulderRadius", l.shoulderRadius);
+            if (l.boreArc.present())
+                entry.insert("boreArc", QJsonObject{{"axial", l.boreArc.axial}, {"radius", l.boreArc.radius}});
             a.append(entry);
         }
         return a;
@@ -387,6 +412,8 @@ QJsonObject TurningProfile::json() const
             entry.insert("speed", drilling.speed);
         data.insert("drilling", entry);
     }
+    if (blind)
+        data.insert("blind", QJsonObject{{"diameter", blind->diameter}, {"angle", blind->angle}});
     if (!derivedBoreId.isEmpty())
         data.insert("derivedBoreId", derivedBoreId);
     if (firstEndLeft)
@@ -405,6 +432,13 @@ TurningProfile TurningProfile::fromJson(const QJsonObject& o)
     if (o.contains("rightFaceName"))
         pr.rightFaceName = stringValue(o, "rightFaceName");
     pr.firstEndLeft = o.contains("firstEndLeft") && flag(o, "firstEndLeft");
+    if (o.contains("blind"))
+    {
+        const auto shape = o["blind"].toObject();
+        pr.blind = compute::ProfileDrillPoint{numeric(shape, "diameter"), numeric(shape, "angle")};
+        if (!pr.blind->valid() || o.contains("derivedBoreId") || o.value("inner").toArray().isEmpty())
+            invalid("Проверьте диаметр и угол конуса на дне глухого отверстия.");
+    }
     if (o.contains("derivedBoreId"))
         pr.derivedBoreId = stringValue(o, "derivedBoreId");
     const auto readLands = [&](const char* key)
@@ -423,10 +457,22 @@ TurningProfile TurningProfile::fromJson(const QJsonObject& o)
                     invalid("Катеты фаски должны быть положительными.");
                 return value;
             };
+            const double radius = l.contains("shoulderRadius") ? numeric(l, "shoulderRadius") : 0.;
+            if (l.contains("shoulderRadius") && (radius <= 0 || radius != roundTo(radius) || key == QLatin1String("inner")))
+                invalid("Проверьте радиус наружной галтели. Точность размера 0,001 мм.");
+            compute::BoreArcSpec arc;
+            if (l.contains("boreArc"))
+            {
+                const auto shape = l["boreArc"].toObject();
+                arc = {numeric(shape, "axial"), numeric(shape, "radius")};
+                if (key != QLatin1String("inner") || arc.axial <= 0 || arc.radius <= 0 ||
+                    arc.axial != roundTo(arc.axial) || arc.radius != roundTo(arc.radius))
+                    invalid("Проверьте длину и радиус внутренней дуги. Точность размера 0,001 мм.");
+            }
             result.append({stringValue(l, "id"), decodeSize(l["diameter"].toObject()),
                            decodeSize(l["length"].toObject()),
                            l.contains("name") ? stringValue(l, "name") : QString(),
-                           readChamfer("frontChamfer"), readChamfer("backChamfer")});
+                           readChamfer("frontChamfer"), readChamfer("backChamfer"), radius, arc});
         }
         return result;
     };
@@ -468,6 +514,9 @@ TurningProfile TurningProfile::fromJson(const QJsonObject& o)
 }
 bool canApproach(const TurningProfile& p, const QString& id, const QString& setup)
 {
+    if (p.blind && (setup == "020") != p.firstEndLeft &&
+        std::ranges::any_of(p.inner, [&](const auto& land) { return land.id == id; }))
+        return false;
     const auto chain = [&](bool inside) -> const auto& { return inside ? p.inner : p.outer; };
     return compute::detail::canApproachAt(setup == "010", setup == "020", id == "front", id == "back",
         [&] { return p.externalGroove(id); },
@@ -879,7 +928,8 @@ QString profileGripProblem(const TurningProfile& pr, const Calculations& c, cons
         if (first.id != last.id)
             name += " – " + pr.label(last.id);
         const double length = roundTo(pr.span(last.id).second - last.backChamfer.axial -
-                                      pr.span(first.id).first - first.frontChamfer.axial);
+                                      pr.span(first.id).first - first.frontChamfer.axial -
+                                      (c.firstGripLand == 0 ? first.shoulderRadius : last.shoulderRadius));
         text += QString("Пояс на детали — «%1», Ø%2, длина %3 мм. ")
                     .arg(name, localized(first.diameter.aim()), localized(length));
         if (c.availableSecondGrip < length)

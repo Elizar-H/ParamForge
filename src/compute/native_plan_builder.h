@@ -4,6 +4,8 @@
 #include "planned_setup.h"
 #include <cmath>
 #include <optional>
+#include <numbers>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
@@ -35,16 +37,42 @@ class NativePlanBuilder
         plan.nc.instructions.push_back({NcInstructionKind::Tool, {}, number, 0, {}, corrector});
     }
 
-    void move(MotionMode mode, double x, double z, PlannedTransition* transition = nullptr)
+    void move(MotionMode mode, double x, double z, PlannedTransition* transition = nullptr,
+              std::optional<NcArcCenter> center = {})
     {
-        x = roundTo(x);
-        z = roundTo(z);
+        moveOnGrid(mode, roundTo(x), roundTo(z), transition, center);
+    }
+
+    // Already quantized controller positions. Keep the four decimal places
+    // of a compensated bore contour in the plan as well as in its timing.
+    void moveOnGrid(MotionMode mode, double x, double z, PlannedTransition* transition,
+                    std::optional<NcArcCenter> center = {})
+    {
+        if ((mode == MotionMode::BoreArc) != center.has_value() || (center && (!transition || !position)))
+            throw std::domain_error("Не задана начальная точка или центр внутренней дуги.");
+        if (x != roundTo(x, 4) || z != roundTo(z, 4))
+            throw std::domain_error("Координата хода выходит за сетку УП.");
         if (transition)
         {
             double minutes = 0;
-            if (mode == MotionMode::Linear && position)
-                minutes = std::hypot((x - position->first) / 2, z - position->second) /
-                          (transition->feed * transition->rpm);
+            if (mode != MotionMode::Rapid && position)
+            {
+                const double radial = (x - position->first) / 2, axial = position->second - z;
+                const bool arc = mode == MotionMode::ShoulderFillet;
+                if (arc && (!(axial > 0) || std::abs(axial - radial) > 1.e-9))
+                    throw std::domain_error("Не согласованы точки касания галтели.");
+                double length = arc ? axial * std::numbers::pi / 2 : std::hypot(radial, axial);
+                if (center)
+                {
+                    const double az = position->second - center->z, ar = position->first / 2 - center->r;
+                    const double bz = z - center->z, br = x / 2 - center->r;
+                    const double radius = std::hypot(az, ar);
+                    if (!(az > 0 && bz < 0 && ar > 0 && br > 0 && std::abs(radius - std::hypot(bz, br)) < 1.e-9))
+                        throw std::domain_error("Не согласованы концы внутренней дуги.");
+                    length = radius * std::atan2(az * br - ar * bz, az * bz + ar * br);
+                }
+                minutes = length / (transition->feed * transition->rpm);
+            }
             transition->cutMinutes += minutes;
             if (!transition->strokes.empty())
             {
@@ -55,8 +83,8 @@ class NativePlanBuilder
         plan.nc.instructions.push_back({
             NcInstructionKind::Motion,
             {x, z, mode, transition ? transition->id : std::string(),
-             mode == MotionMode::Linear && transition ? std::optional(transition->feed) : std::nullopt,
-             transition ? transition->rpm : 0},
+             mode != MotionMode::Rapid && transition ? std::optional(transition->feed) : std::nullopt,
+             transition ? transition->rpm : 0, center},
         });
         position.emplace(x, z);
     }

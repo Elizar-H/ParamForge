@@ -5,12 +5,22 @@
 #include <QLineF>
 #include <QPainter>
 #include <QPainterPath>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <numbers>
 
 namespace pf::ui
 {
+double wheelZoomSteps(const QWheelEvent& event, WheelZoom mode)
+{
+    if (event.buttons() != Qt::NoButton ||
+        (mode == WheelZoom::WithCtrl && !event.modifiers().testFlag(Qt::ControlModifier)))
+        return 0.;
+    // Touchpads report pixel distances, wheels report eighths of a degree.
+    return event.pixelDelta().isNull() ? event.angleDelta().y() / 120. : event.pixelDelta().y() / 40.;
+}
+
 QString toleranceText(double lower, double upper, DeviationLayout layout)
 {
     const auto sign = [](double v)

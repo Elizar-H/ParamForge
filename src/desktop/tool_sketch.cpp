@@ -1,6 +1,7 @@
 #include "tool_sketch.h"
 #include "controls.h"
 #include "drawing.h"
+#include "profile_tools.h"
 #include "theme.h"
 #include "tool_illustration.h"
 #include <QAbstractSpinBox>
@@ -117,8 +118,7 @@ void ToolSketch::hover(Measure next)
         setToolTip(tr("Минимальный диаметр отверстия"));
         break;
     case Reach:
-        setToolTip(tool.drill ? tr("Рабочая длина сверла") :
-                   tool.internal ? tr("Осевая глубина расточки") : tr("Радиальная глубина канавки"));
+        setToolTip(toolReachText(toolKind(tool)).hint);
         break;
     case Width:
         setToolTip(tr("Ширина режущей кромки"));
@@ -285,8 +285,8 @@ void ToolSketch::paintEvent(QPaintEvent*)
         const auto length = span(tool.reach, 100., 110., 190.);
         const QRectF body(232 - length, 78 - radius, length, 2 * radius);
         const QPointF tip(body.left(), body.center().y());
-        drawAxialDrill(p, body, tool.drill->angle);
-        dimension(Reach, tip, body.topRight(), Qt::Horizontal, 20, "L " + localized(tool.reach));
+        const auto face = drawAxialDrill(p, body, tool.drill->angle);
+        dimension(Reach, tip, face, Qt::Horizontal, 20, localized(tool.reach));
         dimension(Diameter, body.topRight(), body.bottomRight(), Qt::Vertical, 259, "Ø" + localized(tool.drill->diameter));
         p.setPen(measurePen(PointAngle));
         const auto label = localized(tool.drill->angle) + "°";

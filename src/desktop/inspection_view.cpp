@@ -9,6 +9,7 @@
 #include "drawing.h"
 #include "theme.h"
 #include <QButtonGroup>
+#include <QHelpEvent>
 #include <QMenu>
 #include <QKeyEvent>
 #include <QMouseEvent>
@@ -23,11 +24,13 @@
 #include <QTextBlock>
 #include <QTextEdit>
 #include <QTimer>
+#include <QToolTip>
 #include <QVBoxLayout>
 #include <QWheelEvent>
 #include <QtMath>
 #include <algorithm>
 #include <cmath>
+#include <optional>
 
 namespace pf::ui
 {
@@ -287,13 +290,13 @@ void TrajectoryFilters::bindCanvas(TrajectoryCanvas* path)
     connect(rapids, &QToolButton::toggled, path, &TrajectoryCanvas::showRapids);
     auto* menu = dropdown->menu();
     auto* divider = menu->addSeparator();
-    tip = menu->addAction(tr("Фаски по координатам УП"));
+    tip = menu->addAction(tr("Путь условной вершины по УП"));
     tip->setObjectName(all ? "showProgrammedTip" : "cutPreviewProgrammedTip");
     tip->setCheckable(true);
     tip->setToolTip(tr("Показать путь условной вершины вместо контура по режущей кромке."));
     connect(menu, &QMenu::aboutToShow, path, [path, divider, tip = tip]
     {
-        const bool available = path->hasChamferPath();
+        const bool available = path->hasContactPath();
         divider->setVisible(available);
         tip->setVisible(available);
     });
@@ -488,11 +491,15 @@ class InspectionBar final : public QWidget
 class CodeScrollBar final : public QScrollBar
 {
   public:
-    explicit CodeScrollBar(QWidget* parent) : QScrollBar(Qt::Vertical, parent) {}
-
-    void setMarkedLines(const QList<QTextEdit::ExtraSelection>& lines, int total)
+    explicit CodeScrollBar(QPlainTextEdit* code) : QScrollBar(Qt::Vertical, code), editor(code)
     {
-        blockCount = total;
+        setMouseTracking(true);
+        connect(code, &QPlainTextEdit::selectionChanged, this, [this] { update(); });
+    }
+
+    void setMarkedLines(const QList<QTextEdit::ExtraSelection>& lines, int activeRow = -1)
+    {
+        current = activeRow;
         ranges.clear();
         for (const auto& entry : lines)
         {
@@ -509,23 +516,140 @@ class CodeScrollBar final : public QScrollBar
     void paintEvent(QPaintEvent* event) override
     {
         QScrollBar::paintEvent(event);
-        if (ranges.isEmpty() || blockCount <= 0)
-            return;
-        QStyleOptionSlider option;
-        initStyleOption(&option);
-        const auto track = style()->subControlRect(QStyle::CC_ScrollBar, &option, QStyle::SC_ScrollBarGroove, this);
         QPainter painter(this);
-        painter.setClipRect(track);
-        for (const auto& [first, end] : ranges)
+        const auto gray = dark() ? QColor("#606060") : QColor("#b3b3b3");
+        for (const auto& mark : marks())
+            painter.fillRect(mark.rect, mark.active ? accentColor() : gray);
+    }
+
+    bool event(QEvent* event) override
+    {
+        if (event->type() == QEvent::ToolTip)
         {
-            const auto top = track.top() + qFloor(double(first) * track.height() / blockCount);
-            const auto bottom = track.top() + qCeil(double(end) * track.height() / blockCount);
-            painter.fillRect(track.right() - 1, top, 2, std::max(2, bottom - top), accentColor());
+            const auto* help = static_cast<QHelpEvent*>(event);
+            if (const auto mark = markAt(help->pos()))
+            {
+                QToolTip::showText(help->globalPos(), description(*mark), this, mark->hitArea());
+                return true;
+            }
         }
+        return QScrollBar::event(event);
+    }
+
+    void mouseMoveEvent(QMouseEvent* event) override
+    {
+        if (!event->buttons())
+        {
+            const auto shape = markAt(event->pos()) ? Qt::PointingHandCursor : Qt::ArrowCursor;
+            if (cursor().shape() != shape)
+                setCursor(shape);
+        }
+        QScrollBar::mouseMoveEvent(event);
+    }
+
+    void mousePressEvent(QMouseEvent* event) override
+    {
+        if (const auto mark = markAt(event->pos()); mark && event->button() == Qt::LeftButton)
+        {
+            // With NoWrap each scroll step is one physical line. Scrolling
+            // this way leaves both the text cursor and the active frame alone.
+            setValue(mark->row() - pageStep() / 2);
+            unsetCursor();
+            return;
+        }
+        QScrollBar::mousePressEvent(event);
     }
 
   private:
-    int blockCount = 0;
+    struct Mark
+    {
+        QRect rect;
+        int first, end;
+        bool active;
+
+        int row() const { return first + (end - first) / 2; }
+        QRect hitArea() const { return rect.adjusted(-1, -1, 1, 1); }
+    };
+
+    QVector<Mark> marks() const
+    {
+        const auto cursor = editor->textCursor();
+        const auto* doc = editor->document();
+        // A final newline creates an empty text block after the last NC line.
+        const int rows = doc->blockCount() - (doc->lastBlock().length() == 1);
+        if (rows <= 0 || (ranges.isEmpty() && !cursor.hasSelection() && current < 0))
+            return {};
+        QStyleOptionSlider option;
+        initStyleOption(&option);
+        const auto track = style()->subControlRect(QStyle::CC_ScrollBar, &option, QStyle::SC_ScrollBarGroove, this);
+        const auto thumb = style()->subControlRect(QStyle::CC_ScrollBar, &option, QStyle::SC_ScrollBarSlider, this);
+        constexpr int side = 6;
+        if (track.width() < side || track.height() < side || maximum() == minimum())
+            return {};
+        const double step = double(track.height()) / rows;
+        QVector<Mark> result;
+        const int pageFirst = value(), pageEnd = pageFirst + pageStep();
+        const auto addMark = [&](int first, int end, bool active) {
+            if (first >= end)
+                return;
+            Mark mark{{}, first, end, active};
+            // Leave room for grabbing the thumb, even when only one line
+            // has scrolled out of view. Never move a mark to the other side.
+            const bool above = end <= pageFirst;
+            const int low = above ? track.top() : thumb.bottom() + 3;
+            const int high = (above ? thumb.top() - 2 : track.bottom() + 1) - side;
+            if (low > high)
+                return;
+            const int top = track.top() + qRound((mark.row() + .5) * step - side / 2);
+            mark.rect = QRect(track.left() + (track.width() - side) / 2, std::clamp(top, low, high), side, side);
+            result.append(mark);
+        };
+        const auto append = [&](int first, int end) {
+            addMark(first, std::min(end, pageFirst), false);
+            addMark(std::max(first, pageEnd), end, false);
+        };
+        if (cursor.hasSelection())
+        {
+            const int first = doc->findBlock(cursor.selectionStart()).blockNumber();
+            const int last = doc->findBlock(cursor.selectionEnd() - 1).blockNumber();
+            if (first > 0 || last + 1 < rows) // Selecting the entire program needs no navigation marks.
+                append(first, last + 1);
+            return result;
+        }
+        // The current frame represents its range, so it only needs one mark.
+        for (const auto& [first, end] : ranges)
+            if (current < first || current >= end)
+                append(first, end);
+        if (current >= 0 && current < rows && (current < pageFirst || current >= pageEnd))
+            addMark(current, current + 1, true);
+        return result;
+    }
+
+    std::optional<Mark> markAt(QPoint point) const
+    {
+        const auto items = marks();
+        for (auto it = items.crbegin(); it != items.crend(); ++it)
+            if (it->hitArea().contains(point))
+                return *it;
+        return {};
+    }
+
+    QString description(const Mark& mark) const
+    {
+        const auto number = [this](int row) {
+            return editor->document()->findBlockByNumber(row).text().section(' ', 0, 0);
+        };
+        if (editor->textCursor().hasSelection())
+            return mark.end == mark.first + 1 ? tr("Выделена строка %1").arg(mark.end)
+                                              : tr("Выделены строки %1–%2").arg(mark.first + 1).arg(mark.end);
+        if (mark.active)
+            return tr("Текущий кадр %1").arg(number(mark.first));
+        return mark.end == mark.first + 1 ? tr("Выбран кадр %1").arg(number(mark.first))
+                                          : tr("Выбраны кадры %1–%2").arg(number(mark.first), number(mark.end - 1));
+    }
+
+    QPlainTextEdit* editor;
+    int current = -1;
     QVector<std::pair<int, int>> ranges;
 };
 
@@ -609,7 +733,7 @@ InspectionView::InspectionView(QWidget* parent) : QWidget(parent)
             trajectory->showStage(stage, visible);
         });
     }
-    trajectory = new TrajectoryCanvas(trajectoryPanel);
+    trajectory = new TrajectoryCanvas(trajectoryPanel, WheelZoom::Direct);
     trajectory->setMinimumWidth(trajectoryPanel->minimumWidth());
     trajectoryLayout->addWidget(trajectory, 1);
     auto* fit = trajectory->fitButton(drawingToolbar, "fitTrajectory", false);
@@ -820,7 +944,7 @@ void InspectionView::clearSelection()
         code->setTextCursor(cursor);
     }
     code->setExtraSelections({});
-    codeScroll->setMarkedLines({}, 0);
+    codeScroll->setMarkedLines({});
     filters->all->setChecked(pathScope());
     trajectory->selectBlocks({}, 0);
     if (loadedSetup >= 0)
@@ -983,7 +1107,7 @@ void InspectionView::selectSurface(const QString& setup, const QString& surface,
     QSet<QString> rows;
     int first = -1;
     for (int i = 0; i < steps.size(); ++i)
-        if (steps[i].surface == surface && !steps[i].blocks.isEmpty() && (!line || steps[i].blocks.contains(line)))
+        if (steps[i].covers(surface) && !steps[i].blocks.isEmpty() && (!line || steps[i].blocks.contains(line)))
         {
             rows.insert(steps[i].id);
             if (first < 0)
@@ -1019,7 +1143,7 @@ void InspectionView::resetDocument()
     code->clear();
     navigation->programTitle->clear();
     navigation->programTitle->setToolTip({});
-    codeScroll->setMarkedLines({}, 0);
+    codeScroll->setMarkedLines({});
     programIds.clear();
     setPending();
     Q_EMIT programsChanged(programIds, loadedSetup);
@@ -1129,6 +1253,7 @@ void InspectionView::highlightSelection()
         passCount = 1;
     }
     QList<QTextEdit::ExtraSelection> selections;
+    int markedRow = commandRow - 1;
     if (commandRow)
     {
         QTextEdit::ExtraSelection item;
@@ -1148,6 +1273,7 @@ void InspectionView::highlightSelection()
             auto background = selection();
             if (m.line == activeFrame)
             {
+                markedRow = source.blockNumber();
                 const auto tint = accentColor();
                 background = QColor::fromRgbF(std::lerp(background.redF(), tint.redF(), .45f),
                                               std::lerp(background.greenF(), tint.greenF(), .45f),
@@ -1158,7 +1284,7 @@ void InspectionView::highlightSelection()
             selections.append(item);
         }
     code->setExtraSelections(selections);
-    codeScroll->setMarkedLines(selections, code->blockCount());
+    codeScroll->setMarkedLines(selections, markedRow);
     filters->all->setChecked(pathScope());
     trajectory->selectBlocks(blocks, activeFrame, passCount == 1);
     const auto* step = selectedStep();
@@ -1213,7 +1339,8 @@ void InspectionView::updateSummary()
                     }
                 }
             }
-            const auto time = analyticNominal ? tr("Время рабочей подачи") : QStringLiteral("G1");
+            const auto time = analyticNominal || std::ranges::any_of(project->programs[loadedSetup].verification.moves,
+            [](const auto& m) { return m.circle.has_value(); }) ? tr("Время рабочей подачи") : QStringLiteral("G1");
             text = id + "  " + t.title + "\n" + tool + "\n" +
                    "f " + localized(t.feed) + " мм/об   n " + localized(t.rpm) +
                    " об/мин   " + time + " " + localized(t.cutMinutes, 3) + " мин";
@@ -1236,7 +1363,8 @@ void InspectionView::updateSummary()
                 minutes += t.cutMinutes;
                 passes += t.passCount();
             }
-        const auto time = analyticNominal ? tr("Время рабочей подачи") : QStringLiteral("G1");
+        const auto time = analyticNominal || std::ranges::any_of(project->programs[loadedSetup].verification.moves,
+            [](const auto& m) { return m.circle.has_value(); }) ? tr("Время рабочей подачи") : QStringLiteral("G1");
         text = frame + "Переходов: " + QString::number(selected.size()) + "   Проходов: " +
                QString::number(passes) + "   " + time + " " + localized(minutes, 3) + " мин";
     }

@@ -12,7 +12,6 @@
 #include "numeric_edit.h"
 #include "part_3d.h"
 #include "profile_dimensions.h"
-#include "profile_chamfer_list.h"
 #include "profile_length_editor.h"
 #include "profile_measures.h"
 #include "profile_section.h"
@@ -67,7 +66,8 @@ bool hasVisibleDeviations(const TurningProfile& profile)
 
 QString cutSurface(const QString& id)
 {
-    if (id.endsWith("/frontChamfer") || id.endsWith("/backChamfer"))
+    if (id.endsWith("/frontChamfer") || id.endsWith("/backChamfer") || id.endsWith("/shoulderRadius") ||
+        id.endsWith("/boreArc") || id.endsWith("/boreArcAxial"))
         return id.left(id.lastIndexOf('/'));
     return id;
 }
@@ -258,7 +258,8 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
         cutFields = new FormScrollArea(cutBody = cutsPanel());
         col->addWidget(cutFields, 8);
         panels->addWidget(new FormScrollArea(stockPanel()));
-        toolCatalog = new ToolCatalog(panels);
+        toolCatalog = new ToolCatalog(leftPane);
+        toolCatalog->hide();
         connect(toolCatalog, &ToolCatalog::copyRequested, this, [this](ProfileTool tool)
         {
             const bool selecting = !selectionTarget.isEmpty();
@@ -274,13 +275,7 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
             (panels->currentIndex() == 1 ? static_cast<QWidget*>(library) : selectingFinish ? finishTool : cutTool)
                 ->setFocus(Qt::OtherFocusReason);
         });
-        toolPages = new ToolPages(new FormScrollArea(toolsPanel()), panels, toolCatalog);
-        panels->addWidget(toolPages);
-        connect(toolPages, &ToolPages::browsingChanged, this, [this]
-        {
-            if (!loading && panels->currentIndex() == 1 && !profile.outer.isEmpty())
-                refresh();
-        });
+        panels->addWidget(new FormScrollArea(toolsPanel()));
         connect(toolCatalog, &ToolCatalog::selectionChanged, this, [this]
         {
             if (!loading && !selectionTarget.isEmpty())
@@ -307,6 +302,20 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
         {
             connect(dimensions->editor()->nominal, &QLineEdit::editingFinished, this, &ProfileView::finishDrawingEdit);
         });
+        connect(dimensions, &ProfileDimensions::arcSizeEdited, this, [this](const QString& key, double value)
+        {
+            auto* surface = land(cutSurface(key));
+            if (!surface)
+                return;
+            auto& field = key.endsWith("/boreArcAxial") ? surface->boreArc.axial :
+                          key.endsWith("/boreArc") ? surface->boreArc.radius : surface->shoulderRadius;
+            if (field == value)
+                return;
+            if (dimensions->editor() && dimensions->editor()->nominal->hasFocus())
+                drawingDelay->start();
+            field = value;
+            publish();
+        });
         connect(dimensions, &ProfileDimensions::sizeEdited, this,
                 [this](const QString& id, bool dia, ProfileSize size)
                 {
@@ -319,15 +328,7 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
                         publish();
                     }
                 });
-        chamferList = new ProfileChamferList(this);
-        chamferList->setFixedWidth(dimensions->minimumWidth());
-        layout->addWidget(chamferList);
-        chamferList->hide();
-        connect(chamferList, &ProfileChamferList::edgeSelected, this, [this](const QString& edge) {
-            section->setSelection({edge}, edge, false);
-            model->setHighlightedSurfaces({edge});
-        });
-        connect(chamferList, &ProfileChamferList::sizeEdited, this, &ProfileView::editChamfer);
+        connect(dimensions, &ProfileDimensions::chamferEdited, this, &ProfileView::editChamfer);
         connect(dimensions, &ProfileDimensions::draftChanged, this,
                 [this](const QString& key, const QString& text, const QString& message)
                 {
@@ -420,31 +421,12 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
             if (id == "back") changeEnd();
         }
         else
-            selectSurface(id, modifiers);
+            selectSurface(cutSurface(id), modifiers);
     });
     model->setObjectName("profile3D");
     views->addWidget(section);
     views->addWidget(model);
     preview->addWidget(views, 0, 0);
-    if (chamferList)
-    {
-        expandChamfers = makePanelArrow(right, "showChamferList", tr("Показать фаски"), Qt::RightArrow);
-        expandChamfers->setFixedSize(expandChamfers->size() + QSize(2 * PanelInset, 2 * PanelInset));
-        preview->addWidget(expandChamfers, 0, 0, Qt::AlignLeft | Qt::AlignTop);
-        expandChamfers->hide();
-        connect(expandChamfers, &QToolButton::clicked, this, [this] { showChamfers(true); });
-        connect(chamferList, &ProfileChamferList::collapseRequested, this, [this] {
-            // The card preview switches between two tabs in the same panel.
-            if (dimensions->parentWidget() == this)
-            {
-                showChamfers(false);
-                Q_EMIT partSectionRequested(false);
-                return;
-            }
-            chamferList->hide();
-            expandChamfers->show();
-        });
-    }
     toolbar = new DrawingToolbar(process ? "processProfile" : "profile", section, model, right);
     connect(toolbar, &DrawingToolbar::modeChanged, views, &QStackedWidget::setCurrentIndex);
     connect(views, &QStackedWidget::currentChanged, toolbar, &DrawingToolbar::selectMode);
@@ -485,7 +467,7 @@ ProfileView::ProfileView(bool process, QWidget* parent) : QWidget(parent), techn
             if (id == "total" || (!diameter && profile.outer.size() == 1 && profile.outer.front().id == id))
                 surfaces = {"front", "back"};
             else if (!id.isEmpty())
-                surfaces = {id};
+                surfaces = {id.endsWith("/boreArcAxial") ? cutSurface(id) + "/boreArc" : id};
             section->setSelection(surfaces, id, diameter);
             model->setHighlightedSurfaces(surfaces);
         });
@@ -572,23 +554,13 @@ void ProfileView::clearDrafts()
 }
 void ProfileView::focusSize(const QString& id, bool diameter, const QString& field)
 {
-    if (cutSurface(id) != id && hasChamfers())
-    {
-        Q_EMIT partSectionRequested(true);
-        showChamfers(true, id);
-        return;
-    }
-    if (chamferSectionActive())
-    {
-        showChamfers(false);
-        Q_EMIT partSectionRequested(false);
-    }
     dimensions->openSize(id, diameter, field);
 }
 void ProfileView::showCardSurfaces(QStringList surfaces)
 {
     const bool drilling = surfaces.size() == 1 && surfaces.first() == "drill" && profile.needsDrilling(params);
     section->showFixture(params, drilling ? 0 : -1, drilling ? QStringLiteral("drill") : QString{});
+    toolbar->setDimensionOptions(hasVisibleDeviations(profile), !drilling);
     if (drilling)
         surfaces.append("drill/tip");
     section->setSelection(surfaces);
@@ -599,9 +571,9 @@ void ProfileView::showDrawingSize(const QString& id, bool diameter)
 {
     views->setCurrentIndex(0);
     section->showFixture(params, -1);
+    toolbar->setDimensionOptions(hasVisibleDeviations(profile));
     focusSize(id, diameter);
 }
-bool ProfileView::hasChamfers() const { return chamferList && chamferList->hasEdges(); }
 
 void ProfileView::editChamfer(const QString& edgeId, Chamfer value)
 {
@@ -626,36 +598,14 @@ void ProfileView::editChamfer(const QString& edgeId, Chamfer value)
                 }))
                 continue;
             profile = previous;
-            chamferList->showProblem(issue.message);
+            dimensions->showChamferProblem(issue.message);
             return;
         }
     }
-    chamferList->showProblem({});
+    dimensions->showChamferProblem({});
     publish();
 }
 
-bool ProfileView::chamferSectionActive() const
-{
-    return chamferList && (!chamferList->isHidden() || !expandChamfers->isHidden());
-}
-
-void ProfileView::showChamfers(bool show, const QString& edge)
-{
-    if (!chamferList || (!show && !chamferSectionActive()))
-        return;
-    expandChamfers->hide();
-    show = show && hasChamfers();
-    if (show)
-        dimensions->closeEditor(false);
-    // The card preview keeps the dimension panel next to its drawing.
-    if (dimensions->parentWidget() == this)
-        dimensions->setVisible(!show);
-    chamferList->setVisible(show);
-    const auto selected = show ? chamferList->selectEdge(edge) : QString();
-    const auto surfaces = selected.isEmpty() ? QStringList{} : QStringList{selected};
-    section->setSelection(surfaces, selected, false);
-    model->setHighlightedSurfaces(surfaces);
-}
 void ProfileView::resetView()
 {
     views->setCurrentIndex(0);
@@ -672,7 +622,6 @@ void ProfileView::resetView()
     {
         leaveCatalogPicker();
         clearToolFilter();
-        toolPages->showEditor();
         selectedTool.clear();
         selectedUses.clear();
         previewFixture(0);
@@ -719,7 +668,6 @@ void ProfileView::focusToolField(const QString& id, const QString& key)
     if (!profile.tool(id))
         return;
     setSection(1);
-    toolPages->showEditor();
     clearToolFilter();
     selectedTool = id;
     selectedUses.clear();
@@ -764,7 +712,7 @@ void ProfileView::focusEditor(const QString& key)
 }
 void ProfileView::changeEnd()
 {
-    if (loading || profile.outer.isEmpty())
+    if (loading || profile.outer.isEmpty() || (profile.blind && !profile.firstEndLeft))
         return;
     auto other = profile;
     try
@@ -825,7 +773,7 @@ void ProfileView::setSection(int index)
 {
     if (!panels || index < 0 || index >= 3)
         return;
-    const bool closingPicker = !selectionTarget.isEmpty();
+    const bool closingPicker = catalogOpen();
     if (closingPicker)
         leaveCatalogPicker();
     if (closingPicker && panels->currentIndex() == index)
@@ -1199,7 +1147,8 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
     {
         setup->setText(tr("Сверление  ·  %1").arg(front));
         setup->setToolTip(calc.drillDepth > 0 ? tr("Ø%1 × %2 мм\nДо вершины %3 мм")
-            .arg(localized(calc.boreEntryDiameter), localized(calc.cutLength), localized(calc.drillDepth)) : QString{});
+            .arg(localized(calc.boreEntryDiameter), localized(profile.blind ? profile.boreDepth(true) : calc.cutLength),
+                 localized(calc.drillDepth)) : QString{});
     }
     else if (c)
     {
@@ -1221,7 +1170,8 @@ void ProfileView::refreshCutFields(const Calculations& calc, const QHash<QString
             return double(step->*member) != value;
         });
         const double sentinel = minimum > 0 ? 0. : -1.;
-        box->setMinimum(different ? sentinel : minimum);
+        // Preserve a saved zero when re-enabling a field that needs correction.
+        box->setMinimum(different ? sentinel : std::min(minimum, value));
         box->setSpecialValueText(different ? tr("Разные") : box == fixedRpm ? tr("Авто") : QString{});
         box->setValue(different ? sentinel : value);
     };
@@ -1424,7 +1374,6 @@ void ProfileView::chooseFromCatalog(const QString& surface, bool finishing)
         return;
     selectionTarget = surface;
     selectingFinish = finishing;
-    toolPages->layout()->removeWidget(toolCatalog);
     selectionStack->addWidget(toolCatalog);
     selectionStack->setCurrentWidget(toolCatalog);
     auto target = surface == "drill" ? tr("Осевое сверление") : profile.label(surface);
@@ -1438,15 +1387,19 @@ void ProfileView::chooseFromCatalog(const QString& surface, bool finishing)
     refresh();
 }
 
+bool ProfileView::catalogOpen() const
+{
+    return selectionStack && selectionStack->currentWidget() == toolCatalog;
+}
+
 void ProfileView::leaveCatalogPicker()
 {
-    if (selectionTarget.isEmpty())
+    if (!catalogOpen())
         return;
     selectionTarget.clear();
     selectionStack->setCurrentWidget(panels);
     selectionStack->removeWidget(toolCatalog);
     const QSignalBlocker guard(toolCatalog);
-    toolPages->restoreCatalog(toolCatalog);
     toolCatalog->endSelection();
 }
 
@@ -1459,8 +1412,7 @@ void ProfileView::insertTool(ProfileTool source, bool assign)
         return;
     }
     const auto& tool = *copy;
-    if (assign)
-        leaveCatalogPicker();
+    leaveCatalogPicker();
     if (tool.drill)
     {
         if (assign && profile.needsDrilling(params))
@@ -1479,8 +1431,6 @@ void ProfileView::insertTool(ProfileTool source, bool assign)
     selectedTool = tool.id;
     selectedUses = assign ? QStringList{tool.drill ? QStringLiteral("drill") : selectedCut} : QStringList{};
     clearToolFilter();
-    if (!assign)
-        toolPages->showEditor();
     if (existing && !assign)
         refresh();
     else
@@ -1518,8 +1468,10 @@ QWidget* ProfileView::toolsPanel()
     addMenu->setObjectName("addProjectToolMenu");
     addMenu->addAction(tr("Выбрать из каталога…"), this, [this]
     {
-        toolPages->showCatalog();
-        toolCatalog->browse(toolFilter->currentIndex());
+        selectionStack->addWidget(toolCatalog);
+        selectionStack->setCurrentWidget(toolCatalog);
+        toolCatalog->browse(0);
+        refresh();
     })->setObjectName("addFromCatalog");
     addMenu->addAction(tr("Создать в проекте…"), this, [this]
     {
@@ -1585,6 +1537,16 @@ QWidget* ProfileView::toolsPanel()
         });
         edit->setShortcut(Qt::Key_F2);
         edit->setEnabled(library->selectionModel()->selectedRows().size() == 1);
+        auto* save = menu->addAction(tr("Сохранить в каталог…"), this, [this, id]
+        {
+            if (const auto* current = profile.tool(id); current && id == selectedTool)
+                toolCatalog->saveFromProject(*current);
+        });
+        save->setObjectName("saveToolTemplate");
+        const bool duplicate = toolCatalog->contains(*tool);
+        save->setEnabled(edit->isEnabled() && !duplicate);
+        save->setToolTip(duplicate ? tr("Такой образец уже есть в каталоге.")
+                                   : tr("Сохранить название и геометрию без T, D и назначений."));
         menu->addSeparator();
         auto* remove = menu->addAction(tr("Удалить из проекта…"), this, [this, id]
         {
@@ -1595,7 +1557,7 @@ QWidget* ProfileView::toolsPanel()
         remove->setShortcut(Qt::Key_Delete);
         remove->setEnabled(removeTool->isEnabled());
         remove->setToolTip(removeTool->toolTip());
-        menu->setToolTipsVisible(!remove->isEnabled());
+        menu->setToolTipsVisible(true);
         menu->popup(library->viewport()->mapToGlobal(pos));
     });
     auto* removeKey = new QShortcut(QKeySequence::Delete, library);
@@ -1763,11 +1725,10 @@ QWidget* ProfileView::toolsPanel()
     geometry->addWidget(widthCheck, 1, 2, Qt::AlignRight);
     geometry->addWidget(depthCheck, 2, 2, Qt::AlignRight);
     minBore = property(1, tr("Мин. Ø отверстия, мм"), "profileMinBore");
-    minBore->setToolTip(tr("Минимальный диаметр отверстия для оправки (DMIN), мм"));
-    minBore->setToolTip(tr("Минимальный диаметр отверстия по паспорту оправки. Для входа нужен также запас на отвод."));
+    minBore->setToolTip(tr("Минимальный диаметр отверстия по паспорту оправки (DMIN). Для входа нужен также запас на отвод."));
     toolLabels[minBore]->setToolTip(minBore->toolTip());
     pointAngle = property(1, tr("Угол при вершине, °"), "profileDrillAngle", 2, .01, 179.99);
-    grooveWidth = property(1, tr("Ширина резца, мм"), "profileGrooveWidth", 3, .01, 100);
+    grooveWidth = property(1, tr("Ширина кромки, мм"), "profileGrooveWidth", 3, .01, 100);
     grooveWidth->setSingleStep(.1);
     grooveWidth->setToolTip(tr("Ширина режущей кромки по паспорту пластины. Сравнивается с самой узкой назначенной канавкой."));
     toolLabels[grooveWidth]->setToolTip(grooveWidth->toolTip());
@@ -1951,7 +1912,7 @@ void ProfileView::updateFixture()
     model->setSetupFlipped(side == 1);
     QStringList surfaces;
     const bool picking = !selectionTarget.isEmpty();
-    const bool browsing = panels->currentIndex() == 1 && toolPages->browsing() && !picking;
+    const bool browsing = catalogOpen() && !picking;
     const bool projectTool = panels->currentIndex() == 1 && !browsing && !picking && !selectedTool.isEmpty();
     showCatalogPreview(browsing);
     // A missing bit or an invalid feed invalidates the path, not the part.
@@ -1989,7 +1950,7 @@ void ProfileView::updateFixture()
         }
         else
             selectedUses.clear();
-        surfaces.append(toolUses->additionalEdges(selected, surfaces));
+        surfaces = profileOutline(profile).withEdges(surfaces);
     }
     else if (panels->currentIndex() == 2 && !selectedCut.isEmpty())
         surfaces = editSurfaces();
@@ -2001,7 +1962,7 @@ void ProfileView::updateFixture()
         surfaces << "drill/tip";
     section->showFixture(params, drilling ? 0 : side, drilling ? QStringLiteral("drill") : activeStockField, previewStock);
     section->setSurfacePicking(selectionTarget.isEmpty() && !stockPage && !drilling);
-    model->setSurfacePicking(selectionTarget.isEmpty() && !drilling);
+    model->setSurfacePicking(selectionTarget.isEmpty() && !drilling, projectTool);
     toolbar->setDimensionOptions(hasVisibleDeviations(profile), !stockPage && !drilling);
     toolbar->revealInterior((projectTool || picking) && (drilling || std::any_of(profile.inner.cbegin(), profile.inner.cend(),
         [&](const Land& bore) { return surfaces.contains(bore.id); })));
@@ -2014,7 +1975,6 @@ void ProfileView::refresh()
     if (!technology)
     {
         dimensions->setProfile(profile);
-        chamferList->setProfile(profile);
         toolbar->setDimensionOptions(hasVisibleDeviations(profile));
     }
     else
@@ -2041,12 +2001,14 @@ void ProfileView::refresh()
                 it.value()->setText(params.s(it.key()));
         if (!profile.outer.isEmpty())
         {
-            const auto alternative = oppositeGrip(profile, params);
+            const auto alternative = profile.blind && !profile.firstEndLeft ? std::nullopt : oppositeGrip(profile, params);
             const auto option = [&](bool left)
             {
                 const bool current = profile.firstEndLeft == left;
                 const auto& end = current ? profile.outer.first() : profile.outer.last();
                 auto text = (left ? QString("Левый  Ø") : QString("Правый  Ø")) + localized(end.diameter.nominal);
+                if (left && profile.blind)
+                    return text + tr("\nГлухое отверстие открыто с правого торца");
                 const Calculations* grip = current ? &calc : (alternative ? &*alternative : nullptr);
                 if (!grip)
                     return text + "\nПояс не рассчитан";
@@ -2076,7 +2038,8 @@ void ProfileView::refresh()
                 const auto hint = grip && grip->availableSecondGrip < ProfileGripLength
                     ? QString("Для зажима в " + backNumber + " не хватает %1 мм").arg(localized(ProfileGripLength - grip->availableSecondGrip))
                     : tr("Выбрать готовый торец для Z0 операции %1").arg(frontNumber);
-                button->setToolTip((faceLeft ? left : right) + "\n" + hint);
+                button->setEnabled(!faceLeft || !profile.blind);
+                button->setToolTip(button->isEnabled() ? (faceLeft ? left : right) + "\n" + hint : left);
                 button->setAccessibleName(button->text());
                 button->setAccessibleDescription(button->toolTip().simplified());
             }
@@ -2100,6 +2063,8 @@ void ProfileView::refresh()
         auto* stockForm = static_cast<QFormLayout*>(stockType->parentWidget()->layout());
         stockForm->setRowVisible(stockType, !profile.inner.isEmpty());
         stockType->setCurrentIndex(drilling ? 1 : 0);
+        stockType->setEnabled(!profile.blind || !drilling);
+        stockType->setToolTip(profile.blind ? tr("Для глухого отверстия нужна сплошная заготовка") : QString{});
         stockForm->setRowVisible(stockBoreRow, !drilling && (!profile.inner.isEmpty() || params.n("stockBore") > 0));
         showStockCalculation(calc);
         stockForm->setRowVisible(stockFlags["simulationBlank"], params.s("controller") == "sinumerik840dsl");

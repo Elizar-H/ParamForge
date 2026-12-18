@@ -9,14 +9,19 @@
 class QPainter;
 class QPainterPath;
 class QFontMetrics;
+class QWheelEvent;
 
 namespace pf::ui
 {
+enum class WheelZoom { WithCtrl, Direct };
+double wheelZoomSteps(const QWheelEvent&, WheelZoom = WheelZoom::WithCtrl);
+
 // Screen drawing at Qt's reference 96 logical pixels per inch (10 mm and 7 mm on paper).
 inline constexpr double DimensionContourGap = 38;
 inline constexpr double DimensionRowGap = 27;
 inline constexpr double WorkOriginArm = 13;
 inline constexpr double DimensionTextGap = 6;
+enum class DimensionMode { Automatic, Always, Hidden };
 enum class DeviationLayout { Stacked, Range, Drawing };
 QString toleranceText(double lower, double upper, DeviationLayout layout = DeviationLayout::Stacked);
 void drawWorkOrigin(QPainter&, QPointF);

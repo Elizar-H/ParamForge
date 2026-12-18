@@ -101,6 +101,8 @@ ProfileBorePassEnd ProfilePlanModel::borePassEnd(std::string_view surface, bool 
                                                 double trimAllowance) const
 {
     const auto& inner = geometry.inner;
+    if (geometry.blind && !inner.empty() && surface == (geometry.firstEndLeft ? inner.front() : inner.back()).id)
+        return {boreDepth(geometry, true), 0., 0.};
     const auto pass = detail::borePassEndAt(inner.size(), flipped, noseRadius, trimAllowance,
         [&](std::size_t i) { return inner[i].id == surface; },
         [&] { return span(surface); }, [&] { return total(true); },

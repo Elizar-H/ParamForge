@@ -161,8 +161,7 @@ class Window final : public QMainWindow
     void showSection();
     ProfileView *profilePart = nullptr, *profileProcess = nullptr;
     void createProfileViews();
-    void selectPartSection(bool chamfers);
-    bool chamferSection = false;
+    void selectPartSection();
     QString rejectedStep;
     QWidget* rejectedPage = nullptr;
     QLabel* rejectedMessage = nullptr;

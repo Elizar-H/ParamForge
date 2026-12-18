@@ -11,6 +11,7 @@
 #include <QMouseEvent>
 #include <QPainter>
 #include <QToolTip>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 
@@ -40,8 +41,6 @@ void ProfileSection::showProfile(const TurningProfile& p)
         cancelDrag();
     if (p.firstEndLeft != profile.firstEndLeft)
         resetFit();
-    if (!p.land(inspectedLand))
-        inspectedLand.clear();
     profile = p;
     fitDirty = true;
     if (!profile.land(hoveredSize.section('/', 0, 0)) && hoveredSize != "total")
@@ -50,12 +49,22 @@ void ProfileSection::showProfile(const TurningProfile& p)
 }
 void ProfileSection::resetFit()
 {
-    pan.fitAll = false;
+    pan.reset();
     fitDirty = true;
     retainView = false;
     fittedOutline.clear();
-    pan.offset = {};
     zoomLimit = std::numeric_limits<double>::infinity();
+    update();
+}
+void ProfileSection::setDimensionMode(DimensionMode mode)
+{
+    if (!pan.setDimensionMode(mode))
+        return;
+    hoveredSize.clear();
+    revealSelection = false;
+    if (!pan.manual() && (mode != DimensionMode::Hidden || pan.factor != 1.))
+        fittedOutline.clear();
+    fitDirty = true;
     update();
 }
 void ProfileSection::setSurfacePicking(bool enabled)
@@ -80,30 +89,60 @@ void ProfileSection::layoutDimensions(const QFontMetrics& fm, const QVector<QPoi
     {
         if (!fittedViewport.isEmpty())
             pan.fitAll = false;
+        if (pan.manual())
+            pan.recenter(fittedViewport, size());
+        else
+        {
+            pan.offset = {};
+            revealSelection = true;
+        }
         fittedViewport = size();
         zoomLimit = std::numeric_limits<double>::infinity();
         retainView = false;
-        pan.offset = {};
-        revealSelection = true;
     }
+    const double readableSpan = SectionPan::readableSpan(fm.height());
+    pan.prepareZoom(origin, scale, readableSpan / span);
+    const bool hidden = pan.dimensions == DimensionMode::Hidden;
+    const bool wasSelected = !hidden && selectionOnly();
+    // Compact auto-fit enlarged the contour using the space freed by the labels.
+    // Keep that layout while navigating the same pane. A zoom-only reduction
+    // must instead be reversible as soon as the contour is large enough.
+    const bool keepCompact = detail == Detail::Compact && pan.manual() && !resized;
     detail = Detail::All;
     // The tools panel already provides Ø and L next to the selected surface.
     // On small panes use the space for picking edges, until an explicit fit.
-    const bool omitForTable = surfaceTable && !pan.fitAll && (height() < 24 * fm.height() || width() < 30 * fm.height());
-    if (omitForTable)
+    const bool omitForTable = surfaceTable && !hidden && !pan.showAllDimensions() &&
+                              (height() < 24 * fm.height() || width() < 30 * fm.height());
+    if (hidden || omitForTable)
     {
         // Keep the witness points for SectionDimensions::fit.
         for (auto& m : measures)
             m.visible = false;
         shared = {};
     }
+    // Labels keep their screen size as the contour shrinks. Recheck density
+    // on zoom-out, but let the user zoom into an explicit overview intact.
+    const bool automatic = !hidden && !pan.showAllDimensions() && !omitForTable;
+    const bool mayCollapse = automatic && !pan.controls.isEmpty() &&
+                             (!pan.manual() || resized || wasSelected || pan.zoomedOut(scale));
+    if (mayCollapse && (keepCompact || width() < 32 * fm.height() || height() < 22 * fm.height()) &&
+        std::count_if(measures.cbegin(), measures.cend(), [](const auto& m) { return m.visible; }) >= 8)
+    {
+        detail = Detail::Compact;
+        commonLimits.clear();
+        shared = {};
+        layoutSelected(fm, points, wasSelected && retainView && fittedOutline == points);
+        fittedOutline = points;
+        Q_EMIT fitAvailabilityChanged(true);
+        return;
+    }
     const auto arrange = [&](QRectF header = {}) {
         const SectionDimensions annotations(measures, fm, tolerances && detail != Detail::Nominals,
-                                            points, projections, detail == Detail::Land);
-        if ((resized || fittedOutline != points) &&
+                                            points, projections);
+        if (!pan.manual() && (resized || wasSelected || fittedOutline != points) &&
             (!retainView || !annotations.fits({1, scale, origin}, pan.page)))
         {
-            const auto full = standard.united(above);
+            const auto full = SectionPan::initialArea(standard.united(above));
             // Keep space for a second line of deviations and an extra length
             // row. Use this spare area before moving or shrinking the part.
             const double line = fm.size(0, QStringLiteral("0\n0")).height() - fm.height();
@@ -156,15 +195,32 @@ void ProfileSection::layoutDimensions(const QFontMetrics& fm, const QVector<QPoi
             }
             scale = frame.scale;
             origin = frame.origin;
+            if (pan.dimensions == DimensionMode::Always && span * scale < readableSpan)
+            {
+                const auto minimum = readableSpan / span;
+                origin.rx() += profile.total() * (minimum - scale) / 2.;
+                scale = minimum;
+            }
+            if (pan.showAllDimensions())
+            {
+                // In overview, leave a reserve for an added deviation on
+                // either side before giving the wider margin to the part.
+                QRectF bounds;
+                annotations.place(frame, &bounds, size());
+                const double room = std::min(side, (full.width() - bounds.width()) / 2.);
+                if (room > 0.)
+                    origin.rx() += std::max(full.left() + room - bounds.left(), 0.)
+                                 - std::max(bounds.right() + room - full.right(), 0.);
+            }
         }
         layoutMarks = annotations.place({1, scale, origin}, &pan.extent, size());
-        sheetScale = pan.arrange(standard, above, layoutMarks, size(), header);
+        pan.arrange(standard, above, layoutMarks, size(), header);
     };
     commonLimits.clear();
     arrange();
     hintArea = QRectF(8, 2, width() - pan.controls.width() - 2 * DimensionTextGap - 8,
                       standard.top() - DimensionTextGap - 4);
-    if (tolerances && pan.available())
+    if (automatic && tolerances && pan.available() && !pan.manual())
     {
         commonLimits = collectCommonLimits(measures, fm, hintArea);
         if (!commonLimits.isEmpty())
@@ -173,9 +229,10 @@ void ProfileSection::layoutDimensions(const QFontMetrics& fm, const QVector<QPoi
     // Keep an editable, full-size view when even the spare margins are
     // exhausted. An explicit "fit all" always keeps the complete sheet.
     const auto crowded = [&] {
-        return pan.available() || span * scale < std::min(width() * .22, fm.height() * 6.);
+        return !pan.manual() && (pan.available() || span * scale < std::min(width() * .22, fm.height() * 6.));
     };
-    if (!measures.isEmpty() && !pan.fitAll && !pan.controls.isEmpty() && crowded() && hintArea.width() >= fm.horizontalAdvance(tr("Допуски по наведению")))
+    if (!measures.isEmpty() && automatic && !pan.controls.isEmpty() && crowded() &&
+        hintArea.width() >= fm.horizontalAdvance(tr("Допуски по наведению")))
     {
         if (!commonLimits.isEmpty())
         {
@@ -187,56 +244,85 @@ void ProfileSection::layoutDimensions(const QFontMetrics& fm, const QVector<QPoi
             detail = Detail::Nominals;
             arrange(hintArea);
         }
-        if (crowded())
-        {
-            detail = Detail::Land;
-            measures = profileMeasures(profile, shared, currentLand());
-            arrange(hintArea);
-        }
+    }
+    const bool tooSmall = layoutMarks.size() >= 8 && span * scale < std::min(width() * .46, readableSpan);
+    if (mayCollapse && (tooSmall || crowded()))
+    {
+        detail = pan.manual() ? Detail::ZoomedOut : Detail::Compact;
+        commonLimits.clear();
+        shared = {};
+        layoutSelected(fm, points);
     }
     fittedOutline = points;
     Q_EMIT fitAvailabilityChanged(!pan.fitAll &&
                                   (omitForTable || detail != Detail::All || pan.available() || !commonLimits.isEmpty()));
 }
-QString ProfileSection::currentLand() const
+QVector<SectionDimension> ProfileSection::selectedMeasures(const QString& id, bool diameter) const
 {
-    return profile.land(inspectedLand) ? inspectedLand : profile.outer.first().id;
+    // Do not merge identical grooves. A row belongs to one physical edge.
+    MeasureGroups unused;
+    auto measures = profileMeasures(profile, unused, true);
+    for (auto& m : measures)
+    {
+        const bool dia = m.kind == SectionMeasure::OuterDiameter || m.kind == SectionMeasure::BoreDiameter;
+        m.visible = !id.isEmpty() && m.id == id && dia == diameter;
+    }
+    return measures;
+}
+
+void ProfileSection::layoutSelected(const QFontMetrics& fm, const QVector<QPointF>& points, bool keepFrame)
+{
+    selectionDirty = false;
+    const auto standard = dimensionSheetArea(size(), 1, fm, 1, contentsMargins().top());
+    const auto above = dimensionSheetArea(size(), 1, fm, 1, contentsMargins().top(), true);
+    const auto full = standard.united(above);
+    if (!keepFrame && !pan.manual())
+    {
+        // Reserve room once for any single label. Changing rows must not move
+        // the datum, even when switching from a length to an outside diameter.
+        const double x = std::min(4.5 * fm.height(), full.width() * .21);
+        const double y = std::min(3.75 * fm.height(), full.height() * .22);
+        const auto box = full.adjusted(x, y, -x, -y);
+        const auto bounds = QPolygonF(points).boundingRect();
+        const double length = profile.total();
+        scale = std::min({zoomLimit, std::max(1., box.width()) / length,
+                          std::max(1., box.height()) / (2 * bounds.bottom())});
+        origin = box.center() + QPointF(length * scale / 2, 0);
+    }
+    const SectionDimensions selected(selectedMeasures(selectedSize, selectedDiameter), fm, tolerances,
+                                     points, sectionProjectionEdges(profile), true);
+    layoutMarks = selected.place({1, scale, origin}, &pan.extent, size());
+    if (!pan.manual())
+        pan.offset = {};
+    pan.arrange(standard, above, layoutMarks, size());
 }
 void ProfileSection::drawDetailHint(QPainter& p) const
 {
-    if (detail == Detail::All)
+    if (detail != Detail::Nominals)
         return;
     const auto fm = p.fontMetrics();
     p.setPen(muted());
-    if (detail == Detail::Nominals)
+    const bool hover = !hoveredSize.isEmpty();
+    const auto* land = profile.land(hover ? hoveredSize : selectedSize);
+    if (land)
     {
-        const bool hover = !hoveredSize.isEmpty();
-        const auto* land = profile.land(hover ? hoveredSize : selectedSize);
-        if (land)
+        const bool diameter = hover ? hoveredDiameter : selectedDiameter;
+        const auto& value = diameter ? land->diameter : land->length;
+        auto label = measureDimensionLabel(fm, value.nominal, value.lower, value.upper, diameter, true);
+        if (diameter)
         {
-            const bool diameter = hover ? hoveredDiameter : selectedDiameter;
-            const auto& value = diameter ? land->diameter : land->length;
-            auto label = measureDimensionLabel(fm, value.nominal, value.lower, value.upper, diameter, true);
-            if (diameter)
-            {
-                label.diameter = false;
-                label.bounds.setSize(label.bounds.size().transposed());
-            }
-            if (label.bounds.width() <= hintArea.width() && label.bounds.height() <= hintArea.height())
-            {
-                label.bounds.moveLeft(hintArea.left());
-                label.bounds.moveCenter({label.bounds.center().x(), hintArea.center().y()});
-                drawDimensionLabel(p, label);
-                return;
-            }
+            label.diameter = false;
+            label.bounds.setSize(label.bounds.size().transposed());
         }
-        p.drawText(hintArea, Qt::AlignVCenter | Qt::AlignLeft, tr("Допуски по наведению"));
+        if (label.bounds.width() <= hintArea.width() && label.bounds.height() <= hintArea.height())
+        {
+            label.bounds.moveLeft(hintArea.left());
+            label.bounds.moveCenter({label.bounds.center().x(), hintArea.center().y()});
+            drawDimensionLabel(p, label);
+            return;
+        }
     }
-    else
-    {
-        const auto text = inspectedLand.isEmpty() ? tr("Выберите участок") : profile.label(currentLand());
-        p.drawText(hintArea, Qt::AlignVCenter | Qt::AlignLeft, fm.elidedText(text, Qt::ElideRight, int(hintArea.width())));
-    }
+    p.drawText(hintArea, Qt::AlignVCenter | Qt::AlignLeft, tr("Допуски по наведению"));
 }
 void ProfileSection::paintEvent(QPaintEvent*)
 {
@@ -278,7 +364,7 @@ void ProfileSection::paintEvent(QPaintEvent*)
                        (back ? end.backChamfer : end.frontChamfer).radial;
             };
             const double outer = faceRadius(shape.outer, false);
-            const double inner = faceRadius(shape.inner, true);
+            const double inner = shape.blind && back != shape.firstEndLeft ? 0. : faceRadius(shape.inner, true);
             for (const int sign : {-1, 1})
             {
                 const QLineF face(viewport.map(z, sign * inner), viewport.map(z, sign * outer));
@@ -314,24 +400,49 @@ void ProfileSection::paintEvent(QPaintEvent*)
     if (total <= 0 || maxR <= 0)
         return;
     constexpr int direction = 1;
-    drawCoordinateAxes(p, size(), direction);
     if (!dragging && (fitDirty || fittedViewport != size()))
         layoutDimensions(p.fontMetrics(), outline.points, std::max(total, maxR * 2));
+    else if (!dragging && selectionOnly() && selectionDirty)
+        layoutSelected(p.fontMetrics(), outline.points, true);
     for (const auto& note : commonLimits)
         drawDimensionLabel(p, note);
     drawDetailHint(p);
+    auto marks = layoutMarks;
+    MeasureGroups preview;
+    const bool showDimensions = pan.dimensions != DimensionMode::Hidden;
+    const bool liveDrag = showDimensions && dragging && edge && (!selectionOnly() || outline.points != fittedOutline);
+    if (liveDrag)
+    {
+        auto measures = selectionOnly() ? selectedMeasures(edge->id, edge->diameter) : profileMeasures(profile, preview);
+        if (!commonLimits.isEmpty())
+            collectCommonLimits(measures, p.fontMetrics(), hintArea);
+        const bool limits = tolerances && detail != Detail::Nominals;
+        // Keep the datum and scale, but project every witness from the live outline.
+        const SectionDimensions annotations(measures, p.fontMetrics(), limits, outline.points,
+                                            sectionProjectionEdges(profile), selectionOnly());
+        marks = annotations.place({1, scale, origin}, nullptr, size(), baseline.total());
+    }
+    // Locate radius leaders before translating the sheet, just as for linear dimensions.
+    QVector<RadiusCallout> radii;
+    if (showDimensions && (!surfaceTable || !marks.isEmpty()) && (!selectionOnly() || !liveDrag))
+    {
+        if (profile.hasBoreArc())
+            layoutBoreRadius(radii, p.fontMetrics(), marks);
+        layoutFillet(radii, p.fontMetrics(), marks);
+    }
     if (revealSelection && !dragging)
     {
         for (const auto& mark : layoutMarks)
             if (!selectedSize.isEmpty() && mark.id == shared.displayed(selectedSize, selectedDiameter) &&
                 (mark.text.diameter && !mark.radialLength) == selectedDiameter)
                 pan.reveal(mark.caption);
+        for (const auto& radius : radii)
+            if (radius.id == selectedSize)
+                pan.reveal(radius.box.united(QRectF(radius.tip, radius.elbow).normalized()));
         revealSelection = false;
     }
-    if (pan.available())
-        p.setClipRect(pan.page);
-    p.translate(pan.offset);
-    p.scale(sheetScale, sheetScale);
+    p.save();
+    pan.apply(p);
     QPainterPath material;
     for (int side : {-1, 1})
     {
@@ -345,32 +456,39 @@ void ProfileSection::paintEvent(QPaintEvent*)
     }
     for (const auto* chain : {&profile.outer, &profile.inner})
     {
-        double start = 0;
+        double start = chain == &profile.inner && profile.blind && profile.firstEndLeft
+                         ? profile.total() - profile.boreDepth() : 0.;
         for (const auto& land : *chain)
         {
             const double end = start + land.length.nominal, radius = land.diameter.nominal / 2;
+            const double frontR = &land == &chain->last() ? land.shoulderRadius : 0.;
+            const double backR = &land == &chain->first() ? land.shoulderRadius : 0.;
             for (int side : {-1, 1})
             {
                 edges.append({land.id,
                               true,
-                              {sheetPoint(-start - land.frontChamfer.axial, side * radius),
-                               sheetPoint(-end + land.backChamfer.axial, side * radius)},
+                              {sheetPoint(-start - land.frontChamfer.axial - frontR -
+                                          (&land == &chain->last() ? land.boreArc.axial : 0.), side * radius),
+                               sheetPoint(-end + land.backChamfer.axial + backR +
+                                          (&land == &chain->first() ? land.boreArc.axial : 0.), side * radius)},
                               {},
                               side});
                 const auto index = &land - chain->constData();
-                if (profile.derivedBoreLength(land.id))
+                if (profile.derivedBoreLength(land.id) || land.boreArc.present())
                     continue;
-                const bool startEdge = chain == &profile.inner && index > profile.derivedBoreIndex();
+                const bool startEdge = chain == &profile.inner && (profile.blind ? profile.firstEndLeft : index > profile.derivedBoreIndex());
                 const auto neighbor = startEdge ? index - 1 : index + 1;
                 const double boundary = startEdge ? start : end;
                 double nextRadius = 0;
                 if (neighbor >= 0 && neighbor < chain->size())
-                    nextRadius = chain->at(neighbor).diameter.nominal / 2;
-                else if (!profile.inner.isEmpty())
+                    nextRadius = chain->at(neighbor).diameter.nominal / 2 + chain->at(neighbor).shoulderRadius;
+                else if (chain == &profile.inner && profile.blind)
+                    nextRadius = profile.blind->diameter / 2;
+                else if (!profile.inner.isEmpty() && (!profile.blind || profile.firstEndLeft))
                     nextRadius = profile.inner.last().diameter.nominal / 2;
                 edges.append({land.id,
                               false,
-                              {sheetPoint(-boundary, side * radius), sheetPoint(-boundary, side * nextRadius)},
+                              {sheetPoint(-boundary, side * (radius + backR)), sheetPoint(-boundary, side * nextRadius)},
                               {},
                               startEdge ? -1 : 1});
             }
@@ -378,20 +496,7 @@ void ProfileSection::paintEvent(QPaintEvent*)
         }
     }
     drawHatching(p, material, origin, sectionHatchPitch(material.boundingRect().size()));
-    auto marks = layoutMarks;
-    MeasureGroups preview;
-    if (dragging && edge)
-    {
-        auto measures = profileMeasures(profile, preview, detail == Detail::Land ? edge->id : QString{});
-        if (!commonLimits.isEmpty())
-            collectCommonLimits(measures, p.fontMetrics(), hintArea);
-        const bool limits = tolerances && detail != Detail::Nominals;
-        // Keep the datum and scale, but project every witness from the live outline.
-        const SectionDimensions annotations(measures, p.fontMetrics(), limits, outline.points,
-                                            sectionProjectionEdges(profile), detail == Detail::Land);
-        marks = annotations.place({1, scale, origin}, nullptr, size(), baseline.total());
-    }
-    const auto& groups = dragging ? preview : shared;
+    const auto& groups = liveDrag ? preview : shared;
     const auto active = groups.displayed(selectedSize, selectedDiameter);
     for (auto& mark : marks)
     {
@@ -424,20 +529,31 @@ void ProfileSection::paintEvent(QPaintEvent*)
             if (outline.surfaces[i].isEmpty())
                 continue;
             const auto a = outline.points[i], b = outline.points[(i + 1) % outline.points.size()];
-            const auto surface = outline.selectableSurface(i);
+            const auto surface = surfaceTable ? ProfileOutline::owner(outline.surfaces[i]) : outline.selectableSurface(i);
             if (a.x() != b.x() && a.y() != b.y())
-                bevelEdges.append({surface, false, {sheetPoint(a.x(), side * a.y()), sheetPoint(b.x(), side * b.y())}, {}});
+                bevelEdges.append({outline.surfaces[i], false, {sheetPoint(a.x(), side * a.y()), sheetPoint(b.x(), side * b.y())}, {}});
             if (pickingSurface && !surface.isEmpty())
                 selectableEdges.append({surface, {projectPoint(a.x(), side * a.y()), projectPoint(b.x(), side * b.y())}});
             const bool hoverFaces = hoveredSize == "total" ||
                 (!hoveredDiameter && profile.outer.size() == 1 && profile.outer.first().id == hoveredSize);
             const bool hovered = !hoveredSize.isEmpty() &&
                 (hoverFaces ? (surface == "front" || surface == "back") : groups.displayed(surface, hoveredDiameter) == hoveredSize);
-            const bool local = detail == Detail::Land && !inspectedLand.isEmpty() && surface == inspectedLand;
-            auto& path = local || highlightedSurfaces.contains(outline.surfaces[i]) ? linework.selected
+            const bool fillet = outline.surfaces[i].endsWith("/shoulderRadius") || outline.surfaces[i].endsWith("/boreArc");
+            auto& path = highlightedSurfaces.contains(outline.surfaces[i]) ||
+                         (fillet && highlightedSurfaces.contains(surface)) ? linework.selected
                          : hovered ? linework.hovered : linework.contour;
-            path.moveTo(outlinePoint(a.x(), side * a.y()));
-            path.lineTo(outlinePoint(b.x(), side * b.y()));
+            if (fillet)
+            {
+                const auto start = sheetPoint(a.x(), side * a.y());
+                if (path.currentPosition() != start)
+                    path.moveTo(start);
+                path.lineTo(sheetPoint(b.x(), side * b.y()));
+            }
+            else
+            {
+                path.moveTo(outlinePoint(a.x(), side * a.y()));
+                path.lineTo(outlinePoint(b.x(), side * b.y()));
+            }
         }
     for (const auto& face : sectionProjectionEdges(profile))
     {
@@ -451,11 +567,151 @@ void ProfileSection::paintEvent(QPaintEvent*)
     const auto back = sheetPoint(-total, 0);
     paintSectionDimensions(p, marks, material, linework, {std::min(origin.x(), back.x()) - 18, origin.y(),
                                       std::max(origin.x(), back.x()) + 18, origin.y()}, scale);
+    for (const auto& [id, label, tip, elbow, end, box] : radii)
+    {
+        p.save();
+        p.setPen(QPen(selectedSize == id || hoveredSize == id ? accentColor() : ink(), 1.));
+        drawDimensionArrow(p, elbow, tip, false, 8.);
+        p.drawLine(elbow, end);
+        p.drawText(box, Qt::AlignCenter, label);
+        p.restore();
+        dimensions.prepend({id, false, {elbow, tip}, box});
+        dimensions.append({id, false, {elbow, end}, {}});
+    }
     drawWorkOrigin(p, origin);
     p.setPen(ink());
     // Extension lines of small bores can pass through the datum lettering.
     p.fillRect(QRectF(p.fontMetrics().tightBoundingRect("Z0")).translated(zLabel).adjusted(-2, -2, 2, 2), paper());
     p.drawText(zLabel, "Z0");
+    p.restore();
+    drawCoordinateAxes(p, size(), direction);
+}
+
+bool ProfileSection::radiusFits(QRectF area) const
+{
+    // In a compact view the selected radius is the only dimension. It can
+    // extend beyond the contour and be brought into view on a zoomed sheet.
+    return selectionOnly() ? pan.manual() || pan.page.contains(area) : pan.extent.contains(area);
+}
+
+void ProfileSection::layoutFillet(QVector<RadiusCallout>& radii, const QFontMetrics& fm,
+                                  const QVector<PlacedDimension>& marks) const
+{
+    if (profile.outer.size() < 2)
+        return;
+    const bool right = profile.outer.first().shoulderRadius > 0;
+    const auto& small = right ? profile.outer.first() : profile.outer.last();
+    const double radius = small.shoulderRadius;
+    if (radius <= 0 || radius >= small.length.nominal ||
+        (selectionOnly() && selectedSize != small.id + "/shoulderRadius"))
+        return;
+
+    // Aim the leader through the centre of the quarter circle. Reserve the entire
+    // elbow and caption above the smaller land, away from the length dimensions.
+    const auto id = small.id + "/shoulderRadius";
+    const auto label = "R" + localized(radius);
+    const double side = right ? 1. : -1.;
+    const double inset = radius * (1. - std::sqrt(.5));
+    const double shoulder = right ? small.length.nominal : profile.total() - small.length.nominal;
+    const auto tip = sheetPoint(-shoulder + side * inset, small.diameter.nominal / 2 + inset);
+    const double height = fm.height();
+    const double width = fm.horizontalAdvance(label) + 6.;
+    // External diameter extensions can span the whole shoulder of a hollow
+    // shaft. Prefer a clear leader, then allow it to cross a thin extension
+    // while always keeping the arrow, dimension lines and text separate.
+    const auto candidate = [&](double lift, double run) {
+        const auto elbow = tip + QPointF(side * height * run, -height * lift);
+        const auto end = elbow + QPointF(side * width, 0);
+        const QRectF box(std::min(elbow.x(), end.x()), end.y() - height - 2., width, height);
+        const auto area = box.adjusted(-2, -2, 2, 4);
+        if (!radiusFits(area))
+            return false;
+        const QLineF leader(elbow, tip);
+        const auto overlaps = [&](const QLineF& line) {
+            return area.intersects(QRectF(line.p1(), line.p2()).normalized().adjusted(-1, -1, 1, 1));
+        };
+        const auto extension = [&](const QLineF& line) {
+            QPointF cross;
+            return overlaps(line) || (leader.intersects(line, &cross) == QLineF::BoundedIntersection &&
+                   (profile.inner.isEmpty() || QLineF(cross, tip).length() < 5.));
+        };
+        if (std::any_of(marks.cbegin(), marks.cend(), [&](const PlacedDimension& mark) {
+                return area.intersects(mark.caption) || overlaps(mark.stroke()) ||
+                       leader.intersects(mark.stroke()) == QLineF::BoundedIntersection ||
+                       std::any_of(mark.extensions.cbegin(), mark.extensions.cend(), extension);
+            }))
+            return false;
+        radii.append({id, label, tip, elbow, end, box});
+        return true;
+    };
+    for (const double lift : {1.5, 1., 2., .75, 2.5, 3.})
+        if (width + height * lift + 5. <= (small.length.nominal - inset) * scale && candidate(lift, lift))
+            return;
+    // On compact sheets use the free strip between the bevel and the
+    // external diameter extensions. Keep the arrow in the fillet.
+    if (!profile.inner.isEmpty())
+        for (const double lift : {.8, .65, 1., 1.25, 1.5})
+            for (double run = 1.; run <= 10.; run += .5)
+                if (candidate(lift, run))
+                    return;
+}
+
+void ProfileSection::layoutBoreRadius(QVector<RadiusCallout>& radii, const QFontMetrics& fm,
+                                      const QVector<PlacedDimension>& marks) const
+{
+    const auto arc = compute::boreArcGeometry(geometry_detail::axialProfile(profile), false);
+    if (!arc)
+        return;
+    const bool rear = profile.inner.last().boreArc.present();
+    const auto& mouth = rear ? profile.inner.last() : profile.inner.first();
+    if (selectionOnly() && selectedSize != mouth.id + "/boreArc")
+        return;
+    const auto id = mouth.id + "/boreArc";
+    const auto label = "R" + localized(arc->radius);
+    const double height = fm.height();
+    const double width = fm.horizontalAdvance(label) + 6.;
+    const auto z = [&](double depth) { return rear ? depth - profile.total() : -depth; };
+    const auto center = sheetPoint(z(arc->centerDepth), arc->centerR);
+    const auto axis = sheetPoint(0., 0.).y();
+    // Prefer a radial leader inside the opening. When the caption is
+    // wider than the recess, point at the lower arc from below the part.
+    for (bool outside : {false, true})
+        for (double fraction : {.72, .55, .82, .96, .35})
+            for (double lift : {2., 2.75, 1.5, 3.5, 4.5, 5., 6., 7., 8.})
+            {
+                const double depth = std::lerp(arc->start, arc->end, fraction);
+                const double r = arc->radiusAt(depth);
+                const auto tip = sheetPoint(z(depth), outside ? -r : r);
+                const auto lower = sheetPoint(z(arc->centerDepth), -arc->centerR);
+                QLineF leader(tip, outside ? tip + (tip - lower) : center);
+                const double side = outside == rear ? 1. : -1.;
+                leader.setLength(height * lift);
+                const auto elbow = leader.p2();
+                const auto end = elbow + QPointF(width * side, 0.);
+                const QRectF box(std::min(elbow.x(), end.x()), end.y() - height - 2., width, height);
+                const auto area = box.adjusted(-2., -2., 2., 4.);
+                const double left = sheetPoint(z(rear ? arc->start : arc->end), 0).x();
+                if (outside)
+                {
+                    if (!radiusFits(area) || area.top() <= axis + profile.largestOuterLimit() * scale / 2. + 2.)
+                        continue;
+                }
+                else if (area.left() <= left || area.right() >= left + mouth.boreArc.axial * scale ||
+                         area.bottom() >= axis - 3. || area.top() <= axis - arc->exitR * scale + 2.)
+                    continue;
+                const auto overlaps = [&](const QLineF& line) {
+                    return area.intersects(QRectF(line.p1(), line.p2()).normalized().adjusted(-1, -1, 1, 1)) ||
+                           (!outside && leader.intersects(line) == QLineF::BoundedIntersection);
+                };
+                if (std::any_of(marks.cbegin(), marks.cend(), [&](const PlacedDimension& mark) {
+                        return area.intersects(mark.caption) || overlaps(mark.stroke()) ||
+                               leader.intersects(mark.stroke()) == QLineF::BoundedIntersection ||
+                               std::any_of(mark.extensions.cbegin(), mark.extensions.cend(), overlaps);
+                    }))
+                    continue;
+                radii.append({id, label, tip, elbow, end, box});
+                return;
+            }
 }
 
 QLineF ProfileSection::dimensionLine(const QString& id, bool diameter) const
@@ -463,7 +719,7 @@ QLineF ProfileSection::dimensionLine(const QString& id, bool diameter) const
     const auto label = shared.displayed(id, diameter);
     for (const auto& d : dimensions)
         if (d.id == label && d.diameter == diameter)
-            return QLineF(d.line.p1() * sheetScale + pan.offset, d.line.p2() * sheetScale + pan.offset);
+            return QLineF(pan.toView(d.line.p1()), pan.toView(d.line.p2()));
     return {};
 }
 QRectF ProfileSection::dimensionBounds(const QString& id, bool diameter) const
@@ -471,14 +727,14 @@ QRectF ProfileSection::dimensionBounds(const QString& id, bool diameter) const
     const auto label = shared.displayed(id, diameter);
     for (const auto& d : dimensions)
         if (d.id == label && d.diameter == diameter)
-            return QRectF(d.label.topLeft() * sheetScale + pan.offset, d.label.size() * sheetScale);
+            return pan.toView(d.label);
     return {};
 }
 std::optional<ProfileSection::Target> ProfileSection::dimensionAt(QPointF p) const
 {
-    if (pan.available() && !pan.page.contains(p))
+    if (!pan.contains(p))
         return {};
-    p = (p - pan.offset) / sheetScale;
+    p = pan.toSheet(p);
     for (const auto& d : dimensions)
         if (d.label.contains(p))
             return d;
@@ -486,7 +742,7 @@ std::optional<ProfileSection::Target> ProfileSection::dimensionAt(QPointF p) con
     double best = 5;
     for (const auto& d : dimensions)
     {
-        const auto distance = distanceTo(d.stroke.isNull() ? d.line : d.stroke, p) * sheetScale;
+        const auto distance = distanceTo(d.stroke.isNull() ? d.line : d.stroke, p) * pan.factor;
         if (distance < best)
         {
             nearest = &d;
@@ -497,14 +753,14 @@ std::optional<ProfileSection::Target> ProfileSection::dimensionAt(QPointF p) con
 }
 std::optional<ProfileSection::Target> ProfileSection::edgeAt(QPointF p) const
 {
-    if (pan.available() && !pan.page.contains(p))
+    if (!pan.contains(p))
         return {};
-    p = (p - pan.offset) / sheetScale;
+    p = pan.toSheet(p);
     std::optional<Target> hit;
     double nearest = 8;
     for (const auto& e : edges)
     {
-        const double d = distanceTo(e.line, p) * sheetScale;
+        const double d = distanceTo(e.line, p) * pan.factor;
         if (e.line.length() > .2 && d < nearest)
         {
             hit = e;
@@ -515,11 +771,11 @@ std::optional<ProfileSection::Target> ProfileSection::edgeAt(QPointF p) const
 }
 QString ProfileSection::surfaceAt(QPointF point) const
 {
-    if (pan.available() && !pan.page.contains(point))
+    if (!pan.contains(point))
         return {};
     const auto dimension = dimensionAt(point);
     const auto surface = dimension ? dimension->id.section('/', 0, 0) : QString{};
-    if (dimension && dimension->label.contains((point - pan.offset) / sheetScale))
+    if (dimension && dimension->label.contains(pan.toSheet(point)))
         return profile.land(surface) ? surface : QString{};
     QString nearest;
     double distance = 5.;
@@ -538,11 +794,12 @@ QString ProfileSection::surfaceAt(QPointF point) const
 }
 QString ProfileSection::landAt(QPointF p, bool forLength) const
 {
-    if (pan.available() && !pan.page.contains(p))
+    if (!pan.contains(p))
         return {};
     const auto at = [&](const QVector<Land>& chain) -> const Land*
     {
-        double z = 0;
+        double z = &chain == &profile.inner && profile.blind && profile.firstEndLeft
+                    ? profile.boreDepth() - profile.total() : 0.;
         for (const auto& land : chain)
         {
             const auto end = z - land.length.nominal, r = land.diameter.nominal / 2;
@@ -562,10 +819,10 @@ QString ProfileSection::landAt(QPointF p, bool forLength) const
 }
 QString ProfileSection::detailAt(QPointF point, const std::optional<Target>& dimension) const
 {
-    if (detail != Detail::Land || choosingLengthLand)
+    if (!selectionOnly() || choosingLengthLand)
         return {};
-    const auto pos = (point - pan.offset) / sheetScale;
-    if (dimension && (dimension->label.contains(pos) || distanceTo(dimension->stroke, pos) * sheetScale <= 2))
+    const auto pos = pan.toSheet(point);
+    if (dimension && (dimension->label.contains(pos) || distanceTo(dimension->stroke, pos) * pan.factor <= 2))
         return {};
     return landAt(point);
 }
@@ -584,12 +841,35 @@ std::optional<bool> ProfileSection::fixtureFaceAt(QPointF point) const
     }
     return hit;
 }
+void ProfileSection::wheelEvent(QWheelEvent* e)
+{
+    if (fixture || profile.outer.isEmpty() || dragging || edge || pressedDimension || !pressedLand.isEmpty() ||
+        !pan.zoomAt(*e, origin, scale))
+    {
+        e->ignore();
+        return;
+    }
+    hoveredSize.clear();
+    revealSelection = false;
+    fitDirty = true;
+    update();
+    e->accept();
+}
+void ProfileSection::mouseDoubleClickEvent(QMouseEvent* e)
+{
+    if (e->button() == Qt::MiddleButton && !fixture && !dragging)
+    {
+        resetFit();
+        unsetCursor();
+        e->accept();
+        return;
+    }
+    QWidget::mouseDoubleClickEvent(e);
+}
 void ProfileSection::mousePressEvent(QMouseEvent* e)
 {
-    if (e->button() == Qt::MiddleButton && !fixture && pan.available() && !dragging)
+    if (e->button() == Qt::MiddleButton && !fixture && !dragging && pan.startPan(e->position()))
     {
-        pan.held = true;
-        pan.heldAt = e->position();
         setCursor(Qt::ClosedHandCursor);
         return;
     }
@@ -614,14 +894,14 @@ void ProfileSection::mousePressEvent(QMouseEvent* e)
     edge = choosingLengthLand || !dragAllowed ? std::nullopt : edgeAt(down);
     // The arrow tip and its physical edge can share a pixel. A click still opens
     // the dimension, while a drag starting on the actual contour edits that edge.
-    const auto sheetDown = (down - pan.offset) / sheetScale;
+    const auto sheetDown = pan.toSheet(down);
     if (edge && pressedDimension && (pressedDimension->id.contains('/') || pressedDimension->label.contains(sheetDown) ||
-        distanceTo(edge->line, sheetDown) * sheetScale > 2))
+        distanceTo(edge->line, sheetDown) * pan.factor > 2))
         edge.reset();
     if (edge)
     {
         baseline = profile;
-        dragPixelsPerMm = scale * sheetScale;
+        dragPixelsPerMm = scale * pan.factor;
     }
 }
 void ProfileSection::mouseMoveEvent(QMouseEvent* e)
@@ -629,9 +909,11 @@ void ProfileSection::mouseMoveEvent(QMouseEvent* e)
     const auto point = e->position();
     if (pan.held)
     {
-        pan.offset += point - pan.heldAt;
-        pan.heldAt = point;
-        pan.constrain();
+        if (pan.panTo(point, scale))
+        {
+            fitDirty = true;
+            revealSelection = false;
+        }
         update();
         return;
     }
@@ -669,9 +951,9 @@ void ProfileSection::mouseMoveEvent(QMouseEvent* e)
             return;
         }
         const auto hit = dragAllowed ? edgeAt(point) : std::nullopt;
-        const auto sheetPos = (point - pan.offset) / sheetScale;
+        const auto sheetPos = pan.toSheet(point);
         if (hit && ((!dimension && local.isEmpty()) || ((!dimension || !dimension->label.contains(sheetPos)) &&
-                                                         distanceTo(hit->line, sheetPos) * sheetScale <= 2)))
+                                                         distanceTo(hit->line, sheetPos) * pan.factor <= 2)))
             setCursor(hit->diameter ? Qt::SizeVerCursor : Qt::SizeHorCursor);
         else
             setCursor(!id.isEmpty() ? Qt::PointingHandCursor : pan.available() ? Qt::OpenHandCursor : Qt::ArrowCursor);
@@ -776,12 +1058,14 @@ void ProfileSection::mouseReleaseEvent(QMouseEvent* e)
         dragging = false;
         fitDirty = true;
         retainView = true;
-        zoomLimit = dragPixelsPerMm / sheetScale;
+        zoomLimit = dragPixelsPerMm / pan.factor;
         // A short drag stays anchored like a live numeric adjustment. If its
         // last pixel moves a label outside the page, panning keeps it reachable.
         if (QLineF(down, point).length() <= 8)
             fittedOutline = profileOutline(profile).points;
         const auto* l = profile.land(target->id);
+        if (l && selectionOnly() && profileOutline(profile).points != profileOutline(baseline).points)
+            setSelection({target->id}, target->id, target->diameter);
         if (l)
             Q_EMIT sizeCommitted(target->id, target->diameter,
                                  target->diameter ? l->diameter.nominal : l->length.nominal);
@@ -795,11 +1079,16 @@ void ProfileSection::mouseReleaseEvent(QMouseEvent* e)
             Q_EMIT lengthLandPicked(pressedLand);
         else if (!choosingLengthLand && !pressedLand.isEmpty() && pressedLand == landAt(point))
         {
-            inspectedLand = pressedLand;
-            fitDirty = true;
+            const bool diameter = !target || target->id != pressedLand || target->diameter;
+            setSelection({pressedLand}, pressedLand, diameter);
+            Q_EMIT dimensionRequested(pressedLand, diameter);
         }
         else if (!choosingLengthLand && !dimension && !up && !target && pressedLand.isEmpty())
+        {
+            if (selectionOnly())
+                setSelection({});
             Q_EMIT backgroundClicked();
+        }
     }
     pressedLand.clear();
     update();
@@ -823,7 +1112,7 @@ void ProfileSection::keyPressEvent(QKeyEvent* e)
 {
     if (e->key() == Qt::Key_Escape && (edge || pressedDimension || !pressedLand.isEmpty()))
         cancelDrag();
-    else if (e->key() == Qt::Key_Escape && pan.fitAll)
+    else if (e->key() == Qt::Key_Escape && (pan.fitAll || pan.manual()))
         resetFit();
     else
         QWidget::keyPressEvent(e);
@@ -834,8 +1123,18 @@ bool ProfileSection::event(QEvent* e)
     {
         const auto* help = static_cast<QHelpEvent*>(e);
         const auto target = dimensionAt(help->pos());
-        const auto point = (QPointF(help->pos()) - pan.offset) / sheetScale;
-        if (!target && (!pan.available() || pan.page.contains(help->pos())))
+        const auto point = pan.toSheet(QPointF(help->pos()));
+        if (target && target->id.endsWith("/boreArc"))
+        {
+            QToolTip::showText(help->globalPos(), tr("Радиус внутренней дуги, мм"), this);
+            return true;
+        }
+        if (target && target->id.endsWith("/shoulderRadius"))
+        {
+            QToolTip::showText(help->globalPos(), tr("Радиус галтели, мм"), this);
+            return true;
+        }
+        if (!target && pan.contains(help->pos()))
             for (const auto& mark : layoutMarks)
                 if (mark.id.isEmpty() && mark.caption.contains(point))
                 {
@@ -843,7 +1142,7 @@ bool ProfileSection::event(QEvent* e)
                                                              "Шаг = ширина канавки + ширина пояска."), this);
                     return true;
                 }
-        if (detail != Detail::All && hintArea.contains(help->pos()))
+        if (detail == Detail::Nominals && hintArea.contains(help->pos()))
         {
             QToolTip::showText(help->globalPos(), tr("Чтобы увидеть все размеры с отклонениями, выберите\n"
                                                      "«Вписать все размеры»."), this, hintArea.toRect());
@@ -866,7 +1165,7 @@ bool ProfileSection::event(QEvent* e)
             return true;
         }
     }
-    if (!fixture && pan.available() && e->type() == QEvent::ToolTip)
+    if (!fixture && !pan.manual() && pan.available() && e->type() == QEvent::ToolTip)
     {
         auto* help = static_cast<QHelpEvent*>(e);
         if (!pickingSurface || surfaceAt(help->pos()).isEmpty())

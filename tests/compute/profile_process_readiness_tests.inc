@@ -15,7 +15,8 @@ void profileProcessReadiness()
         check(issues.size() == expected.size() &&
               std::ranges::equal(issues, expected, {}, &c::ProfileProcessIssue::reason), label);
     };
-    c::visitProfileParameterIssues(input, take);
+    c::ProfilePlanModel profile;
+    c::visitProfileParameterIssues(profile, input, take);
     check(issues.empty(), "standard process input parameter ranges are accepted");
     auto invalid = input;
     invalid.controller = "unknown";
@@ -23,7 +24,7 @@ void profileProcessReadiness()
     invalid.blank.clearanceZ = 0;
     invalid.blank.stockBore = invalid.blank.stockDiameter;
     invalid.rpmMax = 300.5;
-    c::visitProfileParameterIssues(invalid, take);
+    c::visitProfileParameterIssues(profile, invalid, take);
     sequence({Reason::UnknownController, Reason::PositiveParameterRange, Reason::PositiveParameterRange,
               Reason::InvalidStockOpening}, "parameter order before application metadata tests");
     check(issues.size() == 4 && issues[1].parameter == Field::BlankOverhang &&
@@ -32,7 +33,6 @@ void profileProcessReadiness()
     c::visitProfileSpeedLimitIssues(invalid, take);
     sequence({Reason::FractionalRpmLimit}, "integer RPM requirement is a separate pre-fixture stage");
 
-    c::ProfilePlanModel profile;
     profile.geometry.outer = {{"od", {80}, {100}}};
     profile.geometry.inner = {{"bore", {50}, {100}}};
     profile.tools = {{"outer", "OD", false, 1, 1, 0, 120, .4},
@@ -95,6 +95,57 @@ void profileProcessReadiness()
           issues[2].affectedSurfaces == std::vector<std::string>{"bore"} &&
           issues[2].affectedCuts == std::vector<std::size_t>{2, 4},
           "rough/finish groups include the shared opening and every matching row for labels");
+
+    auto plain = profile;
+    plain.geometry.inner.clear();
+    plain.cuts = {{"front", "010", "outer"}, {"od", "010", "outer"}, {"back", "020", "outer"}};
+    auto& cut = plain.cuts[1];
+    const auto validate = [&]
+    {
+        issues.clear();
+        (void)c::visitProfileRouteIssues(plain, input, cStock, take);
+    };
+    cut.finishPass = false;
+    cut.finishFeed = 0;
+    validate();
+    sequence({}, "a saved zero finishing feed is dormant on a rough-only cut");
+    cut.feed = 0;
+    validate();
+    sequence({Reason::CuttingConditions}, "a rough-only cut still needs a working feed");
+    cut.feed = .2;
+    cut.fixedRpm = 500;
+    cut.speed = 0;
+    validate();
+    sequence({}, "fixed RPM does not require the inactive cutting speed");
+    cut.fixedRpm = 0;
+    validate();
+    sequence({Reason::CuttingConditions}, "automatic RPM still requires cutting speed");
+    cut.speed = 100;
+    auto noStock = input;
+    noStock.finishAllowance = 0;
+    for (auto& surface : plain.cuts)
+        surface.finishPass = false;
+    issues.clear();
+    c::visitProfileParameterIssues(plain, noStock, take);
+    sequence({}, "no finishing allowance is required without finishing passes");
+    cut.finishPass = true;
+    issues.clear();
+    c::visitProfileParameterIssues(plain, noStock, take);
+    sequence({Reason::PositiveParameterRange}, "one finishing pass makes the allowance mandatory again");
+    check(issues.size() == 1 && issues.front().parameter == Field::FinishAllowance, "finish allowance diagnostic");
+    for (double value : {0., .0009, 10.001})
+    {
+        cut.finishFeed = value;
+        validate();
+        sequence({Reason::FinishFeed}, "enabling a finish validates the saved feed again");
+        check(issues.size() == 1 && issues.front().cut == 1, "the feed error belongs to the enabled surface");
+    }
+    for (double value : {.001, 10.})
+    {
+        cut.finishFeed = value;
+        validate();
+        sequence({}, "the finishing feed limits are inclusive");
+    }
 
     profile.cuts = {{"od", "010", "outer"}, {"bore", "020", "not set"}};
     issues.clear();

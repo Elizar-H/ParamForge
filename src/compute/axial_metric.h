@@ -38,13 +38,18 @@ std::optional<std::size_t> findDerivedBoreIndex(
 template<class AimAt, class Matches, class IsDerivedBore, class SameBoreId>
 std::pair<double, double> findAxialSpan(
     std::size_t outerCount, std::size_t innerCount, AimAt&& aimAt, Matches&& matches,
-    IsDerivedBore&& isDerivedBore, SameBoreId&& sameBoreId)
+    IsDerivedBore&& isDerivedBore, SameBoreId&& sameBoreId, bool opensAtBack = false)
 {
     for (const auto chain : {ProfileChain::outer, ProfileChain::inner})
     {
         const bool inside = chain == ProfileChain::inner;
         const auto count = inside ? innerCount : outerCount;
         double start = 0;
+        if (inside && opensAtBack)
+        {
+            start = sumAxialLengths(outerCount, [&](std::size_t od) { return aimAt(ProfileChain::outer, od); });
+            start = roundTo(start - sumAxialLengths(innerCount, [&](std::size_t id) { return aimAt(ProfileChain::inner, id); }));
+        }
         for (std::size_t i = 0; i < count; ++i)
         {
             // The original aim is checked even when the closing bore replaces it.

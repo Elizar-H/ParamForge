@@ -1,5 +1,6 @@
 #pragma once
 
+#include "compute/nc_plan.h"
 #include <QJsonArray>
 #include <QJsonObject>
 #include <QStringList>
@@ -85,6 +86,7 @@ struct Move
     int line = 0;
     std::optional<double> feed;
     double rpm = 0;
+    std::optional<compute::NcArcCenter> center = {};
     bool operator==(const Move&) const = default;
 };
 struct ParsedCircularArc
@@ -125,6 +127,18 @@ struct Transition
         bool operator==(const Stroke&) const = default;
     };
     QVector<Stroke> strokes;
+    QStringList sharedSurfaces = {};
+    QStringList coveredSurfaces() const { return QStringList{surface} + sharedSurfaces; }
+    bool covers(const QString& key) const { return key == surface || sharedSurfaces.contains(key); }
+    QString surfaceIn(const QStringList& ids) const
+    {
+        if (ids.contains(surface))
+            return surface;
+        for (const auto& key : sharedSurfaces)
+            if (ids.contains(key))
+                return key;
+        return {};
+    }
     int passCount() const { return int(strokes.isEmpty() ? passes.size() : strokes.size()); }
     QString sleeveSurface() const;
     double actualMaximumDepth() const;

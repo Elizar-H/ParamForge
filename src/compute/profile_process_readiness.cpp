@@ -39,7 +39,8 @@ bool matchesToolType(const ProfileGeometry& geometry, std::string_view surface, 
 }
 } // namespace
 
-void visitProfileParameterIssues(const ProfileProcessInput& input, const ProfileProcessSink& report)
+void visitProfileParameterIssues(const ProfilePlanModel& model, const ProfileProcessInput& input,
+                                 const ProfileProcessSink& report)
 {
     const auto& b = input.blank;
     if (input.controller != "axioma" && input.controller != "sinumerik840dsl")
@@ -50,9 +51,11 @@ void visitProfileParameterIssues(const ProfileProcessInput& input, const Profile
              std::pair{Field::FrontFacingAllowance, b.frontFacingAllowance}, std::pair{Field::CutoffWidth, b.cutoffWidth},
              std::pair{Field::ClearanceX, b.clearanceX}, std::pair{Field::ClearanceZ, b.clearanceZ},
              std::pair{Field::GripLength, b.gripLength}, std::pair{Field::ChuckClearance, b.chuckClearance},
-             std::pair{Field::RpmMax, input.rpmMax}, std::pair{Field::FinishAllowance, input.finishAllowance}})
+             std::pair{Field::RpmMax, input.rpmMax}})
         if (!in(value, .001, 10000))
             report({.reason = Reason::PositiveParameterRange, .parameter = field});
+    if (std::ranges::any_of(model.cuts, &ProfilePlanCut::finishPass) && !in(input.finishAllowance, .001, 10000))
+        report({.reason = Reason::PositiveParameterRange, .parameter = Field::FinishAllowance});
     if (!in(b.stockBore, 0, b.stockDiameter - .001))
         report({.reason = Reason::InvalidStockOpening});
 }
@@ -75,6 +78,13 @@ void visitProfileStockIssues(const ProfilePlanModel& model, const ProfileProcess
                 .auxiliary = roundTo(c.stockOverhang + 10 - c.chuckClearance)});
     if (c.secondClampEnd <= c.secondClampStart)
         report({.reason = Reason::NoSecondGrip});
+    if (model.geometry.blind)
+    {
+        if (b.stockBore != 0 || b.autoStockBore)
+            report({.reason = Reason::BlindBoreStock});
+        if (model.geometry.firstEndLeft)
+            report({.reason = Reason::BlindBoreSetup});
+    }
     if (model.geometry.inner.empty() && b.stockBore != 0)
         report({.reason = Reason::SolidPartWithBoredStock});
     for (std::size_t i = 0; i < model.geometry.outer.size(); ++i)
@@ -89,6 +99,9 @@ void visitProfileStockIssues(const ProfilePlanModel& model, const ProfileProcess
         else
         {
             const auto index = toolIndex(model, *tool);
+            if (model.geometry.blind && tool->drill != model.geometry.blind)
+                report({.reason = Reason::BlindBoreDrill, .tool = index,
+                        .required = model.geometry.blind->diameter, .auxiliary = model.geometry.blind->angle});
             const auto bore = smallestBoreTarget(model.geometry);
             if (c.boreEntryDiameter >= bore)
                 report({.reason = Reason::NoBoringAllowanceAfterDrill, .tool = index, .required = bore,
@@ -233,10 +246,15 @@ ProfileBoreSplits visitProfileRouteIssues(const ProfilePlanModel& model, const P
                     .available = input.rpmMax});
             continue;
         }
-        if (!in(step.depth, .001, 100) || !in(step.feed, .001, 10) || !in(step.finishFeed, .001, 10) ||
-            !in(step.speed, .1, 3000))
+        if (!in(step.depth, .001, 100) || !in(step.feed, .001, 10) ||
+            (!step.fixedRpm && !in(step.speed, .1, 3000)))
         {
             issue(Reason::CuttingConditions);
+            continue;
+        }
+        if (step.finishPass && !in(step.finishFeed, .001, 10))
+        {
+            issue(Reason::FinishFeed);
             continue;
         }
         if (!land)

@@ -689,7 +689,20 @@ QByteArray technologyCard(const Project& project)
                 {
                     const auto& a = program.verification.moves[m - 1];
                     const auto& b = program.verification.moves[m];
-                    if (b.mode != "G1" || !t.blocks.contains(b.line) || a.tool != b.tool)
+                    if (!t.blocks.contains(b.line) || a.tool != b.tool)
+                        continue;
+                    if (b.circle && m >= 2 && a.mode == "G1" && t.blocks.contains(a.line))
+                    {
+                        // Include the complete axial feed, even when an ID entry
+                        // has a short radial alignment between its cylinder and G3.
+                        auto first = m - 2;
+                        if (b.mode == "G3" && first > 0 && program.verification.moves[first].z == a.z &&
+                            t.blocks.contains(program.verification.moves[first].line))
+                            --first;
+                        stroke = std::max(stroke, std::abs(b.z - program.verification.moves[first].z));
+                        continue;
+                    }
+                    if (b.mode != "G1")
                         continue;
                     if (t.endChamfer)
                     {

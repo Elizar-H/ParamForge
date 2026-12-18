@@ -72,6 +72,40 @@ function Invoke-ParamForgeBuild([hashtable]$Tools, [string]$ProjectRoot) {
     Write-Output ('Build: ' + (Join-Path $Tools.Build 'bin\ParamForge.exe'))
 }
 
+# Explicit paths keep private models and negative test cases out of the application.
+function Copy-ParamForgeExamples {
+    [CmdletBinding(DefaultParameterSetName = 'Local')]
+    param(
+        [Parameter(Mandatory)][string]$Destination,
+        [Parameter(Mandatory, ParameterSetName = 'Local')][string]$ProjectRoot,
+        [Parameter(Mandatory, ParameterSetName = 'Archive')]$SourceArchive,
+        [Parameter(Mandatory, ParameterSetName = 'Archive')][string]$SourceName
+    )
+    $paths = @(
+        'Модели/Трёхступенчатый вал.step'
+        'Модели/Втулка с расточкой 28 мм.step'
+        'Модели/Наружное точение/Приводной вал 148 с двумя фасками.step'
+        'Модели/Наружное точение/Вал 70 с галтелью R1,5.step'
+        'Модели/Наружное точение/Вал 124 с двумя канавками.step'
+        'Модели/Расточка/Втулка с двумя внутренними уступами и канавкой.step'
+        'Модели/Расточка/Втулка с расточками с двух торцов.step'
+        'Модели/Расточка/Полый вал 118 с внутренней дугой R25.step'
+        'Модели/Расточка/Вал 118 с глухой расточкой 64 и дугой R25.step'
+    )
+    foreach ($path in $paths) {
+        $target = Join-Path $Destination $path
+        New-Item -ItemType Directory -Path (Split-Path -Parent $target) -Force | Out-Null
+        if ($PSCmdlet.ParameterSetName -eq 'Archive') {
+            $entry = $SourceArchive.GetEntry($SourceName + '/' + $path)
+            if (-not $entry) { throw ('Model catalog file missing from the source archive: ' + $path) }
+            [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, $target)
+        }
+        else {
+            Copy-Item -LiteralPath (Join-Path $ProjectRoot $path) -Destination $target -ErrorAction Stop
+        }
+    }
+}
+
 function Copy-ParamForgeApplication([hashtable]$Tools, [string]$ProjectRoot, [string]$Destination) {
     if ($Tools.Preset -eq 'windows-debug') { throw 'Use the Release configuration for a standalone application.' }
     New-Item -ItemType Directory -Path $Destination -Force | Out-Null

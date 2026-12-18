@@ -1,5 +1,6 @@
 #include "nc_verify.h"
 #include "nc_words.h"
+#include "nc_circular_verification.h"
 
 #include <algorithm>
 #include <array>
@@ -203,6 +204,55 @@ bool requiredSeen(const std::bitset<711>& recorded, bool siemens)
     const auto seen = [&](int g) { return recorded.test(static_cast<std::size_t>(g)); };
     return siemens ? std::ranges::all_of(requiredSinumerik, seen) : std::ranges::all_of(requiredAxioma, seen);
 }
+
+// Keep the legacy word grammar closed. Only a planned quarter fillet, in
+// its exact place after a full linear cut, enters the independent arc reader.
+std::optional<arc_verify::VerifiedArc> verifyCircularMotion(
+    const NcVerifyContext& context, const NcMotion& prior, const NcMotion& expected,
+    const arc_verify::Epoch& epoch, const arc_verify::Modes& modes, int lastN,
+    std::size_t physicalLine, std::string_view previous, std::string_view current)
+{
+    namespace av = arc_verify;
+    constexpr double ticks = 20000.;
+    const auto bounded = [](double value) { return std::abs(value) <= 50000.; };
+    if (!context.profiled || prior.mode != MotionMode::Linear || prior.transition != expected.transition ||
+        !bounded(context.minZ) || !bounded(context.maxZ) || !bounded(context.maxX / 2) ||
+        !bounded(prior.x / 2) || !bounded(prior.z) || !bounded(expected.x / 2) || !bounded(expected.z) ||
+        !expected.feed || !bounded(*expected.feed) || !ncInteger(context.rpmMax) ||
+        lastN < 0 || lastN > std::numeric_limits<int>::max() - 10)
+        return {};
+    const auto point = [=](const NcMotion& m) -> av::Point
+    {
+        return {std::llround(m.z * ticks), std::llround(m.x * ticks / 2)};
+    };
+    const auto a = point(prior), b = point(expected);
+    const bool bore = expected.mode == MotionMode::BoreArc;
+    if (a.z <= b.z || bore != expected.center.has_value() || (!bore && a.z - b.z != b.r - a.r))
+        return {};
+    av::Point center{a.z, b.r};
+    if (bore)
+    {
+        const auto& c = *expected.center;
+        if (!bounded(c.z) || !bounded(c.r))
+            return {};
+        center = {std::llround(c.z * ticks), std::llround(c.r * ticks)};
+        if (center.z / ticks != c.z || center.r / ticks != c.r ||
+            center.z >= a.z || center.z <= b.z || center.r >= a.r || center.r >= b.r)
+            return {};
+    }
+    const auto dialect = context.controller == Controller::AxiomaControl ? av::Dialect::Axioma67014RelativeIK
+                                                                       : av::Dialect::Siemens840Dsl491RelativeIK;
+    const av::Context state{dialect, epoch, modes,
+                            {std::llround(context.minZ * ticks), std::llround(context.maxZ * ticks), 0,
+                             std::llround(context.maxX * ticks / 2)}, static_cast<int>(context.rpmMax)};
+    const av::WireLine first{previous, physicalLine - 1, epoch}, block{current, physicalLine, epoch};
+    const av::Reference reference{a, b, center, bore ? av::Sense::Ccw : av::Sense::Cw, av::Extent::Minor,
+                                  std::llround(*expected.feed * 10000), lastN + 10, expected.transition, epoch};
+    const auto checked = av::verifyCandidateArcs(state, first, {&block, 1}, {&reference, 1});
+    if (checked.failure || checked.arcs.size() != 1)
+        return {};
+    return checked.arcs.front();
+}
 } // namespace
 
 NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context)
@@ -247,6 +297,11 @@ NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context
         return result;
     }
 
+    std::vector<const NcMotion*> planned;
+    for (const auto& instruction : context.expectedInstructions)
+        if (instruction.kind == NcInstructionKind::Motion)
+            planned.push_back(&instruction.motion);
+    std::uint64_t toolEpoch = 0;
     std::bitset<711> preparation;
     std::vector<int> cuttingTools;
     int lastN = -1, tool = 0, corrector = 0, feedMode = 0;
@@ -320,6 +375,37 @@ NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context
             continue;
         }
 
+        const auto cursor = result.moves.size();
+        if (cursor < planned.size() && (planned[cursor]->mode == MotionMode::ShoulderFillet ||
+                                        planned[cursor]->mode == MotionMode::BoreArc))
+        {
+            if (!cursor || !index || result.moves.back().physicalLine != physicalLine - 1 ||
+                result.moves.back().mode != MotionMode::Linear || afterTool || !configuredTool(tool, corrector) ||
+                !compensation || !requiredSeen(preparation, siemens) || !rpm || !ncInteger(*rpm))
+            {
+                fail(label + "Для дуги нужен предшествующий линейный проход и настроенный инструмент.");
+                continue;
+            }
+            const auto prior = asciiLine(lines[index - 1]);
+            const arc_verify::Epoch active{setup.id, toolEpoch, tool, corrector, static_cast<int>(*rpm)};
+            const arc_verify::Modes modes{preparation.test(siemens ? 710 : 21), preparation.test(18),
+                preparation.test(90), diameter, preparation.test(54), preparation.test(40), feedMode == 95, spindle, coolant};
+            const auto arc = verifyCircularMotion(context, *planned[cursor - 1], *planned[cursor], active, modes, lastN,
+                                          index + 1, prior.value_or(""), *ascii);
+            if (!arc)
+            {
+                fail(label + "Круговой ход или режим не соответствуют расчёту и выбранной системе ЧПУ.");
+                continue;
+            }
+            lastN = arc->logicalN;
+            xState = arc->to.r / 10000.;
+            zState = arc->to.z / 20000.;
+            feed = arc->feedQTicks / 10000.;
+            result.cutMinutes += arc->cutMinutes;
+            result.moves.push_back({*xState, *zState, planned[cursor]->mode, lastN, physicalLine, tool, feed, rpm,
+                                    NcParsedCircle{arc->center.z / 20000., arc->center.r / 20000., arc->signedSweepRadians}});
+            continue;
+        }
         const bool diameterCommand = siemens && code.ends_with(" DIAMON");
         if (diameterCommand)
         {
@@ -413,6 +499,7 @@ NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context
                 fail(label + "T/D не соответствуют инструментам в технологии.");
                 continue;
             }
+            ++toolEpoch;
             tool = static_cast<int>(t);
             corrector = static_cast<int>(d);
             compensation = siemens;
@@ -518,7 +605,7 @@ NcVerification verifyNc(std::u16string_view text, const NcVerifyContext& context
         if (i < result.moves.size())
         {
             const auto& actual = result.moves[i];
-            const bool sameCut = expected.mode != MotionMode::Linear ||
+            const bool sameCut = expected.mode == MotionMode::Rapid ||
                 (actual.feed && actual.rpm && expected.feed && std::abs(*actual.feed - *expected.feed) <= 1.e-9 &&
                  std::abs(*actual.rpm - expected.rpm) <= 1.e-9);
             // The expected side is an independently prepared plan. Do not

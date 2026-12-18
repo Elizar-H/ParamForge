@@ -91,6 +91,12 @@ DimensionPanel::DimensionPanel(QWidget* page) : QWidget(page)
     heading->addWidget(collapse);
     connect(collapse, &QToolButton::clicked, this, [this] { Q_EMIT visibilityRequested(false); });
     content->addWidget(title);
+    problemLabel = new QLabel(panel);
+    problemLabel->setWordWrap(true);
+    problemLabel->setTextFormat(Qt::PlainText);
+    problemLabel->setContentsMargins(14, 2, PanelInset, 4);
+    problemLabel->hide();
+    content->addWidget(problemLabel);
     scroll = new QScrollArea(panel);
     scroll->viewport()->setAttribute(Qt::WA_Hover);
     scroll->viewport()->installEventFilter(this);
@@ -354,7 +360,8 @@ bool DimensionPanel::eventFilter(QObject* object, QEvent* event)
         const auto* pane = editor();
         if (backwards && object == pane->nominal)
             return moveToNeighbour(false);
-        if (forwards && (object == pane->standards || (object == pane->toleranceToggle && !pane->upper->isVisible())))
+        if (forwards && (object == pane->standards || (object == pane->nominal && pane->toleranceToggle->isHidden()) ||
+                         (object == pane->toleranceToggle && !pane->upper->isVisible())))
             return moveToNeighbour(true);
     }
     if (object == scroll->viewport() &&

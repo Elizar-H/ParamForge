@@ -45,6 +45,8 @@ class ToolCatalog final : public QWidget
     void reload();
     const ProfileTool* currentTool() const;
     void browse(int typeIndex);
+    bool contains(const ProfileTool&) const;
+    void saveFromProject(const ProfileTool& tool) { editTool(&tool); }
     void createForProject(int typeIndex) { editTool(nullptr, false, typeIndex); }
     void beginSelection(ToolKind kind, const QString& surface);
     void endSelection();
@@ -61,7 +63,7 @@ class ToolCatalog final : public QWidget
     QTableWidget* rows;
     QLineEdit* search;
     QComboBox* filter;
-    QLabel* selectionInfo;
+    QLabel *selectionInfo, *matches;
     ToolSketch* preview = nullptr;
     ToolSketch* sketch;
     QPushButton *add, *create = nullptr, *remove = nullptr, *cancel;
@@ -75,7 +77,6 @@ class ToolCatalog final : public QWidget
     };
     std::optional<BrowseState> saved;
     void editTool(const ProfileTool* source = nullptr, bool update = false, int projectType = -1);
-    bool contains(const ProfileTool&) const;
     void selectEntry(const QString& id, ToolKind kind);
     void updateRemoval();
     void restoreExample();
@@ -83,6 +84,7 @@ class ToolCatalog final : public QWidget
     void fitColumns();
     bool eventFilter(QObject*, QEvent*) override;
     void changeEvent(QEvent*) override;
+    void showBrowseHeading();
     void refill(const QString& select = {});
     void refresh();
     void showTool(int row);

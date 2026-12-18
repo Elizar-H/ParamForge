@@ -2,7 +2,9 @@
 #include "drawing.h"
 #include <QPainterPath>
 #include <QSize>
+#include <algorithm>
 #include <limits>
+#include <optional>
 
 namespace pf::ui
 {
@@ -18,6 +20,16 @@ struct SectionDimension
     double nominal, lower, upper;
     bool visible = true; // Hidden diameters still participate in calculating the extension lines.
     QString callout = {}; // Optional text in place of the nominal value, before its deviations.
+    // Extension lines may start at another segment of this same dimension.
+    // Keep first/last on the original land for arrows inside the contour.
+    struct Ends { double left, right; };
+    std::optional<Ends> sharedEnds = {};
+    double witnessX(bool right) const
+    {
+        if (sharedEnds)
+            return right ? sharedEnds->right : sharedEnds->left;
+        return right ? std::max(first.x(), last.x()) : std::min(first.x(), last.x());
+    }
 };
 struct PlacedDimension
 {
@@ -37,19 +49,48 @@ struct SectionFrame
     double factor = 1, scale = 1;
     QPointF origin;
 };
-// The normal view keeps labels at UI size. In overview mode the entire
-// sheet, including the hit areas, uses the same transform.
+// Keep lettering at screen size unless the user requested the complete sheet.
+// The sheet factor applies to the part, labels and hit areas together.
 struct SectionPan
 {
-    QPointF offset, heldAt;
+    QPointF offset;
+    double factor = 1;
     QRectF page, extent;
     QSize controls;
     bool held = false, fitAll = false;
-    double arrange(QRectF standard, QRectF aboveAxes, const QVector<PlacedDimension>& marks,
-                   QSize viewport = {}, QRectF notes = {});
+    DimensionMode dimensions = DimensionMode::Automatic;
+    bool showAllDimensions() const { return fitAll || dimensions == DimensionMode::Always; }
+    bool setDimensionMode(DimensionMode value)
+    {
+        if (dimensions == value)
+            return false;
+        dimensions = value;
+        fitAll = false;
+        return true;
+    }
+    static QRectF initialArea(QRectF area);
+    bool manual() const { return referenceScale > 0.; }
+    bool zoomedOut(double scale) const { return scale < referenceScale && !qFuzzyCompare(scale, referenceScale); }
+    void reset();
+    void recenter(QSize before, QSize after);
+    static constexpr double readableSpan(int lineHeight) { return 15. * lineHeight; }
+    QPointF toView(QPointF p) const { return p * factor + offset; }
+    QPointF toSheet(QPointF p) const { return (p - offset) / factor; }
+    QRectF toView(QRectF box) const { return {toView(box.topLeft()), box.size() * factor}; }
+    void prepareZoom(QPointF origin, double& scale, double minimum);
+    bool startPan(QPointF position);
+    bool panTo(QPointF position, double scale);
+    bool zoomAt(const QWheelEvent&, QPointF origin, double& scale);
+    void apply(QPainter&) const;
+    bool contains(QPointF point) const;
+    void arrange(QRectF standard, QRectF aboveAxes, const QVector<PlacedDimension>& marks,
+                 QSize viewport = {}, QRectF notes = {});
     void constrain();
     void reveal(QRectF caption);
     bool available() const;
+  private:
+    double referenceScale = 0;
+    QPointF axesLimit, heldAt;
 };
 class SectionDimensions
 {

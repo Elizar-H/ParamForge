@@ -63,11 +63,11 @@ class TrajectoryCanvas final : public QWidget
 {
     Q_OBJECT
   public:
-    explicit TrajectoryCanvas(QWidget* parent = nullptr);
+    explicit TrajectoryCanvas(QWidget* parent = nullptr, WheelZoom = WheelZoom::WithCtrl);
     void setProgram(const Parameters&, const Program&,
                     std::shared_ptr<const compute::MeridianProfile> analyticNominal = {});
     void selectBlocks(const QSet<int>&, int activeFrame = 0, bool singlePass = false);
-    bool hasChamferPath() const;
+    bool hasContactPath() const;
     QString toolMarkerHint(int line) const;
     void showProgrammedTip(bool);
     void showRapids(bool);
@@ -128,7 +128,8 @@ class TrajectoryCanvas final : public QWidget
     Part3D* model = nullptr;
     bool solid = false;
     // Only vertices affected by the nose radius, keyed by their verified block.
-    QHash<int, QPointF> chamferPoints;
+    QHash<int, QPointF> contactPoints, contactCenters;
+    std::optional<compute::MeridianArc> pathArc(const ParsedMove&, const ParsedMove&) const;
     QHash<int, ProfileTool> grooveTools; // T is unique within the project.
     const ProfileTool* grooveTool(int number) const;
     bool programmedTip = false;
@@ -142,6 +143,7 @@ class TrajectoryCanvas final : public QWidget
     void selectAt(QPointF, Qt::KeyboardModifiers);
     bool rapids = true, all = true, showDirections = false;
     int activeFrame = 0;
+    const WheelZoom wheelZoom;
     std::optional<SetupMapping> view;
     QPointF lastMouse, pressPoint;
     Qt::MouseButton pressed = Qt::NoButton;

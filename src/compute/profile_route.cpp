@@ -82,6 +82,9 @@ bool externalGroove(const ProfileGeometry& geometry, std::string_view surface)
 
 bool canApproach(const ProfileGeometry& geometry, std::string_view surface, std::string_view setup)
 {
+    if (geometry.blind && (setup == "020") != geometry.firstEndLeft &&
+        std::ranges::any_of(geometry.inner, [&](const auto& land) { return land.id == surface; }))
+        return false;
     const auto chain = [&](bool inside) -> const auto& { return inside ? geometry.inner : geometry.outer; };
     return detail::canApproachAt(setup == "010", setup == "020", surface == "front", surface == "back",
         [&] { return externalGroove(geometry, surface); },

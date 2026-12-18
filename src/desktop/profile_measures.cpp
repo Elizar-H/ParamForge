@@ -121,7 +121,7 @@ void collectGroups(const QVector<Land>& lands, bool bore, const QString& derived
 }
 } // namespace
 
-QVector<SectionDimension> profileMeasures(const TurningProfile& profile, MeasureGroups& shared, const QString& focus)
+QVector<SectionDimension> profileMeasures(const TurningProfile& profile, MeasureGroups& shared, bool individual)
 {
     QVector<SectionDimension> result;
     shared = {};
@@ -137,27 +137,35 @@ QVector<SectionDimension> profileMeasures(const TurningProfile& profile, Measure
     for (const auto* chain : {&profile.outer, &profile.inner})
     {
         const bool bore = chain == &profile.inner;
-        const auto derived = bore && !chain->isEmpty() ? chain->at(profile.derivedBoreIndex()).id : QString{};
-        if (focus.isEmpty())
+        const auto derived = bore && profile.derivedBoreIndex() >= 0 ? chain->at(profile.derivedBoreIndex()).id : QString{};
+        if (!individual)
             collectGroups(*chain, bore, derived, shared, result, widths);
-        double x = 0;
+        double x = bore && profile.blind && profile.firstEndLeft ? direction * (profile.total() - profile.boreDepth()) : 0.;
         for (const auto& land : *chain)
         {
             const double next = x + direction * land.length.nominal;
             const double r = land.diameter.nominal / 2;
             const double surface = bore ? r : -r;
+            const double frontR = &land == &chain->last() ? land.shoulderRadius : 0.;
+            const double backR = &land == &chain->first() ? land.shoulderRadius : 0.;
+            const bool rear = &land == &chain->last();
+            const auto arc = land.boreArc.axial;
             add(land.id, bore ? SectionMeasure::BoreDiameter : SectionMeasure::OuterDiameter,
-                {x - land.frontChamfer.axial, surface}, {next + land.backChamfer.axial, surface}, land.diameter);
-            if (!focus.isEmpty() && land.id != focus)
+                {x - land.frontChamfer.axial - frontR - (rear ? arc : 0.), surface},
+                {next + land.backChamfer.axial + backR + (rear ? 0. : arc), surface}, land.diameter);
+            if (land.boreArc.present() && chain->size() == 2 && arc < land.length.nominal)
             {
-                // Keep the entire contour and a through bore in the local view.
-                result.last().visible = chain->size() == 1;
-                x = next;
-                continue;
+                const double boreR = (rear ? chain->first() : chain->last()).diameter.nominal / 2;
+                const QPointF junction(rear ? x : next, -boreR);
+                const QPointF lip(rear ? x - arc : next + arc, -surface);
+                const QPointF end(rear ? next : x, -surface - (rear ? land.backChamfer : land.frontChamfer).radial);
+                add(land.id, SectionMeasure::BoreLength, rear ? junction : end, rear ? end : junction, land.length);
+                add(land.id + "/boreArcAxial", SectionMeasure::BoreLength, rear ? junction : lip,
+                    rear ? lip : junction, {arc});
             }
-            if (bore ? !profile.derivedBoreLength(land.id) : chain->size() > 1)
+            else if (bore ? !profile.derivedBoreLength(land.id) : chain->size() > 1)
                 add(land.id, bore ? SectionMeasure::BoreLength : SectionMeasure::OuterLength,
-                    {x, -surface - land.frontChamfer.radial}, {next, -surface - land.backChamfer.radial}, land.length);
+                    {x, -surface - land.frontChamfer.radial + frontR}, {next, -surface - land.backChamfer.radial + backR}, land.length);
             for (const bool front : {true, false})
             {
                 const auto& bevel = front ? land.frontChamfer : land.backChamfer;
@@ -170,6 +178,22 @@ QVector<SectionDimension> profileMeasures(const TurningProfile& profile, Measure
                                {face + (front ? -bevel.axial : bevel.axial), -surface}, bevel.axial, 0, 0});
             }
             x = next;
+        }
+    }
+    if (!shared.diameters.isEmpty())
+    {
+        QHash<QString, SectionDimension*> cylinders;
+        for (auto& d : result)
+            if (d.kind == SectionMeasure::OuterDiameter || d.kind == SectionMeasure::BoreDiameter)
+                cylinders.insert(d.id, &d);
+        // Only use the existing groups. Equal nominal diameters with different
+        // fits, or separate shoulders across a collar, remain independent.
+        for (const auto& [id, owner] : shared.diameters.asKeyValueRange())
+        {
+            auto& common = *cylinders.value(owner);
+            const auto& member = *cylinders.value(id);
+            common.sharedEnds = SectionDimension::Ends{std::min(common.witnessX(false), member.witnessX(false)),
+                                                       std::max(common.witnessX(true), member.witnessX(true))};
         }
     }
     const auto& first = profile.outer.first();
@@ -191,7 +215,12 @@ QString surfaceDimensions(const TurningProfile& profile, const Land& land, bool 
         return text;
     };
     const auto quantity = profile.externalGroove(land.id) ? QStringLiteral("ширина") : QStringLiteral("длина");
-    return QStringLiteral("Ø%1 · %2 %3").arg(value(land.diameter), quantity, value(land.length));
+    auto text = QStringLiteral("Ø%1 · %2 %3").arg(value(land.diameter), quantity, value(land.length));
+    if (land.shoulderRadius > 0)
+        text += QStringLiteral(" · R%1 мм").arg(localized(land.shoulderRadius));
+    if (land.boreArc.present())
+        text += QStringLiteral(" · R%1 мм, по Z %2 мм").arg(localized(land.boreArc.radius), localized(land.boreArc.axial));
+    return text;
 }
 
 // Screen overview only. A single missing or different limit makes the

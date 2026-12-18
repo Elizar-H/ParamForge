@@ -12,6 +12,7 @@ $savedOracle = $env:PARAMFORGE_REFERENCE_FILE
 $failed = @()
 try {
     $env:PARAMFORGE_QA_DIR = $run
+    & (Join-Path $projectRoot 'tests\deploy_tests.ps1') -Run $run
     $coreReport = (Join-Path $run 'core.txt') + ',txt'
     & (Join-Path $tools.Build 'bin\ParamForge.Tests.exe') -o $coreReport -o '-,txt'
     if ($LASTEXITCODE -ne 0) { $failed += 'core' }

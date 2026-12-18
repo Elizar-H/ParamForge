@@ -108,11 +108,8 @@ void CoreTests::analyticMachiningReleasesVerifiedPair()
     const auto step = makeL84R3();
     const auto path = scratch.filePath("Вал L84-R3.step");
     QVERIFY(write(path, step));
-    const auto geometry = [&] {
-        try { (void)pf::importStep(path); }
-        catch (const pf::StepGeometryError& snapshot) { return pf::AnalyticMachiningGeometry::fromFullStep(snapshot); }
-        throw std::logic_error("The analytic shaft was admitted as a linear part.");
-    }();
+    const auto geometry = pf::AnalyticMachiningGeometry::fromFullStep(pf::inspectAnalyticStepSource(read(path)));
+    QCOMPARE(pf::profileOf(pf::importStep(path)).outer.front().shoulderRadius, 3.);
     QCOMPARE(geometry.sourceStep(), step);
     QCOMPARE(geometry.nominal().length(), 84.);
     QVERIFY((std::get<pf::compute::MeridianArc>(geometry.nominal().outer()[1].curve).center ==

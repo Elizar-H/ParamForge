@@ -3,6 +3,7 @@
 #include "theme.h"
 #include <QPainter>
 #include <QPainterPath>
+#include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
 #include <tuple>
@@ -66,7 +67,7 @@ struct WitnessRoute
 WitnessRoute routeToEnd(const SectionDimension& d, double end, bool right, const QVector<QLineF>& edges)
 {
     constexpr double eps = 1.e-7;
-    const double from = right ? std::max(d.first.x(), d.last.x()) : std::min(d.first.x(), d.last.x());
+    const double from = d.witnessX(right);
     const double radius = std::abs(d.first.y());
     const double lo = std::min(from, end), hi = std::max(from, end);
     QVector<double> walls;
@@ -180,7 +181,13 @@ SectionDimensions::SectionDimensions(const QVector<SectionDimension>& dimensions
                            d.id != e.dimension.id && (d.first.x() > e.dimension.first.x()) == right;
                 });
             };
-            if (leftRoute.coincident && rightRoute.coincident && sameOnSide(false) && sameOnSide(true))
+            // The compact sheet identifies just one land. Keep both arrows on
+            // that land when one end would cross a matching cylinder and the
+            // other would go through a shoulder.
+            const bool blockedSelection = local &&
+                ((leftRoute.coincident && sameOnSide(false) && rightRoute.crossings) ||
+                 (rightRoute.coincident && sameOnSide(true) && leftRoute.crossings));
+            if (blockedSelection || (leftRoute.coincident && rightRoute.coincident && sameOnSide(false) && sameOnSide(true)))
             {
                 e.leftOpen = e.rightOpen = false;
                 continue;
@@ -439,8 +446,7 @@ QVector<PlacedDimension> SectionDimensions::place(const SectionFrame& frame, QRe
             const double x = !side ? leftEdge - endGap :
                 (outside && e == group.front() ? std::max(rightEdge, contour.right() + width)
                                              : rightEdge + width) + endGap;
-            const double face = side ? std::max(map(d.first).x(), map(d.last).x())
-                                     : std::min(map(d.first).x(), map(d.last).x());
+            const double face = d.witnessX(side != 0) * frame.scale;
             const double sign = side ? 1 : -1;
             QVector<QLineF> extensions;
             for (const double height : {axis - radius, axis + radius})
@@ -482,7 +488,7 @@ QVector<PlacedDimension> SectionDimensions::place(const SectionFrame& frame, QRe
     for (const auto& e : entries)
     {
         const auto& d = e.dimension;
-        if (d.kind != SectionMeasure::ChamferRadial)
+        if (!d.visible || d.kind != SectionMeasure::ChamferRadial)
             continue;
         const auto a = map(d.first), b = map(d.last);
         const int direction = a.x() > b.x() ? 1 : -1;
@@ -763,13 +769,112 @@ SectionFrame SectionDimensions::fit(QRectF available, double maxScale, bool cent
     return closest;
 }
 
+QRectF SectionPan::initialArea(QRectF area)
+{
+    // At desktop sizes share the extra space equally between the two margins
+    // and the drawing. Keep the entire work area on smaller displays.
+    const double x = std::max(0., area.width() - 1280.) / 3.;
+    const double y = std::max(0., area.height() - 820.) / 3.;
+    return area.adjusted(x, y, -x, -y);
+}
+void SectionPan::reset()
+{
+    held = fitAll = false;
+    factor = 1;
+    referenceScale = 0;
+    axesLimit = {};
+    offset = {};
+}
+void SectionPan::recenter(QSize before, QSize after)
+{
+    if (!before.isEmpty())
+        offset += QPointF(after.width() - before.width(), after.height() - before.height()) / 2.;
+}
+void SectionPan::prepareZoom(QPointF origin, double& scale, double minimum)
+{
+    if (!manual())
+        return;
+    // At very small scales there is no room between fixed-size labels for
+    // radius leaders. Lay out a legible sheet, then shrink it about the datum.
+    const double current = scale * factor;
+    scale = dimensions == DimensionMode::Always ? std::max(current, minimum) : current;
+    const double next = current / scale;
+    offset += origin * (factor - next);
+    factor = next;
+}
+bool SectionPan::startPan(QPointF position)
+{
+    if (extent.isEmpty() || (!manual() && factor != 1.))
+        return false;
+    heldAt = position;
+    held = true;
+    return true;
+}
+bool SectionPan::panTo(QPointF position, double scale)
+{
+    const auto delta = position - heldAt;
+    heldAt = position;
+    if (delta.isNull())
+        return false;
+    offset += delta;
+    if (!available())
+    {
+        // Detach a fitted drawing on the first actual movement. A plain
+        // middle click leaves automatic fitting and the toolbar unchanged.
+        referenceScale = scale;
+        fitAll = false;
+        return true;
+    }
+    constrain();
+    return false;
+}
+bool SectionPan::zoomAt(const QWheelEvent& event, QPointF origin, double& scale)
+{
+    const double steps = wheelZoomSteps(event);
+    if (held || steps == 0 || extent.isEmpty())
+        return false;
+    const double current = scale * factor;
+    if (!manual())
+        referenceScale = current;
+    const double next = std::clamp(current * std::pow(1.15, steps), referenceScale * .4, referenceScale * 16.);
+    // The datum is in sheet coordinates. Keep the same point in model space
+    // under the cursor even when coming from a scaled overview.
+    const auto anchor = event.position();
+    offset = anchor + (toView(origin) - anchor) * (next / current) - origin;
+    scale = next;
+    factor = 1.;
+    fitAll = false;
+    return true;
+}
 bool SectionPan::available() const
 {
-    return !fitAll && !page.isEmpty() && !page.adjusted(-.01, -.01, .01, .01).contains(extent);
+    return manual() || (!showAllDimensions() && !page.isEmpty() && !page.adjusted(-.01, -.01, .01, .01).contains(extent));
 }
-double SectionPan::arrange(QRectF standard, QRectF aboveAxes, const QVector<PlacedDimension>& marks,
-                           QSize viewport, QRectF notes)
+bool SectionPan::contains(QPointF point) const
 {
+    return !available() || page.contains(point);
+}
+void SectionPan::apply(QPainter& painter) const
+{
+    if (available())
+        painter.setClipRect(page);
+    painter.translate(offset);
+    painter.scale(factor, factor);
+}
+void SectionPan::arrange(QRectF standard, QRectF aboveAxes, const QVector<PlacedDimension>& marks,
+                         QSize viewport, QRectF notes)
+{
+    if (manual())
+    {
+        // The axes are a fixed overlay. Avoid them when revealing a caption,
+        // but do not cut a rectangular hole out of a magnified section.
+        page = QRectF(QPointF(), QSizeF(viewport));
+        page.setTop(standard.top());
+        axesLimit = {std::max(90., standard.left()), aboveAxes.bottom()};
+        constrain();
+        return;
+    }
+    factor = 1.;
     // The axes only occupy the bottom left corner. A longer deviation can use
     // the free margins without changing the model scale or the datum.
     page = standard;
@@ -802,17 +907,17 @@ double SectionPan::arrange(QRectF standard, QRectF aboveAxes, const QVector<Plac
         if (canvas.contains(extent) && clearOf(buttons) && clearOf(notes) && clearOf(vertical) && clearOf(horizontal))
             page = canvas;
     }
-    if (!fitAll || page.isEmpty() || extent.isEmpty() || page.contains(extent))
+    if (!showAllDimensions() || page.isEmpty() || extent.isEmpty() || page.contains(extent))
     {
         constrain();
-        return 1.;
+        return;
     }
-    // Only an explicit overview request may reduce the size of the lettering.
+    // Reduce lettering only if the user requested the complete drawing.
     const auto ratio = [&](QRectF area) {
         return std::min({1., std::max(1., area.width() - 8) / extent.width(),
                          std::max(1., area.height() - 8) / extent.height()});
     };
-    double factor = ratio(page);
+    factor = ratio(page);
     offset = page.center() - extent.center() * factor;
     // Recentring the sheet can put a different label over the fixed X/Z legend.
     const QRectF movedCorner((corner.topLeft() - offset) / factor, corner.size() / factor);
@@ -822,10 +927,20 @@ double SectionPan::arrange(QRectF standard, QRectF aboveAxes, const QVector<Plac
         factor = ratio(page);
         offset = page.center() - extent.center() * factor;
     }
-    return factor;
 }
 void SectionPan::constrain()
 {
+    if (manual())
+    {
+        // Allow a detail near either end to reach the centre without losing the sheet.
+        const auto axis = [](double shift, double first, double last, double low, double high) {
+            const double visible = std::min({100., (last - first) / 2., (high - low) / 2.});
+            return std::clamp(shift, low + visible - last, high - visible - first);
+        };
+        offset = {axis(offset.x(), extent.left() * factor, extent.right() * factor, page.left(), page.right()),
+                  axis(offset.y(), extent.top() * factor, extent.bottom() * factor, page.top(), page.bottom())};
+        return;
+    }
     const auto axis = [](double shift, double low, double high)
     {
         return std::clamp(shift, std::min(0., low), std::max(0., high));
@@ -839,7 +954,15 @@ void SectionPan::reveal(QRectF caption)
 {
     if (!available() || caption.isEmpty())
         return;
-    caption.translate(offset);
+    caption = toView(caption);
+    if (manual() && !page.intersects(caption))
+    {
+        // A selection from the list can be many screen widths away. Bring
+        // the surrounding detail into view, keeping the chosen zoom level.
+        offset += page.center() - caption.center();
+        constrain();
+        return;
+    }
     const auto shift = [](double first, double last, double low, double high)
     {
         if (last - first > high - low) return (low + high - first - last) / 2;
@@ -847,8 +970,9 @@ void SectionPan::reveal(QRectF caption)
         if (last > high) return high - last;
         return 0.;
     };
-    offset += QPointF(shift(caption.left(), caption.right(), page.left() + 3, page.right() - 3),
-                      shift(caption.top(), caption.bottom(), page.top() + 3, page.bottom() - 3));
+    const double dx = shift(caption.left(), caption.right(), page.left() + 3, page.right() - 3);
+    const double bottom = manual() && caption.left() + dx < axesLimit.x() ? axesLimit.y() : page.bottom();
+    offset += QPointF(dx, shift(caption.top(), caption.bottom(), page.top() + 3, bottom - 3));
     constrain();
 }
 

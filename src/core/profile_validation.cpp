@@ -31,6 +31,16 @@ Error geometryError(const TurningProfile& profile, const compute::GeometryIssue&
     const auto edge = [&] { return edgeLocation(profile, surface, issue.edge == Side::Front); };
     switch (issue.reason)
     {
+    case Reason::InvalidBlindBore:
+        return {surface + "/length/nominal", "Проверьте глухое отверстие. У дна нужен уступ под сверло, "
+            "а между конусом сверла и наружным контуром должна остаться стенка с учётом допусков."};
+    case Reason::InvalidBoreArc:
+        return {surface + "/boreArc/nominal", profile.label(surface) +
+            ". Проверьте радиус и длину дуги. Максимум диаметра должен находиться между концами дуги. "
+            "Проверьте также длину прямого входа и толщину стенки."};
+    case Reason::InvalidShoulderFillet:
+        return {surface + "/shoulderRadius/nominal", profile.label(surface) + ". Проверьте галтель у наружного уступа. "
+                         "Радиус до 10 мм должен быть меньше длины малой шейки и высоты уступа с учётом допусков."};
     case Reason::InvalidChamferLegs:
         return {surface, edge() + ". В файле детали некорректны катеты фаски."};
     case Reason::ChamferConsumesLand:

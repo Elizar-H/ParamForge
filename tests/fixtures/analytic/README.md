@@ -4,7 +4,7 @@
 
 - Pinned SHA-256: `0b97b2d51fed0a10a7b0c0ec6487d67c9ff2fb6349c462c3964815e238742146`.
 - Expected read-only local meridian detail (Z, R), in mm: start (0, 22), end (−2, 20), center (−2, 22), signed sweep −π/2. The plane Z=0 is local to the detail, not the machining datum.
-- A correctly recognized detail remains a rejected STEP **for calculation, project conversion and program export**. This fixture is intentionally outside of the production linear model catalog.
+- A detail by itself is insufficient. Ordinary STEP import uses the full closed meridian from the part reader and computes both setups.
 
 The separate shaft-r15-qualification.step is a generated, non-production
 L70 shaft: R18 at the narrow end, a concave quarter R1.5 shoulder, and
@@ -17,5 +17,16 @@ pi*(37346.625 - 21.9375*pi) = 117111.36828982402 mm³.
 - Pinned SHA-256: dba3817a6cfa19bd510143e3d4093c6651008c993e31ce31bb53104bafb6d1d4.
 - This is not a measured stock, workholding or tooling installation.
   Synthetic premises for the two setups are explicit in the offline
-  qualification test. The desktop still admits only CAD view/edit,
-  draft and rebuild here, not production generation or publication.
+  qualification test. The desktop also tests the regular route from bar
+  stock with an independent NC readback for both controllers. The sample
+  under `Модели/Наружное точение/Вал 70 с галтелью R1,5.step` has the same source bytes.
+
+`shaft-r201-shifted.step` has the same two diameters and land lengths as
+the L70 sample, with a 2.01 mm fillet and its narrow end at Z=100 mm.
+The imported shoulder must remain at local Z=−34 mm after projection.
+
+`ball-blended.step` is a synthetic turned shape with a spherical surface
+of radius 20 mm, a neck and two toroidal blends of radii 5 and 4 mm.
+The sphere must be diagnosed even when a blend appears first in the file.
+The program must not derive a partial turning job from the cylindrical
+or toroidal faces.

@@ -21,6 +21,8 @@ struct StepReply
     QJsonArray diagnostic;
     std::optional<StepAnalyticPreview> analytic;
     std::optional<compute::MeridianProfile> analyticProfile;
+    // The part reader returns a complete contour, never just a highlighted face.
+    std::optional<compute::ProfileGeometry> rounded{};
 };
 // The mere presence of either analytic key always prevents legacy admission,
 // independent of any simultaneous outer/inner keys or missing error string.

@@ -14,6 +14,7 @@ class ProfileDimensions final : public DimensionPanel
     void openSize(const QString& id, bool diameter, const QString& field = "nominal");
     void editNominal(const QString& id, bool diameter, const QString& text);
     void clearDrafts();
+    void showChamferProblem(const QString& message);
     void setDraft(const QString& key, const QString& text, bool invalid);
     bool hasDrafts() const
     {
@@ -22,6 +23,8 @@ class ProfileDimensions final : public DimensionPanel
   Q_SIGNALS:
     void selectedSizeChanged(const QString& id, bool diameter);
     void lengthRequested(const QString& key, const QString& derivedBore);
+    void chamferEdited(const QString& id, pf::Chamfer value);
+    void arcSizeEdited(const QString& key, double value);
     void sizeEdited(const QString& id, bool diameter, pf::ProfileSize value);
     void draftChanged(const QString& key, const QString& text, const QString& message);
     void renameRequested(ParameterRow* row, const QString& id);
@@ -32,12 +35,15 @@ class ProfileDimensions final : public DimensionPanel
     {
         QString key, surface, caption, symbol;
         ProfileSize size;
-        bool diameter = false, internal = false, calculated = false;
+        bool diameter = false, internal = false, calculated = false, arcSize = false;
+        Chamfer chamfer{};
+        bool edge() const { return arcSize || chamfer.present(); }
     };
     QVector<Measure> measures;
     QMap<QString, QString> drafts;
     const Measure* measure(const QString& key) const;
     void editMeasure(const QString& key);
+    void commitChamfer(const Measure& measure, QString text);
     void editNumber(const QString& field, const QString& text);
     void updateNumber(Measure measure, const QString& field, const QString& text);
     void editGrade(const QString& grade);

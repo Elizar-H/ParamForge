@@ -27,12 +27,17 @@ struct NcVerifyContext
     std::span<const int> expectedCuttingTools;
     std::span<const NcInstruction> expectedInstructions;
 };
+struct NcParsedCircle
+{
+    double z = 0, r = 0, signedSweepRadians = 0;
+};
 struct NcParsedMotion
 {
     double x = 0, z = 0;
     MotionMode mode = MotionMode::Rapid;
     int line = 0, physicalLine = 0, tool = 0;
     std::optional<double> feed, rpm;
+    std::optional<NcParsedCircle> circle = {};
 };
 struct NcVerification
 {

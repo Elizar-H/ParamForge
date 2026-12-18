@@ -1,5 +1,6 @@
 #pragma once
 #include "core/model.h"
+#include "drawing.h"
 #include <QHash>
 #include <QOpenGLBuffer>
 #include <QOpenGLFunctions>
@@ -48,11 +49,11 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
 {
     Q_OBJECT
   public:
-    explicit Part3D(QWidget* parent = nullptr);
+    explicit Part3D(QWidget* parent = nullptr, WheelZoom = WheelZoom::WithCtrl);
     ~Part3D() override;
     void setParameters(const Parameters&);
     void setHighlightedSurfaces(const QStringList&, const std::optional<Calculations>& drillPreview = {});
-    void setSurfacePicking(bool enabled);
+    void setSurfacePicking(bool enabled, bool wholeLand = false);
     void setSection(bool);
     void setSetupFlipped(bool);
     // Machine coordinates are already measured from the setup's working face.
@@ -101,9 +102,10 @@ class Part3D final : public QOpenGLWidget, protected QOpenGLFunctions
     QMultiHash<QString, std::pair<int, int>> surfaceVertices;
     QHash<QString, QVector<QVector3D>> endRims;
     QVector<Vertex> pickMesh;
-    bool pickingSurface = false;
+    bool pickingSurface = false, pickingLand = false;
     QOpenGLBuffer buffer;
     QOpenGLShaderProgram shader;
+    const WheelZoom wheelZoom;
     QPointF pressMouse, pan;
     std::optional<QPointF> panStart;
     void finishPan();

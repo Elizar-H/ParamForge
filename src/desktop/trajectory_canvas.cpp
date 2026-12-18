@@ -1,6 +1,7 @@
 #include "inspection_view.h"
 #include "part_3d.h"
 #include "core/engine.h"
+#include "compute/bore_arc.h"
 #include "core/geometry.h"
 #include "core/turning_profile.h"
 #include "drawing.h"
@@ -22,14 +23,6 @@ namespace pf::ui
 {
 namespace
 {
-std::optional<compute::MeridianArc> commandedArc(const ParsedMove& from, const ParsedMove& to)
-{
-    if (!to.circle)
-        return {};
-    return compute::MeridianArc{{from.z, from.x / 2.}, {to.z, to.x / 2.},
-                                {to.circle->z, to.circle->r}, to.circle->signedSweepRadians};
-}
-
 QRectF curveArea(const compute::MeridianCurve& curve)
 {
     const auto b = compute::meridianBounds(curve);
@@ -68,17 +61,18 @@ void visitArcHitSegments(const compute::MeridianArc& arc, const QTransform& plan
 // programmed tip. The tangent parallel to a diagonal (−a,b) is offset
 // by R * ((a+b)/hypot(a,b) − 1). Intersect it with the face and the
 // outgoing cylinder. Use the actual levels of each roughing pass too.
-QHash<int, QPointF> chamferContour(const TurningProfile& profile, const Program& program)
+QHash<int, QPointF> contactContour(const TurningProfile& profile, const Program& program, QHash<int, QPointF>& centers)
 {
+    centers.clear();
     QHash<int, QPointF> points;
-    if (!program.verification.ok || profile.tools.isEmpty() ||
-        std::ranges::none_of(program.transitions, &Transition::endChamfer))
+    if (!program.verification.ok || profile.tools.isEmpty())
         return points;
 
     const auto& moves = program.verification.moves;
     for (const auto& step : program.transitions)
     {
-        if (!step.endChamfer || step.blocks.isEmpty())
+        const auto* land = profile.land(step.surface);
+        if ((!step.endChamfer && !(land && (land->shoulderRadius > 0 || land->boreArc.present()))) || step.blocks.isEmpty())
             continue;
         const int number = step.tool.mid(1).toInt();
         const auto tool = std::find_if(profile.tools.cbegin(), profile.tools.cend(), [&](const auto& t)
@@ -89,6 +83,60 @@ QHash<int, QPointF> chamferContour(const TurningProfile& profile, const Program&
             continue;
         const double sign = tool->internal ? -1. : 1.;
         const QSet<int> blocks(step.blocks.cbegin(), step.blocks.cend());
+        if (!step.endChamfer)
+        {
+            // Recover the physical center from the verified virtual tip. On a
+            // concave cut the contact lies one nose radius beyond the nose center.
+            for (qsizetype i = 1; i < moves.size(); ++i)
+            {
+                const auto& arc = moves[i];
+                const auto& prior = moves[i - 1];
+                if (!arc.circle || !blocks.contains(arc.line) || arc.tool != tool->number || prior.tool != arc.tool)
+                    continue;
+                const double nose = tool->noseRadius;
+                const QPointF center(arc.circle->z + nose, arc.circle->r + sign * nose);
+                if (arc.mode == "G3" && tool->internal)
+                {
+                    const auto contact = [&](const ParsedMove& m)
+                    {
+                        const QPointF d(m.z - arc.circle->z, m.x / 2 - arc.circle->r);
+                        return center + d * (1. + nose / std::hypot(d.x(), d.y()));
+                    };
+                    const auto radius = [&](const ParsedMove& m)
+                    {
+                        return std::hypot(m.z - arc.circle->z, m.x / 2 - arc.circle->r);
+                    };
+                    const auto onEndChord = [&](const ParsedMove& m)
+                    {
+                        return blocks.contains(m.line) && m.mode == "G1" && m.tool == arc.tool &&
+                               std::abs(radius(m) - radius(arc)) <= 2 * compute::BoreArcPathError;
+                    };
+                    points.insert(prior.line, contact(prior));
+                    points.insert(arc.line, contact(arc));
+                    // A short end chord is part of the cut. Derive its contact
+                    // from the verified coordinates, as for the G3 itself.
+                    auto entry = i - 1;
+                    if (entry > 0 && moves[entry - 1].z > prior.z && onEndChord(moves[entry - 1]))
+                    {
+                        --entry;
+                        points.insert(moves[entry].line, contact(moves[entry]));
+                    }
+                    if (i + 1 < moves.size() && moves[i + 1].z < arc.z && onEndChord(moves[i + 1]))
+                        points.insert(moves[i + 1].line, contact(moves[i + 1]));
+                    // The radial alignment at the lip has one contact point.
+                    if (entry > 0 && blocks.contains(moves[entry - 1].line) && moves[entry - 1].mode == "G1" &&
+                        moves[entry - 1].z == moves[entry].z)
+                        points.insert(moves[entry - 1].line, contact(moves[entry]));
+                }
+                else
+                {
+                    points.insert(prior.line, {prior.z + nose, prior.x / 2});
+                    points.insert(arc.line, {arc.z, arc.x / 2 + nose});
+                }
+                centers.insert(arc.line, center);
+            }
+            continue;
+        }
         for (qsizetype i = 2; i < moves.size(); ++i)
         {
             const auto& approach = moves[i - 2];
@@ -121,12 +169,23 @@ QHash<int, QPointF> chamferContour(const TurningProfile& profile, const Program&
 QPointF TrajectoryCanvas::pathPoint(const ParsedMove& move) const
 {
     const QPointF tip(move.z, move.x / 2.);
-    return programmedTip || chamferPoints.isEmpty() ? tip : chamferPoints.value(move.line, tip);
+    return programmedTip || contactPoints.isEmpty() ? tip : contactPoints.value(move.line, tip);
 }
 
-bool TrajectoryCanvas::hasChamferPath() const
+std::optional<compute::MeridianArc> TrajectoryCanvas::pathArc(const ParsedMove& from, const ParsedMove& to) const
 {
-    if (!program || chamferPoints.isEmpty())
+    if (!to.circle)
+        return {};
+    const auto a = pathPoint(from), b = pathPoint(to);
+    const QPointF tipCenter(to.circle->z, to.circle->r);
+    const auto c = programmedTip ? tipCenter : contactCenters.value(to.line, tipCenter);
+    const compute::Point center{c.x(), c.y()};
+    return compute::MeridianArc{{a.x(), a.y()}, {b.x(), b.y()}, center, to.circle->signedSweepRadians};
+}
+
+bool TrajectoryCanvas::hasContactPath() const
+{
+    if (!program || contactPoints.isEmpty())
         return false;
     // The first cylindrical move can share its start with the preceding chamfer.
     const auto& moves = program->verification.moves;
@@ -134,8 +193,8 @@ bool TrajectoryCanvas::hasChamferPath() const
     {
         const auto& move = moves[i];
         if ((all || activeFrame == move.line || selected.contains(move.line)) && visibleMove(move) &&
-            (chamferPoints.contains(move.line) ||
-             (i && moves[i - 1].tool == move.tool && chamferPoints.contains(moves[i - 1].line))))
+            (contactPoints.contains(move.line) ||
+             (i && moves[i - 1].tool == move.tool && contactPoints.contains(moves[i - 1].line))))
             return true;
     }
     return false;
@@ -147,7 +206,7 @@ void TrajectoryCanvas::showProgrammedTip(bool enabled)
     refresh();
 }
 
-TrajectoryCanvas::TrajectoryCanvas(QWidget* parent) : QWidget(parent)
+TrajectoryCanvas::TrajectoryCanvas(QWidget* parent, WheelZoom mode) : QWidget(parent), wheelZoom(mode)
 {
     setObjectName("trajectoryCanvas");
     setMinimumSize(280, 180);
@@ -159,7 +218,7 @@ Part3D* TrajectoryCanvas::createModel()
 {
     if (model)
         return model;
-    model = new Part3D(this);
+    model = new Part3D(this, wheelZoom);
     model->setObjectName("trajectory3D");
     model->setGeometry(rect());
     model->setFocusPolicy(Qt::StrongFocus);
@@ -237,12 +296,21 @@ QString TrajectoryCanvas::toolMarkerHint(int line) const
     if (!program || !line)
         return {};
     if (analyticNominal)
-        return tr("Показана запрограммированная точка. Габариты державки не показаны.");
+        return tr("Вершина резца показана по координатам УП. Габариты державки не моделируются.");
     for (const auto& m : program->verification.moves)
         if (m.line == line)
         {
+            if (m.circle)
+            {
+                auto hint = programmedTip ? tr("Дуга условной вершины по координатам УП.") :
+                                            tr("Дуга по точке касания резца. Координаты условной вершины доступны в фильтрах.");
+                if (m.mode == "G3")
+                    hint += tr("\nДля расширения за входом проверьте задний угол пластины и зазор до державки. "
+                               "Полная форма державки не моделируется.");
+                return hint;
+            }
             if (const auto* insert = grooveTool(m.tool))
-                return tr("Пластина %1 мм, R%2. По Z от %3 до %4 мм.\nТочка УП задаёт край со стороны +Z. Державка не показана.")
+                return tr("Пластина %1 мм, R%2. По Z от %3 до %4 мм.\nТочка УП задаёт край со стороны +Z. Державка показана условно.")
                     .arg(localized(insert->grooveWidth), localized(insert->noseRadius, 4), localized(m.z),
                          localized(roundTo(m.z - insert->grooveWidth)));
             return tr("Значок инструмента показан условно. Габариты державки не моделируются.");
@@ -265,12 +333,12 @@ QRectF TrajectoryCanvas::zoomArea() const
             continue;
         const auto& a = i && moves[i - 1].tool == b.tool ? moves[i - 1] : b;
         auto area = QRectF(pathPoint(a), pathPoint(b)).normalized().adjusted(-1, -1, 1, 1);
-        if (const auto arc = commandedArc(a, b))
+        if (const auto arc = pathArc(a, b))
         {
             // Keep the immediate straight lands in view when inspecting a
             // small fillet, without letting a distant rapid set the zoom.
             const auto radius = std::hypot(arc->from.z - arc->center.z, arc->from.r - arc->center.r);
-            const auto margin = analyticNominal && activeFrame ? std::clamp(2.2 * radius, 2.4, 8.) : 1.;
+            const auto margin = activeFrame ? std::clamp(2.2 * radius, 2.4, 8.) : 1.;
             area = curveArea(*arc).adjusted(-margin, -margin, margin, margin);
         }
         if (const auto* insert = grooveTool(b.tool))
@@ -295,8 +363,10 @@ FitButton* TrajectoryCanvas::fitButton(QWidget* parent, const QString& name, boo
     else
     {
         button->setAccessibleName(tr("Вписать деталь и траекторию"));
-        button->setToolTip(tr("Вписать деталь и траекторию · двойной щелчок колёсиком\n"
-                              "Сдвиг — зажатое колёсико, вращение в 3D — левая кнопка"));
+        button->setToolTip(tr("Вписать деталь и траекторию · двойной щелчок колёсиком\n") +
+                           (wheelZoom == WheelZoom::Direct
+                                ? tr("Масштаб — колёсико, сдвиг — зажатое колёсико\nВращение в 3D — левая кнопка")
+                                : tr("Масштаб — Ctrl + колёсико, сдвиг — зажатое колёсико")));
     }
     connect(button, &QToolButton::clicked, this, selectionOnly ? &TrajectoryCanvas::fitSelection : &TrajectoryCanvas::resetView);
     return button;
@@ -334,7 +404,7 @@ void TrajectoryCanvas::setProgram(const Parameters& p, const Program& value,
     program = value;
     analyticNominal = std::move(nominal);
     checkPartVisibility = true;
-    chamferPoints = chamferContour(profile, value);
+    contactPoints = contactContour(profile, value, contactCenters);
     grooveTools.clear();
     if (value.verification.ok)
         for (const auto& tool : profile.tools)
@@ -405,7 +475,8 @@ void TrajectoryCanvas::clear()
     }
     program.reset();
     analyticNominal.reset();
-    chamferPoints.clear();
+    contactPoints.clear();
+    contactCenters.clear();
     grooveTools.clear();
     selected.clear();
     activeFrame = 0;
@@ -463,10 +534,17 @@ void TrajectoryCanvas::resizeEvent(QResizeEvent* e)
 }
 namespace
 {
-void drawScale(QPainter& p, QSize size, const SetupMapping& view)
+struct ScaleBar
+{
+    QRectF label;
+    double left, y, pixels, mm;
+    int divisions;
+};
+
+std::optional<ScaleBar> scaleBar(QSize size, const SetupMapping& view)
 {
     if (size.width() < 370 || size.height() < 220 || !(view.scale > 0.))
-        return;
+        return std::nullopt;
     // Keep a round number of physical millimetres as the view zooms.
     const double limit = 124. / view.scale;
     const double decade = std::pow(10., std::floor(std::log10(limit)));
@@ -475,6 +553,16 @@ void drawScale(QPainter& p, QSize size, const SetupMapping& view)
     const int ticks = mm == 2 * decade ? 4 : 5;
     const double left = view.zDirection > 0 ? size.width() - 18 - pixels : 18;
     const double y = size.height() - 17.;
+    const double width = std::max(pixels, 62.);
+    return ScaleBar{{left + (pixels - width) / 2., y - 28, width, 20}, left, y, pixels, mm, ticks};
+}
+
+void drawScale(QPainter& p, QSize size, const SetupMapping& view)
+{
+    const auto bar = scaleBar(size, view);
+    if (!bar)
+        return;
+    const auto& [label, left, y, pixels, mm, ticks] = *bar;
     p.save();
     p.setPen(QPen(muted(), 1.));
     p.drawLine(QPointF(left, y), QPointF(left + pixels, y));
@@ -483,14 +571,13 @@ void drawScale(QPainter& p, QSize size, const SetupMapping& view)
         const double x = left + pixels * i / ticks;
         p.drawLine(QPointF(x, y), QPointF(x, y - (i == 0 || i == ticks ? 7 : 3.5)));
     }
-    const double w = std::max(pixels, 62.);
-    p.drawText(QRectF(left - (w - pixels) / 2., y - 28, w, 20), Qt::AlignCenter, localized(mm) + " мм");
+    p.drawText(label, Qt::AlignCenter, localized(mm) + " мм");
     p.restore();
 }
 
 // The reference point is the virtual front corner. The working edge extends
-// towards negative Z, even after the 3D view is rotated. No holder shape is known.
-void drawGrooveEdge(QPainter& painter, const QTransform& frame, const ProfileTool& insert)
+// towards negative Z, even after the 3D view is rotated.
+QPainterPath drawGrooveTool(QPainter& painter, const QTransform& frame, const ProfileTool& insert)
 {
     const auto w = insert.grooveWidth, r = insert.noseRadius;
     QPainterPath edge(QPointF(-w, r));
@@ -500,44 +587,65 @@ void drawGrooveEdge(QPainter& painter, const QTransform& frame, const ProfileToo
     if (r > 0.)
         edge.arcTo(QRectF(-2 * r, 0., 2 * r, 2 * r), 90., -90.);
 
-    // The neutral edge must not look like a transverse feed. The usable
-    // depth is a translucent guide so the actual moves stay visible.
-    const auto steel = dark() ? QColor("#c1d3e2") : QColor("#42586c");
-    if (insert.reach > r)
+    // Only the cutting edge and usable depth are specified by the tool.
+    // Keep the symbolic holder behind the edge and the NC moves above it.
+    const auto depth = insert.reach;
+    if (depth > r && frame.isInvertible())
     {
-        auto body = edge;
-        body.lineTo(0., insert.reach);
-        body.lineTo(-w, insert.reach);
-        body.closeSubpath();
-        auto fill = steel;
-        fill.setAlpha(40);
-        painter.fillPath(frame.map(body), fill);
-        auto side = steel;
-        side.setAlpha(175);
-        painter.setPen(QPen(side, 1.));
-        for (double z : {-w, 0.})
-            painter.drawLine(frame.map(QPointF(z, r)), frame.map(QPointF(z, insert.reach)));
+        const double left = -.86 * w, right = -.14 * w;
+        const double seat = r + std::min(.58 * w, .6 * (depth - r));
+        const double land = r + .18 * (seat - r);
+        const auto outline = dark() ? QColor("#bec1c4") : QColor("#282b2e");
+        const auto steel = dark() ? QColor("#777a7e") : QColor("#53565a");
+        const auto rim = dark() ? QColor("#9da0a4") : QColor("#777a7e");
+        const auto shadow = dark() ? QColor("#474a4d") : QColor("#323538");
+        painter.save();
+        const QPen border(outline, 1., Qt::SolidLine, Qt::FlatCap, Qt::MiterJoin);
+        const auto facet = [&](QColor fill, const QPolygonF& shape) {
+            painter.setBrush(fill);
+            painter.drawPolygon(frame.map(shape));
+        };
+
+        painter.setPen(border);
+        facet(steel, {{left, seat}, {right, seat}, {right, depth}, {left, depth}});
+        painter.setPen(Qt::NoPen);
+        facet(rim, {{left, seat}, {left + .08 * w, seat}, {left + .08 * w, depth}, {left, depth}});
+        facet(shadow, {{right, seat}, {right - .1 * w, seat}, {right - .1 * w, depth}, {right, depth}});
+
+        // The shoulder starts at the configured maximum groove depth.
+        const double top = depth + .8 * w;
+        painter.setPen(border);
+        facet(steel, {{-w, top - .14 * w}, {left, top}, {2.4 * w, top}, {2.4 * w, depth},
+                      {left, depth}, {-w, depth + .14 * w}});
+        painter.setPen(Qt::NoPen);
+        facet(shadow, {{left, depth}, {2.4 * w, depth}, {2.4 * w, depth + .12 * w}, {left - .12 * w, depth + .12 * w}});
+        facet(rim, {{left, top}, {2.4 * w, top}, {2.4 * w, top - .09 * w}, {left - .09 * w, top - .09 * w}});
+
+        auto plate = edge;
+        plate.lineTo(0., land);
+        plate.lineTo(right, seat);
+        plate.lineTo(left, seat);
+        plate.lineTo(-w, land);
+        plate.closeSubpath();
+        painter.setPen(border);
+        painter.setBrush(QColor("#d99b26"));
+        painter.drawPath(frame.map(plate));
+        painter.setPen(Qt::NoPen);
+        facet(QColor("#986311"), {{0., land}, {right, seat}, {right - .09 * w, seat}, {-.12 * w, land}});
+        facet(QColor("#f5bd4b"), {{-w, land}, {left, seat}, {left + .09 * w, seat}, {-.88 * w, land}});
+        painter.restore();
     }
-    const auto curve = frame.map(edge);
-    painter.setBrush(Qt::NoBrush);
-    painter.setPen(QPen(paper(), 3.7, Qt::SolidLine, Qt::RoundCap));
-    painter.drawPath(curve);
-    painter.setPen(QPen(steel, 2.2, Qt::SolidLine, Qt::RoundCap));
-    painter.drawPath(curve);
+    return frame.map(edge);
 }
 
-// Tool types without a measured outline retain a fixed-size marker.
-void drawToolSymbol(QPainter& painter, const QTransform& plane, QPointF end, const QString& kind, QColor color,
-                    const ProfileTool* groove)
+// The cutting corner (drill point for axial drilling) is the position indicator.
+void drawToolSymbol(QPainter& painter, const QTransform& plane, QPointF end, const QString& kind, QColor color)
 {
     const auto along = plane.map(QPointF(1, 0)) - plane.map(QPointF());
     const auto radial = plane.map(QPointF(0, 1)) - plane.map(QPointF());
     const auto scale = std::max(std::hypot(along.x(), along.y()), std::hypot(radial.x(), radial.y()));
     painter.save();
-    if (groove)
-        drawGrooveEdge(painter, QTransform(along.x(), along.y(), radial.x(), radial.y(), end.x(), end.y()),
-                       *groove);
-    else if (!kind.isEmpty() && kind != "groove" && scale > 1e-6 && std::abs(plane.determinant()) > .085 * scale * scale)
+    if (!kind.isEmpty() && kind != "groove" && scale > 1e-6 && std::abs(plane.determinant()) > .085 * scale * scale)
     {
         const auto z = along / scale, x = radial / scale * (kind == "inner" ? -1. : 1.);
         const QTransform symbol(z.x(), z.y(), x.x(), x.y(), end.x(), end.y());
@@ -559,13 +667,8 @@ void drawToolSymbol(QPainter& painter, const QTransform& plane, QPointF end, con
         {
             shape(steel, {{3, 5}, {5, 15}, {44, 15}, {44, 6}, {13, 6}, {10, 4}});
             shape(color, {{0, 0}, {1, 10}, {12, 12}, {10, 2}});
-            painter.setBrush(edge);
-            painter.drawEllipse(symbol.map(QPointF(6, 6)), 1.7, 1.7);
         }
     }
-    painter.setPen(QPen(QColor("#202329"), 1.2));
-    painter.setBrush(color);
-    painter.drawEllipse(end, 3.6, 3.6);
     painter.restore();
 }
 
@@ -647,7 +750,7 @@ QRectF TrajectoryCanvas::analyticArea() const
         const auto& move = moves[i];
         area |= QRectF(move.z - .5, move.x / 2. - .5, 1., 1.);
         if (i)
-            if (const auto arc = commandedArc(moves[i - 1], move))
+            if (const auto arc = pathArc(moves[i - 1], move))
                 area |= curveArea(*arc).adjusted(-.5, -.5, .5, .5);
     }
     return area.adjusted(-.5, -.5, .5, .5);
@@ -754,15 +857,6 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
         drawWorkOrigin(p, {});
         p.restore();
     }
-    // At a tool change the preceding X is undefined. Show only the first
-    // resolved position, never a connecting line from the previous tool.
-    if (activeFrame)
-        for (qsizetype i = 0; i < moves.size(); ++i)
-        {
-            const auto& m = moves[i];
-            if (m.line == activeFrame && (!i || moves[i - 1].tool != m.tool) && visibleMove(m))
-                drawToolSymbol(p, projection, projection.map(pathPoint(m)), {}, rapidColor(), grooveTool(m.tool));
-        }
     struct Arrow
     {
         QPointF tip, direction;
@@ -771,13 +865,22 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
     QVector<Arrow> arrows;
     const bool light = !dark();
     const auto canvas = paper();
-    const auto activeCircle = analyticNominal && activeFrame
-                              ? std::find_if(moves.cbegin(), moves.cend(), [this](const auto& move) {
-                                    return move.line == activeFrame && move.circle && visibleMove(move);
-                                })
-                              : moves.cend();
-    const bool circularFocus = activeCircle != moves.cend();
-    const auto circleIndex = activeCircle - moves.cbegin();
+    const auto active = activeFrame
+                            ? std::find_if(moves.cbegin(), moves.cend(), [this](const auto& move) {
+                                  return move.line == activeFrame && visibleMove(move);
+                              })
+                            : moves.cend();
+    QPainterPath grooveEdge;
+    if (active != moves.cend())
+        if (const auto* insert = grooveTool(active->tool))
+        {
+            auto frame = projection;
+            const auto corner = pathPoint(*active);
+            frame.translate(corner.x(), corner.y());
+            grooveEdge = drawGrooveTool(p, frame, *insert);
+        }
+    const bool circularFocus = active != moves.cend() && active->circle.has_value();
+    const auto circleIndex = active - moves.cbegin();
     // At some depths the return coincides exactly with an earlier cut.
     // Put the dashes over it, leaving the cut visible through the gaps.
     for (int layer = 0; layer <= (activeFrame ? 4 : 3); ++layer)
@@ -796,7 +899,7 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
                 continue;
             const auto start = projection.map(pathPoint(a));
             const auto end = projection.map(pathPoint(b));
-            const auto arc = commandedArc(a, b);
+            const auto arc = pathArc(a, b);
             const auto arcPath = arc ? projectedCircularArc(*arc, projection) : QPainterPath{};
             const auto stage = blockStages.value(b.line, PathStage::Rough);
             QColor color = rapid ? rapidColor() : stageColor(stage);
@@ -812,7 +915,7 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
             // Retain every visible move and its hit target; visually separate
             // the selected arc from its short leads and the more distant route.
             const bool context = circularFocus && !focused;
-            const bool adjacentCut = context && !rapid && b.tool == activeCircle->tool &&
+            const bool adjacentCut = context && !rapid && b.tool == active->tool &&
                                      (i + 1 == circleIndex || i == circleIndex + 1);
             if (context)
                 color.setAlphaF(adjacentCut ? .56f : .28f);
@@ -846,7 +949,7 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
             }
             // A white outline drawn over the shaded fillet resembles a
             // second path, especially when it crosses the part silhouette.
-            if (solid && !(analyticNominal && (circularFocus || arc)) && (light || focused || (chosen && !rapid)))
+            if (solid && !circularFocus && !arc && (light || focused || (chosen && !rapid)))
             {
                 auto borderPen = pen;
                 borderPen.setWidthF(width + (light && !chosen ? 1.2 : 1.8));
@@ -865,23 +968,14 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
             }
             p.setPen(pen);
             stroke();
-            if (focused && circularFocus)
-            {
-                p.setPen(Qt::NoPen);
-                p.setBrush(color);
-                p.drawEllipse(end, 2.7, 2.7);
-                p.setBrush(Qt::NoBrush);
-            }
-            else if (focused)
-            {
-                const auto& steps = program->transitions;
-                const auto t = std::find_if(steps.cbegin(), steps.cend(), [this](const auto& step)
-                                            { return step.blocks.contains(activeFrame); });
-                drawToolSymbol(p, projection, end, analyticNominal || t == steps.cend() ? QString{} : t->kind,
-                               color, grooveTool(b.tool));
-            }
             if (!analyticNominal)
-                segments.append({start, end, b.line, focused ? 4 : (chosen ? 2 : 0) + (rapid ? 0 : 1)});
+            {
+                const int rank = focused ? 4 : (chosen ? 2 : 0) + (rapid ? 0 : 1);
+                if (arc)
+                    visitArcHitSegments(*arc, projection, [&](QPointF u, QPointF v) { segments.append({u, v, b.line, rank}); });
+                else
+                    segments.append({start, end, b.line, rank});
+            }
             if (activeFrame ? !focused : !showDirections || !chosen)
                 continue;
             if (arc)
@@ -916,6 +1010,25 @@ void TrajectoryCanvas::drawMoves(QPainter& p, const QTransform& projection)
         p.setPen(QPen(arrow.color, 1.3, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
         p.setBrush(Qt::NoBrush);
         p.drawPolyline(QPolygonF{arrow.tip - u * 8 + n * 3.2, arrow.tip, arrow.tip - u * 8 - n * 3.2});
+    }
+    // The first position after a tool change has no incoming segment and
+    // may precede the transition's first block. The verified T still applies.
+    if (!grooveEdge.isEmpty())
+    {
+        p.setBrush(Qt::NoBrush);
+        p.setPen(QPen(paper(), 3.7, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(grooveEdge);
+        p.setPen(QPen(ink(), 2.2, Qt::SolidLine, Qt::RoundCap));
+        p.drawPath(grooveEdge);
+    }
+    else if (active != moves.cend())
+    {
+        const auto& steps = program->transitions;
+        const auto tool = QStringLiteral("T%1").arg(active->tool);
+        const auto step = std::find_if(steps.cbegin(), steps.cend(), [&](const auto& s) { return s.tool == tool; });
+        const auto color = active->mode == "G0" ? rapidColor() : stageColor(blockStages.value(activeFrame, PathStage::Rough));
+        drawToolSymbol(p, projection, projection.map(pathPoint(*active)), step == steps.cend() ? QString{} : step->kind,
+                       color);
     }
     p.restore();
 }
@@ -1005,7 +1118,7 @@ int TrajectoryCanvas::motionAt(QPointF position) const
             if (a.tool != b.tool || (!all && !chosen) || !visibleMove(b))
                 continue;
             const int rank = focused ? 4 : (chosen ? 2 : 0) + (b.mode == "G0" ? 0 : 1);
-            if (const auto arc = commandedArc(a, b))
+            if (const auto arc = pathArc(a, b))
                 visitArcHitSegments(*arc, plane, [&](QPointF from, QPointF to) { consider({from, to, b.line, rank}); });
             else
                 consider({plane.map(pathPoint(a)), plane.map(pathPoint(b)), b.line, rank});
@@ -1060,9 +1173,23 @@ bool TrajectoryCanvas::eventFilter(QObject* object, QEvent* event)
 
 bool TrajectoryCanvas::showMotionToolTip(QEvent* event)
 {
-    if (!analyticNominal || !program)
+    if (!program)
         return false;
     const auto* help = static_cast<QHelpEvent*>(event);
+    if (view && (!solid || !model || model->isHidden()))
+        if (const auto bar = scaleBar(size(), *view))
+        {
+            const auto area = bar->label.adjusted(-4, -2, 4, 12).toAlignedRect();
+            if (area.contains(help->pos()))
+            {
+                const auto hint = tr("Вся шкала — %1 мм\nОдно деление — %2 мм")
+                                      .arg(localized(bar->mm), localized(bar->mm / bar->divisions));
+                QToolTip::showText(help->globalPos(), hint, this, area);
+                return true;
+            }
+        }
+    if (!analyticNominal)
+        return false;
     const int line = motionAt(help->pos());
     if (!line)
     {
@@ -1091,10 +1218,14 @@ bool TrajectoryCanvas::showMotionToolTip(QEvent* event)
 }
 void TrajectoryCanvas::wheelEvent(QWheelEvent* e)
 {
-    if (!program || pressed != Qt::NoButton)
+    const double steps = wheelZoomSteps(*e, wheelZoom);
+    if (!program || pressed != Qt::NoButton || steps == 0. || (solid && model && !model->isHidden()))
+    {
+        e->ignore();
         return;
+    }
     auto& mapping = viewport();
-    const auto next = std::clamp(mapping.scale * std::pow(1.15, e->angleDelta().y() / 120.), .0001, 100.);
+    const auto next = std::clamp(mapping.scale * std::pow(1.15, steps), .0001, 100.);
     mapping.origin = e->position() + (mapping.origin - e->position()) * (next / mapping.scale);
     mapping.scale = next;
     manualViewport = true;

@@ -16,9 +16,23 @@ struct ProfileOutline
 {
     QVector<QPointF> points;
     QStringList surfaces; // Identifies the edge starting at each point.
+    std::vector<compute::OutlineArc> arcs = {};
+    // A cut owns the complete contour under its land ID, including both
+    // walls of a groove. Read the actual outline instead of NC block flags.
+    static QString owner(const QString& edge) { return edge.section('/', 0, 0); }
+    QStringList withEdges(const QStringList& owners) const
+    {
+        QStringList result = owners;
+        for (const auto& edge : surfaces)
+            if (edge.contains('/') && owners.contains(owner(edge)) && !result.contains(edge))
+                result.append(edge);
+        return result;
+    }
     QString selectableSurface(qsizetype i) const
     {
         const auto& id = surfaces[i];
+        if (id.endsWith("/shoulderRadius") || id.endsWith("/boreArc"))
+            return owner(id);
         const bool face = id == "front" || id == "back";
         return face || compute::isSelectableSurface(false, points[i].x(), points[(i + 1) % points.size()].x())
             ? id : QString{};
@@ -37,16 +51,17 @@ inline compute::ProfileGeometry axialProfile(const TurningProfile& profile, bool
         result.reserve(static_cast<std::size_t>(lands.size()));
         for (const auto& land : lands)
             result.push_back({land.id.toStdString(), size(land.diameter), size(land.length),
-                              chamfer(land.frontChamfer), chamfer(land.backChamfer)});
+                              chamfer(land.frontChamfer), chamfer(land.backChamfer), land.shoulderRadius, land.boreArc});
         return result;
     };
     return {includeOutside ? chain(profile.outer) : std::vector<compute::AxialLand>{}, chain(profile.inner),
-            profile.firstEndLeft, profile.derivedBoreId.toStdString()};
+            profile.firstEndLeft, profile.derivedBoreId.toStdString(), profile.blind};
 }
 
 inline ProfileOutline qtOutline(const compute::Outline& outline)
 {
     ProfileOutline result;
+    result.arcs = outline.arcs;
     result.points.reserve(static_cast<qsizetype>(outline.points.size()));
     result.surfaces.reserve(static_cast<qsizetype>(outline.surfaces.size()));
     for (const auto& point : outline.points)
@@ -87,8 +102,15 @@ inline ProfileOutline profileOutline(const TurningProfile& profile, bool calcula
 
 inline ProfileOutline drilledStock(const Parameters& p, const Calculations& c)
 {
+    double fullDepth = c.cutLength;
+    if (p.json().contains("turning"))
+    {
+        const auto profile = profileOf(p);
+        if (profile.blind)
+            fullDepth = profile.boreDepth(true);
+    }
     return geometry_detail::qtOutline(compute::drilledStock(p.n("stockDiameter"), c.boreEntryDiameter, c.stockLength,
-                                                           c.cutLength, c.drillDepth));
+                                                           fullDepth, c.drillDepth));
 }
 
 inline bool drawablePart(const Parameters& p)

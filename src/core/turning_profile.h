@@ -1,5 +1,7 @@
 #pragma once
 #include "model.h"
+#include "compute/axial_profile.h"
+#include "compute/cut_stages.h"
 
 namespace pf
 {
@@ -23,6 +25,8 @@ struct Land
     ProfileSize diameter, length;
     QString name = {};
     Chamfer frontChamfer{}, backChamfer{}; // At the theoretical ends of this land, in chain order.
+    double shoulderRadius = 0; // Concave quarter fillet, owned by the smaller OD.
+    compute::BoreArcSpec boreArc{};
 };
 struct ProfileTool
 {
@@ -57,9 +61,9 @@ struct SurfaceCut
     }
     const QString& toolFor(bool finishing) const
     {
-        return finishing && finishPass && !finishTool.isEmpty() ? finishTool : tool;
+        return compute::cutToolFor(*this, finishing);
     }
-    bool usesTool(const QString& id) const { return tool == id || toolFor(true) == id; }
+    bool usesTool(const QString& id) const { return compute::cutStages(*this, id) != compute::CutStages::None; }
     QStringList assignedTools() const
     {
         return tool == toolFor(true) ? QStringList{tool} : QStringList{tool, finishTool};
@@ -85,8 +89,12 @@ struct TurningProfile
     bool firstEndLeft = false; // Relative to the part drawing. Chains start at the working datum.
     QString leftFaceName, rightFaceName;
     QString derivedBoreId;
+    std::optional<compute::ProfileDrillPoint> blind;
+    double boreDepth(bool calculated = false) const;
     qsizetype derivedBoreIndex() const;
     bool derivedBoreLength(const QString& id) const;
+    bool hasShoulderFillet() const;
+    bool hasBoreArc() const;
     void reverseGeometry();
     void changeFirstEnd(const Parameters&);
     double total(bool calculated = false) const;

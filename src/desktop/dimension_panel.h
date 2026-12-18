@@ -4,6 +4,7 @@
 #include <QPointer>
 #include <QVector>
 
+class QLabel;
 class QScrollArea;
 class QToolButton;
 class QFrame;
@@ -49,6 +50,7 @@ class DimensionPanel : public QWidget
     void visibilityRequested(bool visible);
 
   protected:
+    QLabel* problemLabel;
     void hideEvent(QHideEvent*) override;
     bool eventFilter(QObject*, QEvent*) override;
 

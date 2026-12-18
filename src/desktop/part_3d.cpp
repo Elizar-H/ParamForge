@@ -1,6 +1,7 @@
 #include "part_3d.h"
 #include "core/geometry.h"
 #include "compute/meridian_profile.h"
+#include "compute/shoulder_fillet.h"
 #include "drawing.h"
 #include "theme.h"
 #include <QMatrix4x4>
@@ -220,10 +221,11 @@ struct Part3D::AnalyticOutline
     ProfileOutline outline;
     QVector<Segment> segments;
 
-    static std::unique_ptr<const AnalyticOutline> make(const compute::MeridianProfile& profile)
+    static std::unique_ptr<const AnalyticOutline> make(const compute::MeridianProfile& profile,
+                                                       const TurningProfile* shaft = nullptr)
     {
         if (profile.capability() != compute::MeridianProfileCapability::CertifiedMonotoneSection ||
-            profile.role() == compute::MeridianProfileRole::Aim || profile.outer().empty())
+            (!shaft && profile.role() == compute::MeridianProfileRole::Aim) || profile.outer().empty())
             return {};
         auto result = std::make_unique<AnalyticOutline>();
         double span = profile.length();
@@ -258,7 +260,18 @@ struct Part3D::AnalyticOutline
                 const auto& line = std::get<compute::MeridianLine>(curve);
                 return compute::Point{line.to.z - line.from.z, line.to.r - line.from.r};
             };
-            const auto id = edge.role == compute::MeridianBoundaryRole::Axis ? QString{} : QString::fromStdString(edge.id);
+            auto id = edge.role == compute::MeridianBoundaryRole::Axis ? QString{} : QString::fromStdString(edge.id);
+            if (shaft)
+            {
+                const bool reverse = shaft->outer.first().shoulderRadius == 0;
+                const auto small = shaft->outer[reverse ? 1 : 0].id;
+                if (id == "cad.od.1") id = small;
+                else if (id == "cad.od.2") id = shaft->outer[reverse ? 0 : 1].id;
+                else if (id == "cad.fillet.1") id = small + "/shoulderRadius";
+                else if (id == "cad.shoulder.1") id = small + "/shoulder";
+                else if (edge.role == compute::MeridianBoundaryRole::FrontFace) id = "front";
+                else if (edge.role == compute::MeridianBoundaryRole::BackFace) id = "back";
+            }
             for (int i = 0; i < steps; ++i)
             {
                 const auto first = double(i) / steps, last = double(i + 1) / steps;
@@ -281,6 +294,44 @@ struct Part3D::AnalyticOutline
                 return {};
         if (const auto& closure = profile.axis(); closure && !append(*closure, true))
             return {};
+        result->blendTangencies();
+        return result;
+    }
+
+    static std::unique_ptr<const AnalyticOutline> fromOutline(ProfileOutline outline)
+    {
+        auto result = std::make_unique<AnalyticOutline>();
+        const auto& points = outline.points;
+        auto arc = outline.arcs.begin();
+        for (qsizetype i = 0; i < points.size(); ++i)
+        {
+            const auto a = points[i], b = points[(i + 1) % points.size()];
+            const auto index = static_cast<std::size_t>(i);
+            if (arc == outline.arcs.end() || index < arc->first)
+            {
+                const compute::Point t{b.x() - a.x(), b.y() - a.y()};
+                result->segments.append({t, t, 0.f, 1.f, false});
+                continue;
+            }
+            const QPointF c(arc->center.z, arc->center.r);
+            const auto u = a - c, v = b - c;
+            const auto direction = std::copysign(1., u.x() * v.y() - u.y() * v.x());
+            const auto tangent = [direction](QPointF n)
+            {
+                return compute::Point{-direction * n.y(), direction * n.x()};
+            };
+            const auto n = index - arc->first;
+            result->segments.append({tangent(u), tangent(v), float(n) / arc->count, float(n + 1) / arc->count, true});
+            if (n + 1 == arc->count)
+                ++arc;
+        }
+        result->outline = std::move(outline);
+        result->blendTangencies();
+        return result;
+    }
+
+    void blendTangencies()
+    {
         // The shader darkens t=0 and t=1 as physical rims. A tangent
         // fillet joint has no such rim. Move that endpoint to the interior
         // of the shading range for both complete features, not individual
@@ -294,7 +345,7 @@ struct Part3D::AnalyticOutline
             return scale > 0. && a.z * b.z + a.r * b.r > 0. &&
                    std::abs(a.z * b.r - a.r * b.z) <= 1.e-8 * scale;
         };
-        auto& features = result->segments;
+        auto& features = segments;
         for (qsizetype first = 0; first < features.size();)
         {
             auto last = first;
@@ -309,11 +360,10 @@ struct Part3D::AnalyticOutline
             }
             first = last + 1;
         }
-        return result;
     }
 };
 
-Part3D::Part3D(QWidget* parent) : QOpenGLWidget(parent)
+Part3D::Part3D(QWidget* parent, WheelZoom mode) : QOpenGLWidget(parent), wheelZoom(mode)
 {
     // The projected tool paths share the mesh framebuffer. Painter antialiasing
     // needs multisampling there too. Qt falls back when the driver has no MSAA.
@@ -466,8 +516,9 @@ void Part3D::setSection(bool value)
     dirty = true;
     update();
 }
-void Part3D::setSurfacePicking(bool enabled)
+void Part3D::setSurfacePicking(bool enabled, bool wholeLand)
 {
+    pickingLand = wholeLand;
     if (pickingSurface == enabled)
         return;
     pickingSurface = enabled;
@@ -617,15 +668,28 @@ void Part3D::rebuild()
     surfaceVertices.clear();
     endRims.clear();
     ProfileOutline legacy;
+    std::unique_ptr<const AnalyticOutline> shaft;
     if (!analyticOutline)
     {
         const auto turning = hasProfile(parameters) ? profileOf(parameters) : TurningProfile{};
-        legacy = turning.outer.isEmpty() ? sleeveOutline(parameters, machiningTravel.has_value()) :
+        if (turning.hasShoulderFillet() && !turning.hasBoreArc())
+        {
+            auto exact = compute::filletedShaftMeridian(geometry_detail::axialProfile(turning), machiningTravel.has_value());
+            if (exact && turning.outer.first().shoulderRadius == 0)
+                exact = compute::mirrorMeridianProfile(*exact).profile;
+            if (exact)
+                shaft = AnalyticOutline::make(*exact, &turning);
+        }
+        if (!shaft)
+            legacy = turning.outer.isEmpty() ? sleeveOutline(parameters, machiningTravel.has_value()) :
                  highlightedSurfaces.contains("drill/tip")
                      ? drilledStock(parameters, previewStock ? *previewStock : profileCalculations(parameters, turning)) :
                  profileOutline(turning, machiningTravel.has_value());
+        if (!legacy.arcs.empty())
+            shaft = AnalyticOutline::fromOutline(std::move(legacy));
     }
-    const auto& outline = analyticOutline ? analyticOutline->outline : legacy;
+    const auto* curved = shaft ? shaft.get() : analyticOutline.get();
+    const auto& outline = curved ? curved->outline : legacy;
     const auto& profile = outline.points;
     double length = 0, diameter = 0;
     for (const auto& pt : profile)
@@ -668,13 +732,13 @@ void Part3D::rebuild()
     {
         const auto a = profile[i], b = profile[(i + 1) % profile.size()];
         const auto& id = outline.surfaces[i];
-        if (analyticOutline)
+        if (curved)
         {
             // The virtual axis closes the cut plane, not a revolved surface.
             if (a.y() == 0 && b.y() == 0)
                 continue;
             const auto firstVertex = int(vertices.size());
-            const auto& curve = analyticOutline->segments[i];
+            const auto& curve = curved->segments[i];
             const auto normal = [&](compute::Point t, QPointF radial)
             {
                 return QVector3D(axialSign * float(-t.r), float(t.z * radial.x()), float(t.z * radial.y()));
@@ -693,7 +757,16 @@ void Part3D::rebuild()
                     vertices << a0 << b1 << a1;
             }
             if (!id.isEmpty())
-                surfaceVertices.insert(id, {firstVertex, int(vertices.size()) - firstVertex});
+            {
+                const auto range = std::pair{firstVertex, int(vertices.size()) - firstVertex};
+                surfaceVertices.insert(id, range);
+            }
+            if (id == "front" || id == "back")
+            {
+                auto& rim = endRims[id];
+                for (const auto& sample : ring)
+                    rim.append(point(a.y() > b.y() ? a : b, sample));
+            }
             continue;
         }
         if (!id.isEmpty())
@@ -852,7 +925,11 @@ QString Part3D::surfaceAt(QPointF position) const
     }
     for (auto it = surfaceVertices.cbegin(); it != surfaceVertices.cend(); ++it)
         if (hit >= it->first && hit < it->first + it->second)
+        {
+            if (pickingLand)
+                return ProfileOutline::owner(it.key());
             return it.key().endsWith("/shoulder") ? QString{} : it.key();
+        }
     return {};
 }
 bool Part3D::setupInView() const
@@ -931,11 +1008,21 @@ void Part3D::paintGL()
         const auto accent = accentColor();
         shader.setUniformValue("color", QVector3D(accent.redF(), accent.greenF(), accent.blueF()));
         glDepthFunc(GL_EQUAL);
-        for (const auto& id : highlightedSurfaces)
+        const auto highlight = [&](const QString& id)
         {
             const auto [first, last] = surfaceVertices.equal_range(id);
             for (auto it = first; it != last; ++it)
                 glDrawArrays(GL_TRIANGLES, it->first, it->second);
+        };
+        for (const auto& id : highlightedSurfaces)
+        {
+            highlight(id);
+            if (!id.contains('/'))
+            {
+                for (const auto* suffix : {"/shoulderRadius", "/boreArc"})
+                    if (!highlightedSurfaces.contains(id + suffix))
+                        highlight(id + suffix);
+            }
         }
         glDepthFunc(GL_LESS);
     }
@@ -1159,8 +1246,7 @@ void Part3D::mouseReleaseEvent(QMouseEvent* e)
 }
 void Part3D::wheelEvent(QWheelEvent* e)
 {
-    // Touchpads report distances in screen pixels; wheels report eighths of a degree.
-    const auto steps = e->pixelDelta().isNull() ? e->angleDelta().y() / 120.f : e->pixelDelta().y() / 40.f;
+    const auto steps = float(wheelZoomSteps(*e, wheelZoom));
     if (steps == 0)
     {
         e->ignore();

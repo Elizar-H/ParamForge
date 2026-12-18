@@ -19,7 +19,7 @@ struct MeasureGroups
     }
     bool empty() const { return diameters.isEmpty() && lengths.isEmpty(); }
 };
-QVector<SectionDimension> profileMeasures(const TurningProfile&, MeasureGroups&, const QString& focus = {});
+QVector<SectionDimension> profileMeasures(const TurningProfile&, MeasureGroups&, bool individual = false);
 QString surfaceDimensions(const TurningProfile&, const Land&, bool showLimits);
 QVector<DimensionLabel> collectCommonLimits(QVector<SectionDimension>&, const QFontMetrics&, QRectF header);
 } // namespace pf::ui

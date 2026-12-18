@@ -15,6 +15,13 @@ enum class MotionMode
 {
     Rapid,
     Linear,
+    ShoulderFillet, // Clockwise 90° in Z/R, tangent to the preceding OD and the following shoulder.
+    BoreArc, // Counterclockwise minor arc across the crown of the bore in Z/R.
+};
+struct NcArcCenter
+{
+    double z, r; // Commanded point coordinates. R is physical, even in diameter programming.
+    bool operator==(const NcArcCenter&) const = default;
 };
 struct NcMotion
 {
@@ -24,6 +31,7 @@ struct NcMotion
     std::string transition;
     std::optional<double> feed;
     double rpm = 0;
+    std::optional<NcArcCenter> center = {};
     bool operator==(const NcMotion&) const = default;
 };
 enum class NcInstructionKind

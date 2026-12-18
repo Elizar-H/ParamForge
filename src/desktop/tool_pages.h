@@ -3,7 +3,6 @@
 #include <QWidget>
 
 class QTreeWidget;
-class QToolButton;
 class QStackedLayout;
 class QLabel;
 
@@ -16,22 +15,6 @@ struct ToolLabel
     int corrector;
 };
 QHash<QString, ToolLabel> toolLabels(const Parameters&);
-
-// The project owns its tool copies. The library only provides templates.
-class ToolPages final : public QWidget
-{
-    Q_OBJECT
-  public:
-    ToolPages(QWidget* editor, QWidget* parent, QWidget* library);
-    void showEditor();
-    void showCatalog();
-    void restoreCatalog(QWidget* catalog);
-    bool browsing() const;
-  Q_SIGNALS:
-    void browsingChanged();
-  private:
-    QToolButton *list, *catalogTab;
-};
 
 // In the fixed-role sleeve editor, show actual NC references below the three roles.
 class ProgramTools final : public QWidget

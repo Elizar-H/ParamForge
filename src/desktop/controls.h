@@ -1,4 +1,5 @@
 #pragma once
+#include "drawing.h"
 #include <QComboBox>
 #include <QPushButton>
 #include <QSizeGrip>
@@ -85,6 +86,8 @@ class DrawingToolbar final : public QWidget
         : DrawingToolbar(prefix, model, parent)
     {
         drawing->setToolbarSize(size());
+        drawing->setDimensionMode(dimensionMode());
+        connect(this, &DrawingToolbar::dimensionModeChanged, drawing, &Sheet::setDimensionMode);
         connect(fit, &QToolButton::clicked, drawing, [this, drawing] {
             if (flat->isChecked())
             {
@@ -108,6 +111,7 @@ class DrawingToolbar final : public QWidget
   Q_SIGNALS:
     void modeChanged(int index);
     void tolerancesChanged(bool);
+    void dimensionModeChanged(DimensionMode);
     void sizeChanged(QSize size);
 
   protected:
@@ -118,7 +122,8 @@ class DrawingToolbar final : public QWidget
     DrawingToolbar(const QString& prefix, Part3D* model, QWidget* parent);
     QToolButton *flat = nullptr, *solid = nullptr;
     QToolButton *deviations, *fit;
-    QMenu* solidOptions;
+    QMenu *flatOptions, *solidOptions;
+    DimensionMode dimensionMode() const;
     QAction *tolerances, *section;
     bool manualSection = false;
     bool drawingAvailable = true;

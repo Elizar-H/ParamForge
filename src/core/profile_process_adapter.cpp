@@ -139,6 +139,13 @@ Error formatProfileProcessIssue(const Parameters& p, const TurningProfile& pr, c
     case Reason::OutsideAllowance:
         return {"stockDiameter", "Наружного припуска недостаточно для " +
                     pr.label(pr.outer.at(static_cast<qsizetype>(issue.outerLand)).id) + "."};
+    case Reason::BlindBoreStock:
+        return {"stockBore", "Для глухого отверстия выберите сплошную заготовку."};
+    case Reason::BlindBoreSetup:
+        return {"front", "Для глухого отверстия выберите первым торец с открытым входом под сверление."};
+    case Reason::BlindBoreDrill:
+        return {"drill", QString("Для дна глухого отверстия нужно сверло Ø%1 с углом при вершине %2°.")
+                    .arg(localized(issue.required), localized(issue.auxiliary))};
     case Reason::MissingDrill:
         return {"drill", "Для сплошного прутка выберите сверло."};
     case Reason::NoBoringAllowanceAfterDrill:
@@ -214,6 +221,8 @@ Error formatProfileProcessIssue(const Parameters& p, const TurningProfile& pr, c
             .arg(cut().fixedRpm).arg(localized(issue.available)));
     case Reason::CuttingConditions:
         return labelledCut("проверьте глубину прохода, подачи и скорость.");
+    case Reason::FinishFeed:
+        return labelledCut("задайте чистовую подачу от 0,001 до 10 мм/об.");
     case Reason::SetupFit:
     {
         const auto& step = cut();
@@ -290,12 +299,12 @@ ProfileProcessReview appendProfileProcessIssues(const Parameters& p, const Turni
     {
         errors.append(formatProfileProcessIssue(p, pr, result.stock, issue));
     };
-    compute::visitProfileParameterIssues(input, report);
+    const auto model = makeProfilePlanModel(pr);
+    compute::visitProfileParameterIssues(model, input, report);
     if (metadata)
         metadata();
     compute::visitProfileSpeedLimitIssues(input, report);
     result.stock = profileCalculations(p, pr);
-    const auto model = makeProfilePlanModel(pr);
     const auto stock = makeProfileStock(result.stock);
     compute::visitProfileStockIssues(model, input, stock, report);
     compute::visitProfileToolIssues(model, input, report,

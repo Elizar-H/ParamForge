@@ -1,4 +1,5 @@
 #include "verifier.h"
+#include "native_plan_adapter.h"
 #include "card_additions.h"
 #include "compute/nc_verify.h"
 #include "engine.h"
@@ -186,10 +187,12 @@ static Verification verifyProgramImpl(const QString& text, const Parameters& p, 
             const auto& move = instruction.motion;
             const auto mode = move.mode == "G0" ? compute::MotionMode::Rapid :
                               move.mode == "G1" ? compute::MotionMode::Linear :
+                              move.mode == "G2" ? compute::MotionMode::ShoulderFillet :
+                              move.mode == "G3" ? compute::MotionMode::BoreArc :
                                                   static_cast<compute::MotionMode>(-1);
-            // A non-G0/G1 expectation must not silently turn into a valid mode.
+            // An unsupported expectation must not silently turn into a valid mode.
             expected.push_back({compute::NcInstructionKind::Motion,
-                                {move.x, move.z, mode, move.transition.toStdString(), move.feed, move.rpm}});
+                                {move.x, move.z, mode, move.transition.toStdString(), move.feed, move.rpm, move.center}});
         }
     }
 
@@ -219,8 +222,7 @@ static Verification verifyProgramImpl(const QString& text, const Parameters& p, 
     for (const auto& message : verified.errors)
         result.errors.append(QString::fromUtf8(message.data(), static_cast<qsizetype>(message.size())));
     for (const auto& move : verified.moves)
-        result.moves.append({move.x, move.z, move.mode == compute::MotionMode::Rapid ? "G0" : "G1",
-                             move.line, move.physicalLine, move.tool, move.feed, move.rpm});
+        result.moves.append(desktopParsedMove(move));
     result.cutMinutes = verified.cutMinutes;
     result.ok = verified.ok;
     return result;

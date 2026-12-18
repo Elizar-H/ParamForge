@@ -390,10 +390,14 @@ void RouteList::setProject(const Project* result)
                 {
                     if (step.surface.isEmpty() || step.blocks.isEmpty() || step.rpm <= 0)
                         continue;
-                    auto& s = speeds[step.surface];
-                    s.low = s.low ? std::min(s.low, int(step.rpm)) : int(step.rpm);
-                    s.high = std::max(s.high, int(step.rpm));
-                    s.details << step.id + "   " + spindleHint(shape, step, result->parameters.n("rpmMax"));
+                    const auto hint = step.id + "   " + spindleHint(shape, step, result->parameters.n("rpmMax"));
+                    for (const auto& id : step.coveredSurfaces())
+                    {
+                        auto& s = speeds[id];
+                        s.low = s.low ? std::min(s.low, int(step.rpm)) : int(step.rpm);
+                        s.high = std::max(s.high, int(step.rpm));
+                        s.details << hint;
+                    }
                 }
     }
     updateSpeeds();

@@ -33,8 +33,9 @@ enum class ProfileProcessReason
     ToolNumber, DuplicateToolNumber, Corrector, DrillToolType, DrillDiameter, DrillAngle, DrillReach,
     ToolNoseRadius, BoringMinimumOpening, BoringReach, InternalGrooveTool, GrooveWidth, GrooveReach,
     DuplicateOrUnknownCut, NoAccessibleSetup, FacingOrSetupOrder, MissingCutTool, MissingFinishTool,
-    FixedRpmLimit, CuttingConditions, SetupFit, GrooveTooNarrow, NoFlatGrooveEdge,
+    FixedRpmLimit, CuttingConditions, FinishFeed, SetupFit, GrooveTooNarrow, NoFlatGrooveEdge,
     GrooveInsufficientDepth, BlockedBoreTool, IncompleteRoute,
+    BlindBoreStock, BlindBoreSetup, BlindBoreDrill,
 };
 
 inline constexpr std::size_t NoProfileProcessIndex = std::numeric_limits<std::size_t>::max();
@@ -58,7 +59,7 @@ struct ProfileProcessIssue
 using ProfileProcessSink = std::function<void(const ProfileProcessIssue&)>;
 using ProfileToolMetadataRejected = std::function<bool(std::size_t)>;
 
-void visitProfileParameterIssues(const ProfileProcessInput&, const ProfileProcessSink&);
+void visitProfileParameterIssues(const ProfilePlanModel&, const ProfileProcessInput&, const ProfileProcessSink&);
 // Report the integral requirement before evaluating a potentially malformed fixture.
 void visitProfileSpeedLimitIssues(const ProfileProcessInput&, const ProfileProcessSink&);
 void visitProfileStockIssues(const ProfilePlanModel&, const ProfileProcessInput&, const ProfileSetup&,

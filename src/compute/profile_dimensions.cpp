@@ -9,6 +9,8 @@ namespace pf::compute
 {
 std::optional<std::size_t> closingBoreIndex(const ProfileGeometry& profile)
 {
+    if (profile.blind)
+        return {};
     return detail::findDerivedBoreIndex(profile.inner.size(), profile.firstEndLeft, !profile.derivedBoreId.empty(),
         [&](std::size_t i) { return profile.inner[i].id == profile.derivedBoreId; });
 }
@@ -115,7 +117,7 @@ bool editorAllowsNominalProfile(const ProfileGeometry& profile)
     for (const auto& od : profile.outer)
     {
         const double end = roundTo(a + od.length.nominal);
-        double b = 0;
+        double b = profile.blind && profile.firstEndLeft ? roundTo(axialTotal(profile) - boreDepth(profile)) : 0.;
         for (const auto& bore : profile.inner)
         {
             const double last = roundTo(b + bore.length.nominal);

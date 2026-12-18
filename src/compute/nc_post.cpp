@@ -1,4 +1,5 @@
 #include "nc_post.h"
+#include "nc_circular_candidate.h"
 #include "sha256.h"
 #include "wire_number.h"
 
@@ -34,6 +35,9 @@ std::string_view motionCode(MotionMode mode)
         return "G0";
     case MotionMode::Linear:
         return "G1";
+    case MotionMode::ShoulderFillet:
+    case MotionMode::BoreArc:
+        break; // Requires an explicit center and a preceding full G1.
     }
     throw std::invalid_argument("Неподдерживаемый режим движения в плане обработки.");
 }
@@ -94,6 +98,34 @@ void appendBlank(std::string& text, const NcBlank& blank)
     appendLine(text, line);
 }
 
+std::string circularBlock(bool siemens, const ArcPostEpoch& epoch, const NcMotion* prior, const NcMotion& move)
+{
+    if (!prior || prior->mode != MotionMode::Linear || prior->transition != move.transition ||
+        !move.feed || move.feed != prior->feed || move.rpm != epoch.rpm || move.rpm != prior->rpm)
+        throw std::invalid_argument("Перед дугой нужен линейный проход тем же инструментом и с тем же режимом.");
+    const auto from = exactXzTickPoint(prior->z, prior->x / 2), to = exactXzTickPoint(move.z, move.x / 2);
+    const bool bore = move.mode == MotionMode::BoreArc;
+    if (!from || !to || from->z <= to->z || bore != move.center.has_value() ||
+        (!bore && from->z - to->z != to->r - from->r))
+        throw std::invalid_argument("Проверьте координаты начала и конца дуги.");
+    auto center = XzTickPoint{from->z, to->r};
+    if (bore)
+    {
+        const auto c = exactXzTickPoint(move.center->z, move.center->r);
+        if (!c || c->z >= from->z || c->z <= to->z || c->r >= from->r || c->r >= to->r)
+            throw std::invalid_argument("Проверьте положение центра внутренней дуги.");
+        center = *c;
+    }
+    const auto dialect = siemens ? XzArcContract::Siemens840Dsl491RelativeIK : XzArcContract::Axioma67014RelativeIK;
+    const QualifiedArcPostState state{dialect, epoch, ArcPostStart{*from, *from, epoch}};
+    const NcCircularCut cut{*from, *to, center, bore ? ArcSense::Ccw : ArcSense::Cw, ArcExtent::Minor,
+                            move.transition, *move.feed, epoch.rpm};
+    auto block = encodeCandidateCircularBlock(state, cut);
+    if (auto* encoded = std::get_if<ArcCandidateBlock>(&block))
+        return std::move(encoded->words);
+    throw std::invalid_argument("Невозможно точно записать дугу в выбранной системе ЧПУ.");
+}
+
 NcPostedProgram programBody(const NcPlan& plan, const NcDisplayTargets& c, bool siemens)
 {
     NcPostedProgram p;
@@ -128,6 +160,8 @@ NcPostedProgram programBody(const NcPlan& plan, const NcDisplayTargets& c, bool 
     }
 
     int n = 0;
+    ArcPostEpoch epoch{plan.setup.id};
+    const NcMotion* previous = nullptr;
     for (const auto& i : plan.instructions)
     {
         std::string code;
@@ -149,6 +183,7 @@ NcPostedProgram programBody(const NcPlan& plan, const NcDisplayTargets& c, bool 
             code = "M5";
             break;
         case NcInstructionKind::Tool:
+            epoch = {plan.setup.id, epoch.coordinateEpoch + 1, i.tool, i.corrector, 0};
             code = "T" + std::to_string(i.tool) + " D" + std::to_string(i.corrector) + (siemens ? "" : " M66");
             break;
         case NcInstructionKind::GeometryOffset:
@@ -163,6 +198,7 @@ NcPostedProgram programBody(const NcPlan& plan, const NcDisplayTargets& c, bool 
             code = "G0 Z" + ncNumber(i.value);
             break;
         case NcInstructionKind::Speed:
+            epoch.rpm = i.value > 0 && i.value <= std::numeric_limits<int>::max() ? static_cast<int>(i.value) : 0;
             code = "S" + ncNumber(i.value) + " M3";
             break;
         case NcInstructionKind::FeedPerRevolution:
@@ -176,6 +212,11 @@ NcPostedProgram programBody(const NcPlan& plan, const NcDisplayTargets& c, bool 
             break;
         case NcInstructionKind::Motion:
             requireFinite(i.motion.rpm);
+            if (i.motion.mode == MotionMode::ShoulderFillet || i.motion.mode == MotionMode::BoreArc)
+            {
+                code = circularBlock(siemens, epoch, previous, i.motion);
+                break;
+            }
             code = std::string(motionCode(i.motion.mode)) + " X" + ncNumber(i.motion.x) + " Z" +
                    ncNumber(i.motion.z);
             if (i.motion.feed)
@@ -184,6 +225,7 @@ NcPostedProgram programBody(const NcPlan& plan, const NcDisplayTargets& c, bool 
         default:
             throw std::invalid_argument("Неподдерживаемая команда в плане обработки.");
         }
+        previous = i.kind == NcInstructionKind::Motion ? &i.motion : nullptr;
         if (n > std::numeric_limits<int>::max() - 10)
             throw std::invalid_argument("Слишком много блоков для нумерации УП.");
         n += 10;

@@ -75,8 +75,10 @@ void CoreTests::offlineArcQualificationPublishesWholeVerifiedKit()
     QVERIFY(cad.analyticProfile && cad.analyticPreview);
     QVERIFY(std::abs(c::meridianVolume(*cad.analyticProfile) -
         std::numbers::pi * (37346.625 - 21.9375 * std::numbers::pi)) < 1.e-7);
-    // Normal part import cannot reach the offline receipt or legacy kit export.
-    QVERIFY_THROWS_EXCEPTION(pf::StepGeometryError, pf::importStep(fixture));
+    // The automatic raw-stock job must not manufacture a pre-turned qualification receipt.
+    const auto ordinary = pf::generate(pf::importStep(fixture));
+    QVERIFY(ordinary.ok() && !ordinary.project->analyticMachining);
+    QVERIFY(ordinary.project->programs.front().text.contains(" K0 "));
 
     const auto artifactParent = qEnvironmentVariable("PARAMFORGE_RETAIN_OFFLINE_QA");
     QTemporaryDir temp(artifactParent.isEmpty() ? QDir::temp().filePath("offline-arc-XXXXXX") :

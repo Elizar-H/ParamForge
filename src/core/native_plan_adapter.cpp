@@ -40,6 +40,8 @@ QString desktopMode(compute::MotionMode mode)
     {
     case compute::MotionMode::Rapid: return QStringLiteral("G0");
     case compute::MotionMode::Linear: return QStringLiteral("G1");
+    case compute::MotionMode::ShoulderFillet: return QStringLiteral("G2");
+    case compute::MotionMode::BoreArc: return QStringLiteral("G3");
     }
     throw std::invalid_argument("Неподдерживаемый режим движения в плане обработки.");
 }
@@ -71,12 +73,22 @@ Transition desktopTransition(const compute::PlannedTransition& t)
         .endChamfer = t.endChamfer,
         .axialAllowance = t.axialAllowance,
     };
+    for (const auto& id : t.sharedSurfaces)
+        result.sharedSurfaces.append(fromNative(id));
     result.strokes.reserve(static_cast<qsizetype>(t.strokes.size()));
     for (const auto& stroke : t.strokes)
         result.strokes.append({stroke.coordinate, stroke.moveCount, stroke.cutMinutes});
     return result;
 }
 } // namespace
+
+ParsedMove desktopParsedMove(const compute::NcParsedMotion& m)
+{
+    ParsedMove result{m.x, m.z, desktopMode(m.mode), m.line, m.physicalLine, m.tool, m.feed, m.rpm};
+    if (m.circle)
+        result.circle = ParsedCircularArc{m.circle->z, m.circle->r, m.circle->signedSweepRadians};
+    return result;
+}
 
 Plan desktopPlan(const compute::PlannedSetup& native)
 {
@@ -102,7 +114,7 @@ Plan desktopPlan(const compute::PlannedSetup& native)
         if (instruction.kind == compute::NcInstructionKind::Motion)
         {
             const auto& m = instruction.motion;
-            i.motion = {m.x, m.z, desktopMode(m.mode), fromNative(m.transition), 0, m.feed, m.rpm};
+            i.motion = {m.x, m.z, desktopMode(m.mode), fromNative(m.transition), 0, m.feed, m.rpm, m.center};
         }
         result.instructions.append(std::move(i));
     }

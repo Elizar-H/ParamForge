@@ -193,7 +193,7 @@ Parameters materializeProfileParameters(const Parameters& original, const Turnin
     auto pr = raw;
     const auto& prepared = *result.normalized;
     const auto& geometry = prepared.model.geometry;
-    if (pr.firstEndLeft != geometry.firstEndLeft || pr.derivedBoreId.toStdString() != geometry.derivedBoreId)
+    if (pr.blind != geometry.blind || pr.firstEndLeft != geometry.firstEndLeft || pr.derivedBoreId.toStdString() != geometry.derivedBoreId)
         throw std::logic_error("Рабочий торец или замыкающая ступень не соответствуют исходному профилю.");
     copyResolvedChain(pr.outer, geometry.outer);
     copyResolvedChain(pr.inner, geometry.inner, compute::closingBoreIndex(geometry));

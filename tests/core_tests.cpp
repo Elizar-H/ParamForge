@@ -21,6 +21,7 @@
 #include <cmath>
 #include <limits>
 #include "test_word_xml.h"
+#include "step_samples.h"
 #include <random>
 #include <stdexcept>
 
@@ -58,12 +59,16 @@ class CoreTests final : public QObject
                     const auto i = location.value(step.blocks[start++], -1);
                     QVERIFY(i >= 0);
                     const auto& move = moves[i];
-                    if (move.mode != "G1")
+                    if (move.mode == "G0")
                         continue;
                     QVERIFY(i > 0 && move.feed && move.rpm);
                     const auto& previous = moves[i - 1];
                     reached |= (step.kind == "face" || step.kind == "drill" ? move.z : move.x) == stroke.coordinate;
-                    measured += std::hypot((move.x - previous.x) / 2, move.z - previous.z) / (*move.feed * *move.rpm);
+                    QVERIFY((move.mode == "G1" && !move.circle) || ((move.mode == "G2" || move.mode == "G3") && move.circle));
+                    const double length = move.circle ? std::abs(move.circle->signedSweepRadians) *
+                        std::hypot(previous.z - move.circle->z, previous.x / 2 - move.circle->r) :
+                        std::hypot((move.x - previous.x) / 2, move.z - previous.z);
+                    measured += length / (*move.feed * *move.rpm);
                 }
                 QVERIFY(reached);
                 QVERIFY(std::abs(stroke.cutMinutes - measured) < 1.e-9);
@@ -74,6 +79,13 @@ class CoreTests final : public QObject
         }
     }
   private Q_SLOTS:
+    void hollowShaftBoreArc();
+    void editedBoreArcs();
+    void blindShaftBoreArc();
+    void automaticFilletedShaft();
+    void translatedFilletedShaft();
+    void filletPassesAndSetups();
+    void sphereWithBlendsIsNotAShoulder();
     void analyticStepPreviewCannotRelease();
     void fullAnalyticStepCannotRelease();
     void analyticStepCopyPreservesExactCurve();
@@ -265,14 +277,43 @@ class CoreTests final : public QObject
         QCOMPARE(shaft->total(), 113.);
     }
 
+    void bundledModelsGenerateWithDefaults()
+    {
+        const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
+        const QStringList examples{
+            "Модели/Трёхступенчатый вал.step",
+            "Модели/Втулка с расточкой 28 мм.step",
+            "Модели/Наружное точение/Приводной вал 148 с двумя фасками.step",
+            "Модели/Наружное точение/Вал 70 с галтелью R1,5.step",
+            "Модели/Наружное точение/Вал 124 с двумя канавками.step",
+            "Модели/Расточка/Втулка с двумя внутренними уступами и канавкой.step",
+            "Модели/Расточка/Втулка с расточками с двух торцов.step",
+            "Модели/Расточка/Полый вал 118 с внутренней дугой R25.step",
+            "Модели/Расточка/Вал 118 с глухой расточкой 64 и дугой R25.step"};
+        for (const auto& path : examples)
+        {
+            QVERIFY2(QFileInfo::exists(root.filePath(path)), qPrintable(path));
+            auto parameters = pf::importStep(root.filePath(path));
+            for (const auto* controller : {"sinumerik840dsl", "axioma"})
+            {
+                parameters.set("controller", controller);
+                const auto result = pf::generate(parameters);
+                QVERIFY2(result.ok(), qUtf8Printable(path + " / " + controller +
+                         (result.errors.empty() ? QString() : " / " + result.errors.first().message)));
+                QCOMPARE(result.project->programs.size(), 2);
+                for (const auto& program : result.project->programs)
+                    QVERIFY2(program.verification.ok, qPrintable(path));
+            }
+        }
+    }
+
     void sampleShouldersStayAtTheirCoordinates()
     {
-        const QDir folder(QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir().filePath("Модели"));
-        const auto files = folder.entryList({"*.step"}, QDir::Files);
+        const auto files = turningSamples(QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir());
         QVERIFY(!files.isEmpty());
-        for (const auto& file : files)
+        for (const auto& [file, path] : files.asKeyValueRange())
         {
-            auto profile = pf::profileOf(pf::importStep(folder.filePath(file)));
+            auto profile = pf::profileOf(pf::importStep(path));
             for (int end = 0; end < 2; ++end)
             {
                 if (end)
@@ -286,7 +327,7 @@ class CoreTests final : public QObject
                         const auto& land = chain->at(i);
                         if (profile.derivedBoreLength(land.id))
                             continue;
-                        const bool start = chain == &profile.inner && i > profile.derivedBoreIndex();
+                        const bool start = chain == &profile.inner && (profile.blind ? profile.firstEndLeft : i > profile.derivedBoreIndex());
                         const bool freeEnd = chain == &profile.outer && i == chain->size() - 1;
                         const int moved = start ? i - 1 : i;
                         for (double delta : {-.1, .1})
@@ -301,8 +342,12 @@ class CoreTests final : public QObject
                                     const auto& original = before->at(j);
                                     z += original.length.nominal;
                                     after += next->land(original.id)->length.nominal;
-                                    const bool changed = (chain == before && j == moved) || (freeEnd && j == before->size() - 1);
-                                    QCOMPARE(pf::roundTo(after - z), changed ? (start ? -delta : delta) : 0.);
+                                    const bool movedBack = freeEnd && (!profile.blind || before == &profile.outer) &&
+                                                           j == before->size() - 1;
+                                    const double expected = moved < 0 && before == chain ? delta
+                                        : chain == before && j == moved ? (start ? -delta : delta)
+                                        : movedBack ? delta : 0.;
+                                    QCOMPARE(pf::roundTo(after - z), expected);
                                 }
                             }
                         }
@@ -433,6 +478,97 @@ class CoreTests final : public QObject
             check(415);
             p.set("rpmMax", 300.);
             check(300);
+        }
+    }
+
+    void profileFeedFollowsActiveStage()
+    {
+        auto p = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        auto profile = pf::profileOf(p);
+        for (auto& cut : profile.cuts)
+        {
+            cut.finishPass = false;
+            cut.finishFeed = 0;
+        }
+        for (const auto& controller : {"sinumerik840dsl", "axioma"})
+        {
+            p.set("controller", controller);
+            p.set("turning", profile.json());
+            const auto result = pf::generate(p);
+            QVERIFY2(result.ok(), result.errors.isEmpty() ? "No project" : qPrintable(result.errors.first().message));
+            const auto& job = *result.project;
+            QCOMPARE(job.programs.size(), 2);
+            for (const auto& program : job.programs)
+            {
+                QVERIFY(pf::verify(program.text, job.parameters, program.setup).ok);
+                for (const auto& t : program.transitions)
+                {
+                    QVERIFY(!t.finishing);
+                    QVERIFY(t.feed > 0);
+                }
+            }
+
+            auto dormant = profile;
+            for (auto& cut : dormant.cuts)
+            {
+                cut.finishFeed = .163;
+                cut.finishTool = "unused-tool";
+            }
+            auto stored = p;
+            stored.set("finishAllowance", 0.);
+            stored.set("turning", dormant.json());
+            const auto other = pf::generate(stored);
+            QVERIFY(other.ok());
+            QCOMPARE(pf::profileOf(other.project->parameters).cuts.first().finishFeed, .163);
+            QCOMPARE(pf::profileOf(other.project->parameters).cuts.first().finishTool, QString("unused-tool"));
+            QCOMPARE(other.project->id, job.id);
+            QCOMPARE(other.project->ncRevision, job.ncRevision);
+            QCOMPARE(other.project->programs, job.programs);
+
+            auto mixed = profile;
+            auto& first = mixed.cuts.front();
+            first.finishPass = true;
+            p.set("turning", mixed.json());
+            const auto invalid = pf::generate(p);
+            QVERIFY(!invalid.project);
+            QCOMPARE(invalid.errors.size(), 1);
+            QCOMPARE(invalid.errors.first().field, first.surface);
+            QVERIFY(invalid.errors.first().message.contains("чистовую подачу"));
+            first.finishFeed = .117;
+            p.set("turning", mixed.json());
+            const auto valid = pf::generate(p);
+            QVERIFY(valid.ok());
+            int finishing = 0;
+            for (const auto& program : valid.project->programs)
+                for (const auto& t : program.transitions)
+                    if (t.finishing)
+                    {
+                        QCOMPARE(t.surface, first.surface);
+                        QCOMPARE(t.feed, .117);
+                        ++finishing;
+                    }
+            QCOMPARE(finishing, 1);
+            QVERIFY(valid.project->ncRevision != job.ncRevision);
+            first.finishFeed = .118;
+            p.set("turning", mixed.json());
+            const auto changed = pf::generate(p);
+            QVERIFY(changed.ok());
+            QVERIFY(valid.project->ncRevision != changed.project->ncRevision);
+
+            first.fixedRpm = 320;
+            p.set("turning", mixed.json());
+            const auto fixed = pf::generate(p);
+            QVERIFY(fixed.ok());
+            first.speed = 0;
+            mixed.drilling.speed = 35;
+            p.set("turning", mixed.json());
+            const auto ignored = pf::generate(p);
+            QVERIFY(ignored.ok());
+            QCOMPARE(fixed.project->ncRevision, ignored.project->ncRevision);
+            QCOMPARE(fixed.project->programs, ignored.project->programs);
+            first.fixedRpm = 0;
+            p.set("turning", mixed.json());
+            QVERIFY(!pf::generate(p).ok());
         }
     }
 
@@ -828,7 +964,7 @@ class CoreTests final : public QObject
     void shaftChamfersLeadIntoFinishContour()
     {
         const auto folder = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
-        auto p = pf::importStep(folder.filePath("Модели/Приводной вал 148 с четырьмя шейками.step"));
+        auto p = pf::importStep(folder.filePath("Модели/Наружное точение/Приводной вал 148 с двумя фасками.step"));
         for (const auto controller : {"sinumerik840dsl", "axioma"})
         {
             p.set("controller", controller);
@@ -984,7 +1120,7 @@ class CoreTests final : public QObject
     {
         const auto cmake = QFINDTESTDATA("../CMakeLists.txt");
         QVERIFY(!cmake.isEmpty());
-        auto parameters = pf::importStep(QFileInfo(cmake).dir().filePath(QStringLiteral("Модели/Проставочное кольцо 110×82×16.step")));
+        auto parameters = pf::importStep(QFileInfo(cmake).dir().filePath(QStringLiteral("tests/fixtures/turning/Проставочное кольцо 110×82×16.step")));
         auto profile = pf::profileOf(parameters);
         QCOMPARE(profile.total(), 16.);
         QCOMPARE(profile.outer.size(), 1);
@@ -1013,7 +1149,7 @@ class CoreTests final : public QObject
     {
         QTest::addColumn<QString>("partName");
         QTest::addColumn<bool>("hasBore");
-        QTest::newRow("drive-shaft") << QString("Приводной вал 148 с четырьмя шейками.step") << false;
+        QTest::newRow("drive-shaft") << QString("Приводной вал 148 с двумя фасками.step") << false;
         QTest::newRow("pulley") << QString("Шкив 90 с двумя канавками.step") << true;
     }
 
@@ -1023,7 +1159,7 @@ class CoreTests final : public QObject
         QFETCH(bool, hasBore);
         const auto cmake = QFINDTESTDATA("../CMakeLists.txt");
         QVERIFY(!cmake.isEmpty());
-        auto p = pf::importStep(QFileInfo(cmake).dir().filePath("Модели/" + partName));
+        auto p = pf::importStep(turningSamples(QFileInfo(cmake).dir()).value(partName));
         auto profile = pf::profileOf(p);
         QCOMPARE(profile.total(), hasBore ? 76. : 148.);
         if (hasBore)
@@ -1202,14 +1338,14 @@ class CoreTests final : public QObject
 
     void chamferedSampleTopology()
     {
-        const auto folder = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir().filePath(QStringLiteral("Модели"));
+        const auto files = turningSamples(QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir());
         struct Sample { QString name; double length; int outside, inside, chamfers; };
         for (const auto& sample : QList<Sample>{
                  {"Проставочное кольцо 110×82×16.step", 16., 1, 1, 4},
-                 {"Приводной вал 148 с четырьмя шейками.step", 148., 4, 0, 2},
+                 {"Приводной вал 148 с двумя фасками.step", 148., 4, 0, 2},
                  {"Шкив 90 с двумя канавками.step", 76., 6, 2, 3}})
         {
-            const auto part = pf::importStep(QDir(folder).filePath(sample.name));
+            const auto part = pf::importStep(files.value(sample.name));
             const auto pr = pf::profileOf(part);
             QCOMPARE(pr.total(), sample.length);
             QCOMPARE(pr.outer.size(), sample.outside);
@@ -1794,7 +1930,7 @@ class CoreTests final : public QObject
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         for (const bool chamfered : {false, true})
         {
-            auto p = pf::importStep(root.filePath(chamfered ? "Модели/Приводной вал 148 с четырьмя шейками.step"
+            auto p = pf::importStep(root.filePath(chamfered ? "Модели/Наружное точение/Приводной вал 148 с двумя фасками.step"
                                                            : "Модели/Трёхступенчатый вал.step"));
             if (!chamfered)
             {
@@ -2102,8 +2238,8 @@ class CoreTests final : public QObject
         const auto root = QFileInfo(QFINDTESTDATA("../CMakeLists.txt")).dir();
         for (const bool shaft : {false, true})
         {
-            auto p = pf::importStep(root.filePath(shaft ? "Модели/Вал 124 с шестью ступенями и двумя канавками.step"
-                                                       : "Модели/Втулка с двумя внутренними уступами и канавкой.step"));
+            auto p = pf::importStep(root.filePath(shaft ? "Модели/Наружное точение/Вал 124 с двумя канавками.step"
+                                                       : "Модели/Расточка/Втулка с двумя внутренними уступами и канавкой.step"));
             p.set("finishAllowance", shaft ? 1. : .2);
             p.set("clearanceX", 2.);
             p.set("clearanceZ", 3.);
@@ -3900,6 +4036,105 @@ class CoreTests final : public QObject
             changed = plans;
             changed.last().transitions.last().id = tail.transitions.first().id;
             rejected(changed, job);
+        }
+    }
+    void cardFieldsLeaveNcUnchanged()
+    {
+        const auto imported = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        const auto fields = pf::schema()["cardFields"].toArray();
+        QVERIFY(!fields.isEmpty());
+        for (auto input : {pf::Parameters(), imported})
+            for (const auto* controller : {"sinumerik840dsl", "axioma"})
+            {
+                input.set("controller", controller);
+                const auto before = pf::generate(input);
+                QVERIFY(before.ok());
+                QCOMPARE(before.project->programs.size(), 2);
+                for (const auto& entry : fields)
+                {
+                    const auto field = entry.toObject();
+                    const auto key = field["key"].toString();
+                    auto edited = input;
+                    const QString value = QStringLiteral("Тест 357");
+                    QVERIFY(input.s(key) != value);
+                    edited.set(key, value);
+                    const auto after = pf::generate(edited);
+                    QVERIFY2(after.ok(), qPrintable(key));
+                    const auto& job = *after.project;
+                    QCOMPARE(job.parameters.s(key), value);
+                    QVERIFY2(job.id == before.project->id, qPrintable(key));
+                    QCOMPARE(job.ncRevision, before.project->ncRevision);
+                    QCOMPARE(job.programs, before.project->programs);
+                    for (const auto& card : {pf::routeCard(job), pf::technologyCard(job)})
+                    {
+                        const auto xml = wordXml(card);
+                        QVERIFY2(xml.contains(value.toUtf8()), qPrintable(key));
+                        QVERIFY(xml.contains(job.ncRevision.toUtf8()));
+                    }
+
+                    edited.set(key, QString(field["maximum"].toInt() + 1, 'X'));
+                    const auto invalid = pf::generate(edited);
+                    QVERIFY(!invalid.project);
+                    QVERIFY(std::ranges::any_of(invalid.errors, [&](const auto& e) { return e.field == key; }));
+                }
+            }
+    }
+    void profileLabelsAndSpareToolsLeaveNcUnchanged()
+    {
+        auto p = pf::importStep(QFINDTESTDATA("data/step/stepped-sleeve.step"));
+        const auto initial = pf::profileOf(p);
+        QVERIFY(!initial.tools.isEmpty() && !initial.outer.isEmpty() && !initial.inner.isEmpty());
+        for (const auto* controller : {"sinumerik840dsl", "axioma"})
+        {
+            p.set("controller", controller);
+            const auto generate = [&](const pf::TurningProfile& profile)
+            {
+                auto edited = p;
+                edited.set("turning", profile.json());
+                return pf::generate(edited);
+            };
+            const auto before = generate(initial);
+            QVERIFY(before.ok());
+            const auto& job = *before.project;
+            auto renamed = initial;
+            renamed.outer.first().name = "Наружный пояс";
+            renamed.inner.first().name = "Проходное отверстие";
+            renamed.tools.first().name = "Резец проекта";
+            const auto after = generate(renamed);
+            QVERIFY(after.ok());
+            const auto& updated = *after.project;
+            QCOMPARE(updated.id, job.id);
+            QCOMPARE(updated.ncRevision, job.ncRevision);
+            QCOMPARE(updated.programs.size(), job.programs.size());
+            for (qsizetype i = 0; i < job.programs.size(); ++i)
+            {
+                QCOMPARE(updated.programs[i].fileName, job.programs[i].fileName);
+                QCOMPARE(updated.programs[i].text, job.programs[i].text);
+                QCOMPARE(updated.programs[i].moves, job.programs[i].moves);
+                QCOMPARE(updated.programs[i].verification, job.programs[i].verification);
+            }
+            const auto saved = pf::profileOf(updated.parameters);
+            QCOMPARE(saved.outer.first().name, renamed.outer.first().name);
+            QCOMPARE(saved.inner.first().name, renamed.inner.first().name);
+            QVERIFY(wordXml(pf::technologyCard(updated)).contains("Резец проекта"));
+
+            auto withSpare = initial;
+            auto spare = initial.tools.first();
+            spare.id = "spare";
+            spare.number = 11;
+            withSpare.tools.append(spare);
+            const auto extra = generate(withSpare);
+            QVERIFY(extra.ok());
+            QCOMPARE(pf::profileOf(extra.project->parameters).tools.last(), spare);
+            QCOMPARE(extra.project->id, job.id);
+            QCOMPARE(extra.project->programs, job.programs);
+
+            auto different = initial;
+            different.tools.first().corrector = 2;
+            const auto changed = generate(different);
+            QVERIFY(changed.ok());
+            QVERIFY(changed.project->id != job.id);
+            QVERIFY(changed.project->ncRevision != job.ncRevision);
         }
     }
     void ncRevisionIncludesBothProgramBodies()

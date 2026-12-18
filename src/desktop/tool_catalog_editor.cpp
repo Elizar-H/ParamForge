@@ -5,10 +5,12 @@
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QFormLayout>
+#include <QHash>
 #include <QLabel>
 #include <QLineEdit>
 #include <QMenu>
 #include <QScreen>
+#include <QSignalBlocker>
 #include <QSplitter>
 #include <QPushButton>
 #include <QVBoxLayout>
@@ -20,7 +22,7 @@ void ToolCatalog::manage(QWidget* parent, const QList<ProfileTool>& project)
 {
     QDialog dialog(parent);
     dialog.setObjectName("toolLibrarySettings");
-    dialog.setWindowTitle(tr("Библиотека инструментов"));
+    dialog.setWindowTitle(tr("Каталог инструментов"));
     auto* layout = new QVBoxLayout(&dialog);
     auto* split = new QSplitter(&dialog);
     split->setChildrenCollapsible(false);
@@ -49,7 +51,7 @@ void ToolCatalog::manage(QWidget* parent, const QList<ProfileTool>& project)
                 auto* item = menu->addAction(label, catalog, [catalog, tool] { catalog->editTool(&tool); });
                 if (catalog->contains(tool))
                 {
-                    item->setText(label + tr("  ·  уже в библиотеке"));
+                    item->setText(label + tr("  ·  уже в каталоге"));
                     item->setEnabled(false);
                 }
             }
@@ -67,7 +69,8 @@ void ToolCatalog::manage(QWidget* parent, const QList<ProfileTool>& project)
 
 void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectType)
 {
-    const bool project = purpose == Purpose::Project;
+    const bool fromProject = purpose == Purpose::Project && source;
+    const bool project = purpose == Purpose::Project && !fromProject;
     const bool replacement = purpose == Purpose::Replacement;
     const bool seeded = source != nullptr;
     const ProfileTool seed = source ? *source : ProfileTool{};
@@ -76,7 +79,8 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
     QDialog editor(this);
     editor.setObjectName("catalogEditor");
     editor.setWindowTitle(project ? tr("Новый инструмент в проекте") : replacement ? tr("Примерка оправки")
-                          : update ? tr("Изменить инструмент в библиотеке") : tr("Новый инструмент в библиотеке"));
+                          : fromProject ? tr("Сохранить в каталог")
+                          : update ? tr("Изменить инструмент в каталоге") : tr("Новый инструмент в каталоге"));
     auto* body = new QHBoxLayout(&editor);
     auto* layout = new QVBoxLayout;
     body->addLayout(layout, 1);
@@ -124,16 +128,28 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
         drawing->watchField(field, measure);
         return field;
     };
+    // Only these two controls are shared by several tool kinds. Their values
+    // have different meanings and must remain local to each draft in this dialog.
+    struct Dimensions { double radius, reach; };
+    QHash<ToolKind, Dimensions> drafts{
+        {ToolKind::Outside, {.4, 0.}},
+        {ToolKind::Boring, {.4, 60.}},
+        {ToolKind::Grooving, {.1, 12.}},
+        {ToolKind::Drill, {.4, StandardDrillReach}},
+    };
+    if (seeded)
+        drafts[initial] = {seed.noseRadius, seed.reach};
+    const auto first = drafts.value(initial);
     auto* radius = dimension("catalogRadius", tr("Радиус вершины, мм"), ToolSketch::Nose,
-                             seeded ? seed.noseRadius : initial == ToolKind::Grooving ? .1 : .4, .001, 10.);
+                             first.radius, .001, 10.);
     auto* diameter = dimension("catalogDiameter", tr("Диаметр сверла, мм"), ToolSketch::Diameter,
                                seed.drill ? seed.drill->diameter : drillDefault);
     auto* opening = dimension("catalogOpening", tr("Мин. Ø отверстия, мм"), ToolSketch::Opening, seed.internal ? seed.minBore : 12.);
-    auto* width = dimension("catalogWidth", tr("Ширина пластины, мм"), ToolSketch::Width,
+    auto* width = dimension("catalogWidth", tr("Ширина кромки, мм"), ToolSketch::Width,
                             seed.grooveWidth ? seed.grooveWidth : 3., .01, 100.);
     auto* angle = dimension("catalogAngle", tr("Угол при вершине, °"), ToolSketch::PointAngle,
                             seed.drill ? seed.drill->angle : StandardDrillAngle, .01, 179.99, 2);
-    auto* depth = dimension("catalogReach", tr("Рабочая длина, мм"), ToolSketch::Reach, seed.reach);
+    auto* depth = dimension("catalogReach", tr("Рабочая глубина, мм"), ToolSketch::Reach, first.reach);
     auto* issue = new QLabel(&editor);
     issue->setObjectName("catalogIssue");
     issue->setWordWrap(true);
@@ -146,7 +162,7 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
     auto* buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel, &editor);
     buttons->button(QDialogButtonBox::Cancel)->setText(tr("Отмена"));
     auto* save = buttons->button(QDialogButtonBox::Save);
-    save->setText(project ? tr("Добавить в проект") : replacement ? tr("Проверить") : tr("Сохранить в библиотеке"));
+    save->setText(project ? tr("Добавить в проект") : replacement ? tr("Проверить") : tr("Сохранить в каталог"));
     save->setObjectName("saveCatalogTool");
     layout->addWidget(buttons);
     const auto read = [&]
@@ -183,9 +199,9 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
             error = tr("Введите название в одну строку.");
         else if (tool.grooveWidth > 0 && 2 * tool.noseRadius >= tool.grooveWidth)
             error = tr("Два радиуса вершины должны быть меньше ширины пластины.");
-        else if (purpose == Purpose::Library && contains(tool))
+        else if ((purpose == Purpose::Library || fromProject) && contains(tool))
             error = update && seed.name == tool.name ? tr("Эти параметры уже сохранены.")
-                                                     : tr("Такой инструмент уже есть в библиотеке.");
+                                                     : tr("Такой инструмент уже есть в каталоге.");
         issue->setText(error);
         issue->setVisible(!error.isEmpty() && !tool.name.isEmpty() &&
                           !(seeded && tool.name == seed.name && contains(tool)));
@@ -197,23 +213,29 @@ void ToolCatalog::editTool(const ProfileTool* source, bool update, int projectTy
         const auto kind = ToolKind(type->currentIndex());
         const bool drill = kind == ToolKind::Drill, groove = kind == ToolKind::Grooving;
         if (!seeded)
-        {
             name->setPlaceholderText(toolKindName(kind));
-            if (radius->value() == (last == ToolKind::Grooving ? .1 : .4))
-                radius->setValue(groove ? .1 : .4);
+        if (kind != last)
+        {
+            drafts[last] = {radius->value(), depth->value()};
+            last = kind;
         }
-        last = kind;
+        const auto values = drafts.value(kind);
+        const QSignalBlocker blockDepth(depth), blockRadius(radius);
+        depth->setRange(groove ? .01 : .001, groove ? 1000. : 10000.);
+        depth->setValue(values.reach);
+        radius->setValue(values.radius);
         form->setRowVisible(radius, !drill);
         form->setRowVisible(opening, kind == ToolKind::Boring);
         form->setRowVisible(diameter, drill);
         form->setRowVisible(width, groove);
         form->setRowVisible(angle, drill);
         form->setRowVisible(depth, kind != ToolKind::Outside);
-        depth->setRange(groove ? .01 : .001, groove ? 1000. : 10000.);
-        depth->setValue(seeded && seed.reach ? seed.reach : drill ? StandardDrillReach : groove ? 12. : 60.);
-        const auto label = drill ? tr("Рабочая длина, мм") : groove ? tr("Глубина канавки, мм") : tr("Глубина расточки, мм");
-        static_cast<QLabel*>(form->labelForField(depth))->setText(label);
-        depth->setAccessibleName(label);
+        const auto limit = toolReachText(kind);
+        auto* label = static_cast<QLabel*>(form->labelForField(depth));
+        label->setText(limit.label);
+        label->setToolTip(limit.hint);
+        depth->setAccessibleName(limit.label);
+        depth->setToolTip(limit.hint);
         show();
         editor.adjustSize();
     };

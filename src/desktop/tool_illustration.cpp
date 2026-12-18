@@ -153,7 +153,7 @@ QIcon toolIcon(ToolKind kind, Qt::Orientation orientation)
     return result;
 }
 
-void drawAxialDrill(QPainter& p, QRectF envelope, double pointAngle)
+QPointF drawAxialDrill(QPainter& p, QRectF envelope, double pointAngle)
 {
     const double r = envelope.height() / 2;
     const auto tip = QPointF(envelope.left(), envelope.center().y());
@@ -162,7 +162,8 @@ void drawAxialDrill(QPainter& p, QRectF envelope, double pointAngle)
     const auto top = tip + QPointF(cone, -r), bottom = tip + QPointF(cone, r);
     const double face = envelope.left() + .6 * envelope.width();
     QPainterPath stock;
-    stock.addRect(tip.x(), envelope.top() - 13, face - tip.x(), 10);
+    const QRectF upperWall(tip.x(), envelope.top() - 13, face - tip.x(), 10);
+    stock.addRect(upperWall);
     stock.addRect(tip.x(), envelope.bottom() + 3, face - tip.x(), 10);
     workpiece(p, stock);
     const QPolygonF outline{tip, top, envelope.topRight(), envelope.bottomRight(), bottom};
@@ -187,6 +188,7 @@ void drawAxialDrill(QPainter& p, QRectF envelope, double pointAngle)
     p.drawPolygon(outline);
     p.setPen(QPen(muted(), .8, Qt::DashDotLine));
     p.drawLine(tip - QPointF(7, 0), QPointF(envelope.right() + 7, tip.y()));
+    return upperWall.topRight();
 }
 
 QPainterPath drawTurningHolder(QPainter& p, double radius)

@@ -3,7 +3,7 @@ cmake_minimum_required(VERSION 3.24)
 if(CMAKE_HOST_WIN32)
     execute_process(COMMAND cmd.exe /d /c "chcp 65001 >nul")
 endif()
-project(ParamForge VERSION 4.0.0 LANGUAGES C CXX)
+project(ParamForge VERSION 4.1.0 LANGUAGES C CXX)
 set_property(GLOBAL PROPERTY USE_FOLDERS ON)
 set_property(GLOBAL PROPERTY PREDEFINED_TARGETS_FOLDER "CMake")
 if(DEFINED PARAMFORGE_MSVC_INCLUDES_PREFIX)
@@ -80,7 +80,6 @@ if(PARAMFORGE_BUILD_DESKTOP)
         src/desktop/documentation_view.h src/desktop/documentation_view.cpp src/desktop/documentation_steps.cpp
         src/desktop/profile_length_editor.cpp src/desktop/profile_length_editor.h
         src/desktop/profile_dimensions.cpp src/desktop/profile_dimensions.h
-        src/desktop/profile_chamfer_list.cpp src/desktop/profile_chamfer_list.h
         src/desktop/route_list.cpp src/desktop/route_list.h
         src/desktop/profile_view.cpp src/desktop/profile_view.h src/desktop/profile_section.cpp src/desktop/profile_section.h
         src/desktop/profile_measures.cpp src/desktop/profile_measures.h

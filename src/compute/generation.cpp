@@ -187,7 +187,7 @@ PreparedGeneration completePrepared(const PreparedGenerationInput& request, std:
                     const auto& m = a.motion;
                     if (std::abs(m.x - b.x) > 1.e-9 || std::abs(m.z - b.z) > 1.e-9 || m.mode != b.mode ||
                         a.line != b.line ||
-                        (m.mode == MotionMode::Linear && (!m.feed || !b.feed || !b.rpm ||
+                        (m.mode != MotionMode::Rapid && (!m.feed || !b.feed || !b.rpm ||
                            std::abs(*m.feed - *b.feed) > 1.e-9 || std::abs(m.rpm - *b.rpm) > 1.e-9)))
                     {
                         result.errors.emplace_back("Движения расчётного плана и сформированной УП различаются.");

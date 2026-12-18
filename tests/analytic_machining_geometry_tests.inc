@@ -80,19 +80,12 @@ void CoreTests::analyticMachiningGeometryReplaysSources()
         QVERIFY(row.source.contains("TOROIDAL_SURFACE("));
         const auto path = directory.filePath(QStringLiteral("Точный вал %1.step").arg(row.length));
         QVERIFY(write(path, row.source));
-        std::optional<Geometry> opened;
-        QByteArray linearDestination("previous source");
-        try
-        {
-            (void)pf::importStep(path, &linearDestination);
-            QFAIL("An exact arc must not enter the ordinary linear Parameters pipeline.");
-        }
-        catch (const pf::StepGeometryError& source)
-        {
-            opened = Geometry::fromFullStep(source);
-        }
+        QByteArray imported;
+        const auto parameters = pf::importStep(path, &imported);
+        QCOMPARE(imported, row.source);
+        QCOMPARE(pf::profileOf(parameters).outer.front().shoulderRadius, row.radius);
+        const std::optional<Geometry> opened = Geometry::fromFullStep(pf::inspectAnalyticStepSource(imported));
         QVERIFY(opened);
-        QCOMPARE(linearDestination, QByteArray("previous source"));
         QCOMPARE(opened->sourceStep(), row.source);
         QVERIFY(!opened->filletEdit());
         QCOMPARE(opened->nominal().length(), row.length);

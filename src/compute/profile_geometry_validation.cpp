@@ -56,6 +56,92 @@ bool validChamfer(const ChamferSpec& chamfer)
            (std::isfinite(chamfer.axial) && std::isfinite(chamfer.radial) && chamfer.present());
 }
 
+bool validBoreArc(const ProfileGeometry& profile, const AxialLand& land, bool calculated)
+{
+    if (profile.inner.size() != 2 || profile.outer.empty() ||
+        (&land != &profile.inner.front() && &land != &profile.inner.back()))
+        return false;
+    const bool rear = &land == &profile.inner.back();
+    const auto& through = profile.inner[!rear];
+    const auto& entrance = rear ? land.backChamfer : land.frontChamfer;
+    if (land.id == profile.derivedBoreId || (profile.derivedBoreId.empty() && rear != profile.firstEndLeft) ||
+        land.length.nominal + std::min(0., land.length.lower) <= land.boreArc.axial + entrance.axial + eps ||
+        !boreArcGeometry(profile, calculated))
+        return false;
+
+    // Include the crown behind the mouth. Endpoint diameters alone underestimate
+    // the cavity. Check the diameter tolerances and every overlapping OD band.
+    auto limits = profile;
+    double peak = 0;
+    for (double d : {std::min(0., land.diameter.lower), std::max(0., land.diameter.upper)})
+        for (double t : {std::min(0., through.diameter.lower), std::max(0., through.diameter.upper)})
+        {
+            limits.inner[rear].diameter.nominal = land.diameter.nominal + d;
+            limits.inner[!rear].diameter.nominal = through.diameter.nominal + t;
+            const auto arc = boreArcGeometry(limits, false);
+            if (!arc)
+                return false;
+            peak = std::max(peak, arc->peak());
+        }
+    const double from = land.length.nominal + std::min(0., land.length.lower) - land.boreArc.axial;
+    const double to = land.length.nominal + std::max(0., land.length.upper);
+    double begin = 0., end = 0.;
+    for (std::size_t i = 0; i < profile.outer.size(); ++i)
+    {
+        const auto& od = profile.outer[rear ? profile.outer.size() - i - 1 : i];
+        end += od.length.nominal + std::max(0., od.length.upper);
+        const double r = (od.diameter.nominal + std::min(0., od.diameter.lower)) / 2;
+        const double widestStart = end - od.length.nominal - std::max(0., od.length.upper);
+        const double earliestEnd = begin + od.length.nominal + std::min(0., od.length.lower);
+        const double loss = std::max(chamferLoss(rear ? od.backChamfer : od.frontChamfer, from - widestStart),
+                                     chamferLoss(rear ? od.frontChamfer : od.backChamfer, earliestEnd - to));
+        if (begin <= to + eps && end >= from - eps && peak + loss >= r - eps)
+            return false;
+        begin += od.length.nominal + std::min(0., od.length.lower);
+    }
+    return true;
+}
+
+bool validBlindBore(const ProfileGeometry& profile)
+{
+    const auto& tip = *profile.blind;
+    const bool rear = profile.firstEndLeft;
+    if (profile.inner.empty() || !profile.derivedBoreId.empty() || !tip.valid() ||
+        tip.diameter != roundTo(tip.diameter) || tip.angle != roundTo(tip.angle, 2) ||
+        (rear ? profile.inner.front().frontChamfer : profile.inner.back().backChamfer).present())
+        return false;
+    double near = 0, far = 0;
+    for (const auto& bore : profile.inner)
+    {
+        if (bore.diameter.nominal + std::min(bore.diameter.lower, 0.) <= tip.diameter + eps)
+            return false;
+        near += bore.length.nominal + std::min(bore.length.lower, 0.);
+        far += bore.length.nominal + std::max(bore.length.upper, 0.);
+    }
+    const double end = far + tip.programmedTipLength();
+    // Bound the entire cone against every overlapping outer land, including
+    // positions reached only at tolerance limits or by rounding the NC depth.
+    double startMin = 0, startMax = 0;
+    for (std::size_t i = 0; i < profile.outer.size(); ++i)
+    {
+        const auto& land = profile.outer[rear ? profile.outer.size() - i - 1 : i];
+        const double endMin = startMin + land.length.nominal + std::min(0., land.length.lower);
+        const double endMax = startMax + land.length.nominal + std::max(0., land.length.upper);
+        if (startMin <= end + eps && endMax >= near - eps)
+        {
+            const double loss = std::max(chamferLoss(rear ? land.backChamfer : land.frontChamfer, near - startMax),
+                                         chamferLoss(rear ? land.frontChamfer : land.backChamfer, endMin - end));
+            const double radius = (land.diameter.nominal + std::min(0., land.diameter.lower)) / 2 - loss;
+            const double cone = tip.diameter / 2 * std::min(1., (end - startMin) / tip.programmedTipLength());
+            if (radius <= cone + eps)
+                return false;
+        }
+        startMin = endMin;
+        startMax = endMax;
+    }
+    return startMin > end + eps;
+}
+
 std::string_view surfaceOf(std::string_view edge)
 {
     return edge.substr(0, edge.find('/'));
@@ -71,12 +157,42 @@ void visitProfileChamferIssues(const ProfileGeometry& profile, bool calculated, 
         report(error);
         hadIssues = true;
     };
+    if (profile.blind && !validBlindBore(profile))
+        issue({Reason::InvalidBlindBore, profile.inner.empty() ? std::string{} :
+                  (profile.firstEndLeft ? profile.inner.front() : profile.inner.back()).id});
     for (const auto* chain : {&profile.outer, &profile.inner})
         for (std::size_t i = 0; i < chain->size(); ++i)
         {
             const auto& land = (*chain)[i];
             const auto& front = land.frontChamfer;
             const auto& back = land.backChamfer;
+            if (land.boreArc.present() && !validBoreArc(profile, land, calculated))
+                issue({Reason::InvalidBoreArc, land.id});
+            if (const double radius = land.shoulderRadius; radius != 0)
+            {
+                const auto fits = [&]
+                {
+                    // Validate the OD independently while the user edits the bore.
+                    const bool mixed = std::ranges::any_of(profile.inner, [](const auto& inner)
+                    { return inner.boreArc.present(); });
+                    if (chain != &profile.outer || chain->size() < 2 || (i != 0 && i + 1 != chain->size()) ||
+                        (!mixed && (chain->size() != 2 || !profile.inner.empty())) ||
+                        !std::isfinite(radius) || radius <= 0 || radius > MaxShoulderFilletRadius || radius != roundTo(radius))
+                        return false;
+                    const auto& other = (*chain)[i ? i - 1 : 1];
+                    const double minimumLength = land.length.nominal + std::min(0., land.length.lower);
+                    const double maximumDiameter = land.diameter.nominal + std::max(0., land.diameter.upper);
+                    const double minimumDiameter = other.diameter.nominal + std::min(0., other.diameter.lower);
+                    const auto& entrance = i ? back : front;
+                    return (mixed || !entrance.present()) && !(i ? front : back).present() &&
+                           !(i ? other.backChamfer : other.frontChamfer).present() &&
+                           (mixed || (!other.frontChamfer.present() && !other.backChamfer.present())) &&
+                           other.shoulderRadius == 0 && radius + entrance.axial < minimumLength - eps &&
+                           2 * radius < minimumDiameter - maximumDiameter - eps;
+                };
+                if (!fits())
+                    issue({Reason::InvalidShoulderFillet, land.id});
+            }
             if (!validChamfer(front) || !validChamfer(back))
             {
                 issue({Reason::InvalidChamferLegs, land.id, edgeSide(!validChamfer(front))});
@@ -114,7 +230,7 @@ void visitProfileChamferIssues(const ProfileGeometry& profile, bool calculated, 
     if (!any || hadIssues || profile.inner.empty())
         return;
 
-    // On a common interval both radial sections are linear; the ends suffice.
+    // Straight edges are checked at both ends. The circular recess has a separate peak bound above.
     const auto drawing = profileOutline(profile, calculated);
     struct Edge
     {
@@ -131,7 +247,8 @@ void visitProfileChamferIssues(const ProfileGeometry& profile, bool calculated, 
         if (std::abs(line.to.z - line.from.z) <= eps)
             continue;
         const std::string_view edge = drawing.surfaces[i];
-        (bores.contains(surfaceOf(edge)) ? inner : outer).push_back({edge, line});
+        if (!edge.empty() && edge != "drill")
+            (bores.contains(surfaceOf(edge)) ? inner : outer).push_back({edge, line});
     }
     const auto radiusAt = [](const Segment& line, double z)
     {
@@ -172,10 +289,10 @@ void visitProfileToleranceIssues(const ProfileGeometry& profile, bool hadPriorIs
     const auto& inner = profile.inner;
     const auto closing = detail::findDerivedBoreIndex(inner.size(), profile.firstEndLeft, !profile.derivedBoreId.empty(),
         [&](std::size_t i) { return inner[i].id == profile.derivedBoreId; });
-    const auto closesById = [&](const std::string& id) { return closing && inner[*closing].id == id; };
+    const auto closesById = [&](const std::string& id) { return !profile.blind && closing && inner[*closing].id == id; };
 
     bool checkChamfers = !hadPriorIssues;
-    if (inner.size() > 1)
+    if (!profile.blind && inner.size() > 1)
     {
         std::int64_t minimumLength = 0, maximumDepth = 0;
         for (const auto& od : outer)
@@ -213,9 +330,11 @@ void visitProfileToleranceIssues(const ProfileGeometry& profile, bool hadPriorIs
         for (std::size_t j = 0; j < inner.size(); ++j)
         {
             // Match positions from the same face, including depths measured past the closing bore.
-            const double endMargin = j < *closing ? bore.maximum[j + 1] - outside.minimum[i]
+            const bool before = profile.blind ? !profile.firstEndLeft : j < *closing;
+            const bool after = profile.blind ? profile.firstEndLeft : j > *closing;
+            const double endMargin = before ? bore.maximum[j + 1] - outside.minimum[i]
                                                    : outside.farMax(i) - bore.farMin(j + 1);
-            const double startMargin = j <= *closing ? outside.maximum[i + 1] - bore.minimum[j]
+            const double startMargin = !after ? outside.maximum[i + 1] - bore.minimum[j]
                                                       : bore.farMax(j) - outside.farMin(i + 1);
             if (endMargin < -eps || startMargin < -eps)
                 continue;
@@ -231,8 +350,8 @@ void visitProfileToleranceIssues(const ProfileGeometry& profile, bool hadPriorIs
                         id.id, Side::None, 0, 0, 0, wall});
             else if (checkChamfers && openOverlap)
             {
-                const auto fromFront = j <= *closing ? bore.minimum[j] : outside.minimum.back() - bore.farMax(j);
-                const auto fromBack = j >= *closing ? bore.farMin(j + 1) : outside.minimum.back() - bore.maximum[j + 1];
+                const auto fromFront = !after ? bore.minimum[j] : outside.minimum.back() - bore.farMax(j);
+                const auto fromBack = !before ? bore.farMin(j + 1) : outside.minimum.back() - bore.maximum[j + 1];
                 const double front = chamferLoss(od.frontChamfer, fromFront) +
                                      chamferLoss(id.frontChamfer, outside.minimum[i]);
                 const double back = chamferLoss(od.backChamfer, fromBack) +

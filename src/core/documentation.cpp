@@ -282,7 +282,8 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
         QString source;
         if (drilling)
         {
-            const auto full = length("fullDepth", "Глубина полного диаметра", project.calculations.cutLength);
+            const double fullDepth = profile && profile->blind ? profile->boreDepth(true) : project.calculations.cutLength;
+            const auto full = length("fullDepth", "Глубина полного диаметра", fullDepth);
             source = "Сверлить осевое отверстие Ø" + diameter + " мм на глубину " + full +
                      " мм полным диаметром. Координата вершины сверла Z" + position + " мм.";
         }
@@ -336,7 +337,24 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
                 const auto drawingEnd = program.setup.flipped ? profile->total(true) - begin : end;
                 const auto workingDepth =
                     length("workingDepth", "Глубина до конца рабочего хода от торца", std::abs(t.zEnd));
-                if (t.kind == "groove")
+                if (land->shoulderRadius > 0)
+                {
+                    const auto radius = length("shoulderRadius", "Радиус галтели", land->shoulderRadius,
+                                               land->id + "/shoulderRadius");
+                    source += (t.finishing || !finishingPass ? " Выполнить галтель R" : " Оставить припуск под галтель R")
+                            + radius + " мм.";
+                }
+                if (land->boreArc.present())
+                {
+                    const auto radius = length("boreArc", "Радиус внутренней дуги", land->boreArc.radius,
+                                               land->id + "/boreArc");
+                    const auto width = length("boreArcAxial", "Проекция дуги на ось Z", land->boreArc.axial,
+                                              land->id + "/boreArcAxial");
+                    source += " За входной кромкой расточить по дуге R" + radius + " мм от глубины " +
+                              length("arcStart", "Расстояние до начала дуги", roundTo(drawingEnd - land->boreArc.axial)) +
+                              " мм на длине " + width + " мм по Z. Конец хода вершины Z" + position + " мм.";
+                }
+                else if (t.kind == "groove")
                 {
                     const auto drawingStart = program.setup.flipped ? profile->total(true) - end : begin;
                     source += " Ширина канавки " + token(cardDimensionKey(t.surface, false, true) + ".specified") +
@@ -360,7 +378,8 @@ void describeProgram(CardDocument& doc, const Project& project, const Program& p
                         source +=
                             " Оставить на уступе " + length("axialAllowance", "Припуск на уступе", t.axialAllowance) + " мм.";
                     if (t.finishesShoulder)
-                        source += " Подрезать уступ.";
+                        source += profile->blind && t.surface == profile->inner.last().id
+                            ? " Подрезать дно до конуса сверла." : " Подрезать уступ.";
                     if (t.kind == "inner" && tool)
                     {
                         const auto endOfPass = profile->borePassEnd(t.surface, program.setup.flipped, tool->noseRadius,

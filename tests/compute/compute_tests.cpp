@@ -1,7 +1,9 @@
 #include "compute/axial_profile.h"
+#include "compute/shoulder_fillet.h"
 #include "compute/axial_stock.h"
 #include "compute/errors.h"
 #include "compute/bore_pass_math.h"
+#include "compute/bore_arc.h"
 #include "compute/generation.h"
 #include "compute/legacy_geometry_validation.h"
 #include "compute/legacy_prepare.h"
@@ -400,6 +402,8 @@ void stockAgainstUnitCells()
 #include "bore_pass_math_tests.inc"
 #include "profile_cut_check_tests.inc"
 #include "profile_prepared_e2e_tests.inc"
+#include "shoulder_fillet_tests.inc"
+#include "bore_arc_tests.inc"
 #include "profile_fixture_release_tests.inc"
 #include "profile_preparation_tests.inc"
 #include "profile_process_readiness_tests.inc"
@@ -459,6 +463,8 @@ int main()
     run("profile dimensions, standard tolerances and axial closure", profileDimensions);
     run("profile tool demands, setup checks and bore splits", profileCutChecks);
     run("prepared genuine STEP profiles end to end", profilePreparedEndToEnd);
+    run("ordinary rounded shoulder geometry and compensation", shoulderFillet);
+    run("recessed bore tool paths on the NC lattice", boreArcLattice);
     run("exact calculated fixtures for both posted profiles", profileFixtureRelease);
     run("profile stock normalization and joint setup assignment", profilePreparation);
     run("raw profile stock, tools and route readiness", profileProcessReadiness);

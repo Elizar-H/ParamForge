@@ -36,6 +36,6 @@ struct AnalyticProfile
 // Accepted subset: solid external shaft, two unambiguously different disc end radii, full coaxial
 // cylinders, transverse shoulders and one exact quarter fillet. Coordinates are (Z,R) in mm, with
 // Z=0 at the narrower CAD end, not a machining datum. The closed outline contains one virtual axis
-// edge (zero surface area); returned data are solely a view of the rejected STEP, not a PartFile.
+// edge (zero surface area). This is CAD geometry. The part reader checks it before planning.
 std::optional<AnalyticProfile> recognizeAnalyticProfile(const TopoDS_Shape&, const gp_Ax1&);
 } // namespace pf_step
